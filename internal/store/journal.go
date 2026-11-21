@@ -73,15 +73,25 @@ func OpenJournal(path string) (*Journal, error) {
 }
 
 // Forget removes every event of one account, so what they held cannot be
-// replayed, and records the newest seq it removed. The freed pages are
-// overwritten and the write-ahead log emptied, so the text leaves the files
+// replayed, and records the newest seq it removed. The rows are zeroed as
+// they go (secure_delete), the file is then rebuilt (VACUUM), which drops
+// every free page, those an earlier binary's trims left holding text among
+// them, and the write-ahead log is emptied. So the text leaves the files
 // too. It runs under the journal's lock, between two events.
 func (j *Journal) Forget(network, account string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if _, err := j.db.Exec(`PRAGMA secure_delete = ON`); err != nil {
+	if err := j.forget(network, account); err != nil {
 		return err
 	}
+	if _, err := j.db.Exec(`VACUUM`); err != nil {
+		return err
+	}
+	_, err := j.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	return err
+}
+
+func (j *Journal) forget(network, account string) error {
 	tx, err := j.db.Begin()
 	if err != nil {
 		return err
@@ -100,11 +110,7 @@ func (j *Journal) Forget(network, account string) error {
 	if _, err := tx.Exec(`INSERT INTO cut (id, seq) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET seq = MAX(seq, excluded.seq)`, newest.Int64); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	_, err = j.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-	return err
+	return tx.Commit()
 }
 
 // Instance names this events.db. It stays the same across restarts and

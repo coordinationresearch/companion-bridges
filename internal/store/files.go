@@ -31,7 +31,9 @@ func EnsureFile(path string) error {
 }
 
 // OpenDB opens a SQLite file that only the owner can read. SQLite gives its
-// WAL and shared-memory files the mode of the main file.
+// WAL and shared-memory files the mode of the main file. secure_delete is on,
+// so a row that is removed, or text that is overwritten, is zeroed in the
+// file and not left in a free page.
 func OpenDB(path string) (*sql.DB, error) {
 	return openDB(path, "")
 }
@@ -49,7 +51,7 @@ func openDB(path, pragmas string) (*sql.DB, error) {
 	if err := EnsureFile(path); err != nil {
 		return nil, err
 	}
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)" + pragmas}
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=secure_delete(1)" + pragmas}
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, err

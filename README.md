@@ -77,6 +77,11 @@ file before its answer went out.
 `writes.db` is written through to the drive on every commit (`fullfsync`), so a
 power cut cannot lose the record that a send had started.
 
+Every database the program opens, `events.db`, `writes.db` and each
+`messages.db`, has SQLite's `secure_delete` on: a row that is removed, such as
+a trimmed event, a deleted Chat or a write's stored answer, is zeroed in the
+file and not left in a free page.
+
 When an account signs in again, every folder it already has joins the new
 sign-in, whether the account was signed in, signed out by the Network, or
 signed out with its history kept: its Chats, messages and files are copied
@@ -274,7 +279,9 @@ so a stop part way leaves a folder the next start removes and never one that
 opens or joins the account. It then sends a `history.deleted`
 event with that `network` and `account` and empty data, and answers `{}`.
 It first removes every event of that account from `events.db`, so
-`events.since` never replays them, and overwrites what they held in the file.
+`events.since` never replays them, and then rebuilds the file (`VACUUM`) and
+empties its log. That also drops the free pages that trims by binaries before
+this one left holding text, so none of the account's text stays in the file.
 A reader whose `seq` is below the newest event removed gets `gap: true` from
 `events.since` and reads state afresh; a reader that had every event before
 the delete gets `gap: false` and the `history.deleted` event. `seq` and
