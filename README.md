@@ -143,8 +143,8 @@ events in `events.db` and trims older ones every 500 events, so it can hold up
 to 20,499. `events.since` takes `seq` and `limit` and answers `events`,
 `latest`, `more`, `gap` and `instance`, all read at one moment: every event up
 to `latest` has already been written to stdout. `gap: true` means events after
-`seq` have been trimmed, or `seq` is above `latest`, so the reader must read
-state afresh.
+`seq` have been trimmed or removed by `history.delete`, or `seq` is above
+`latest`, so the reader must read state afresh.
 
 `hello` and `events.since` carry `instance`, an ID made with `events.db`. It
 stays the same across restarts and changes only when `events.db` is made new.
@@ -259,6 +259,13 @@ removed.
 `account` field of an `accounts` row gives it, or its `id`. It removes a
 signed-out account's kept history and its folder, sends a `history.deleted`
 event with that `network` and `account` and empty data, and answers `{}`.
+It first removes every event of that account from `events.db`, so
+`events.since` never replays them, and overwrites what they held in the file.
+A reader whose `seq` is below the newest event removed gets `gap: true` from
+`events.since` and reads state afresh; a reader that had every event before
+the delete gets `gap: false` and the `history.deleted` event. `seq` and
+`instance` do not change. When the events cannot be removed the answer is
+`internal` and nothing is removed.
 `accounts` then no longer lists the account. Its write keys stay in
 `writes.db`. For an account that is signed in, or that has no kept history,
 it answers `bad_request`, and for an unknown Network `unknown_network`. It

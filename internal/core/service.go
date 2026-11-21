@@ -1592,17 +1592,29 @@ func (s *Service) historyDelete(params json.RawMessage) (any, error) {
 	if !validAccount(account) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	dir := filepath.Join(s.dataDir, p.Network, account)
-	if sl := s.slotFor(p.Network, account); sl != nil {
+	var dir string
+	sl := s.slotFor(p.Network, account)
+	if sl != nil {
 		if !sl.kept {
 			return nil, protocol.Err(protocol.CodeBadRequest)
 		}
 		dir = sl.dir
-		s.dropSlot(sl)
 	} else if f := s.failedAt(p.Network, account); f != nil && isKept(f.dir) {
 		dir = f.dir
 	} else {
 		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	if filepath.Dir(dir) != filepath.Join(s.dataDir, p.Network) || !isKept(dir) {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	// The account's events go first: they hold the same messages, and
+	// events.since would replay them. When that fails nothing is removed.
+	if err := s.journal.Forget(p.Network, accountID(p.Network, account)); err != nil {
+		s.logf("a signed-out account's events were not removed")
+		return nil, protocol.Err(protocol.CodeInternal)
+	}
+	if sl != nil {
+		s.dropSlot(sl)
 	}
 	s.mu.Lock()
 	for i := 0; i < len(s.failed); i++ {
@@ -1612,9 +1624,6 @@ func (s *Service) historyDelete(params json.RawMessage) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	if filepath.Dir(dir) != filepath.Join(s.dataDir, p.Network) || !isKept(dir) {
-		return nil, protocol.Err(protocol.CodeBadRequest)
-	}
 	if err := os.RemoveAll(dir); err != nil {
 		s.logf("a signed-out account's history was not all removed")
 		return nil, protocol.Err(protocol.CodeInternal)

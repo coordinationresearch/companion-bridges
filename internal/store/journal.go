@@ -63,7 +63,48 @@ func OpenJournal(path string) (*Journal, error) {
 		db.Close()
 		return nil, err
 	}
+	// cut is the newest seq that Forget removed. A reader behind it lost an
+	// event, so Since tells it to read state afresh.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS cut (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Journal{db: db, instance: instance}, nil
+}
+
+// Forget removes every event of one account, so what they held cannot be
+// replayed, and records the newest seq it removed. The freed pages are
+// overwritten and the write-ahead log emptied, so the text leaves the files
+// too. It runs under the journal's lock, between two events.
+func (j *Journal) Forget(network, account string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if _, err := j.db.Exec(`PRAGMA secure_delete = ON`); err != nil {
+		return err
+	}
+	tx, err := j.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var newest sql.NullInt64
+	if err := tx.QueryRow(`SELECT MAX(seq) FROM events WHERE network = ? AND account = ?`, network, account).Scan(&newest); err != nil {
+		return err
+	}
+	if !newest.Valid {
+		return nil
+	}
+	if _, err := tx.Exec(`DELETE FROM events WHERE network = ? AND account = ?`, network, account); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO cut (id, seq) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET seq = MAX(seq, excluded.seq)`, newest.Int64); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_, err = j.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	return err
 }
 
 // Instance names this events.db. It stays the same across restarts and
@@ -119,8 +160,9 @@ func (j *Journal) latest() (int64, error) {
 }
 
 // Since returns up to limit events after seq, oldest first, and the newest
-// seq there is. gap is true when events after seq have been trimmed, or seq
-// is above the newest, so the caller must read state afresh.
+// seq there is. gap is true when events after seq have been trimmed or
+// removed by Forget, or seq is above the newest, so the caller must read
+// state afresh.
 //
 // It reads under the journal's lock. The events, latest and gap are then
 // one moment's view, and every event counted in latest has been delivered.
@@ -153,6 +195,13 @@ func (j *Journal) since(seq int64, limit int) (events []protocol.Event, gap bool
 	} else {
 		gap = seq < latest
 	}
+	// An event after seq was removed by Forget.
+	var cut sql.NullInt64
+	if err = j.db.QueryRow(`SELECT seq FROM cut WHERE id = 1`).Scan(&cut); err != nil && err != sql.ErrNoRows {
+		return nil, false, err
+	}
+	err = nil
+	gap = gap || (cut.Valid && seq < cut.Int64)
 	rows, err := j.db.Query(`SELECT seq, event, network, account, at, data FROM events WHERE seq > ? ORDER BY seq LIMIT ?`, seq, limit)
 	if err != nil {
 		return nil, false, err

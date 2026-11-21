@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -174,6 +175,52 @@ func TestSignInAgainLeavesAFolderThatDidNotOpen(t *testing.T) {
 	if rows := accountRows(t, h); len(rows) != 1 || rows[0]["code"] != StateCodeFolderDidNotOpen {
 		t.Errorf("accounts after the refusal: %v", rows)
 	}
+}
+
+// history.delete removes the account's events from events.db, so their text
+// cannot be replayed, and a reader that held any of them is told to read
+// state afresh.
+func TestHistoryDeleteRemovesTheAccountsEvents(t *testing.T) {
+	const text = "fixture text 4471"
+	h, _ := readsHarness(t)
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "K", "text": text}); st["status"] != StatusDone {
+		t.Fatalf("send: %v", st)
+	}
+	h.ok("logout", map[string]any{"account": accountKey, "keep_history": true})
+	before := h.ok("events.since", map[string]any{"seq": 0})
+	latest := before["latest"].(float64)
+	if !strings.Contains(fmtJSON(before["events"]), text) {
+		t.Fatal("the send's event is not in the journal")
+	}
+	h.ok("history.delete", map[string]any{"network": "fake", "account": fakeAccount})
+
+	all := h.ok("events.since", map[string]any{"seq": 0, "limit": 5000})
+	for _, item := range all["events"].([]any) {
+		ev := item.(map[string]any)
+		if ev["account"] == accountKey && ev["event"] != "history.deleted" {
+			t.Errorf("an event of the deleted account is still there: %v", ev["event"])
+		}
+	}
+	if all["gap"] != true {
+		t.Error("a reader from before the delete is not told to read afresh")
+	}
+	caughtUp := h.ok("events.since", map[string]any{"seq": latest})
+	evs := caughtUp["events"].([]any)
+	if caughtUp["gap"] != false || len(evs) != 1 || evs[0].(map[string]any)["event"] != "history.deleted" {
+		t.Errorf("a reader that held every event: %v", caughtUp)
+	}
+	h.svc.Close()
+	for _, name := range []string{"events.db", "events.db-wal"} {
+		b, err := os.ReadFile(filepath.Join(h.dir, name))
+		if err == nil && strings.Contains(string(b), text) {
+			t.Errorf("%s still holds the text", name)
+		}
+	}
+}
+
+func fmtJSON(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }
 
 // A folder set aside by an earlier binary, which removed it without a join,
