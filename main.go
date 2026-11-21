@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -120,11 +121,35 @@ func openDebugLog(path string) (io.Writer, func()) {
 	return f, func() { f.Close() }
 }
 
+// exitInUse is the exit code when another process holds the data folder.
+const exitInUse = 3
+
+// lockData takes the data folder for this process's life. On failure it
+// prints one fixed line and returns the exit code to leave with.
+func lockData(dir string) (*store.DirLock, int) {
+	lock, err := store.LockDir(dir)
+	switch {
+	case err == nil:
+		return lock, 0
+	case errors.Is(err, store.ErrLocked):
+		fmt.Fprintln(os.Stderr, "companion-bridges: another companion-bridges is using this data folder")
+		return nil, exitInUse
+	default:
+		fmt.Fprintln(os.Stderr, "companion-bridges: the data folder did not open")
+		return nil, 1
+	}
+}
+
 func serve(args []string) int {
 	o, ok := parse("serve", args)
 	if !ok {
 		return 2
 	}
+	lock, code := lockData(o.data)
+	if lock == nil {
+		return code
+	}
+	defer lock.Release()
 	debugLog, closeLog := openDebugLog(o.debugLog)
 	defer closeLog()
 	out := protocol.NewWriter(os.Stdout)
@@ -237,6 +262,11 @@ func pair(args []string) int {
 	if !ok {
 		return 2
 	}
+	lock, code := lockData(o.data)
+	if lock == nil {
+		return code
+	}
+	defer lock.Release()
 	debugLog, closeLog := openDebugLog(o.debugLog)
 	defer closeLog()
 	view := &pairView{complete: make(chan string, 1), failed: make(chan struct{}, 1)}
