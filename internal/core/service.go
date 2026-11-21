@@ -26,7 +26,13 @@ import (
 
 const (
 	pendingPrefix = ".pending-"
-	asidePrefix   = ".old-"
+	// asidePrefix names a folder set aside for its account. Binaries before
+	// this one named such folders ".old-" and remove every ".old-" folder at
+	// start without a join, so a folder this one keeps because its join failed
+	// carries a name they leave alone. A ".old-" folder is renamed to this
+	// prefix before its join is tried.
+	asidePrefix       = ".aside-"
+	legacyAsidePrefix = ".old-"
 	// gonePrefix names a folder that history.delete is removing. Start
 	// removes any such folder, and no binary opens one.
 	gonePrefix = ".gone-"
@@ -303,10 +309,19 @@ func (s *Service) settleFolders(base string, entries []os.DirEntry) (inPlace, re
 			}
 			continue
 		}
-		if strings.HasPrefix(folder, asidePrefix) {
+		if isAside(folder) {
 			// A folder moved aside by a newer sign-in, and the stop came before
 			// it was removed. It is joined to the account below, because a
 			// binary from before this one moved folders aside with no join.
+			// One with the older name gets this binary's first, so an older
+			// binary run later does not remove it if the join fails.
+			if rest, ok := strings.CutPrefix(folder, legacyAsidePrefix); ok {
+				if renameDir(filepath.Join(base, folder), filepath.Join(base, asidePrefix+rest)) == nil {
+					folder = asidePrefix + rest
+				} else {
+					s.logf("a folder set aside could not be renamed")
+				}
+			}
 			asides = append(asides, folder)
 			continue
 		}
@@ -369,10 +384,19 @@ func (s *Service) moveAside(base, folder, account string) string {
 	return aside
 }
 
+// isAside reports whether a folder's name is one set aside, by this binary
+// or by an older one.
+func isAside(folder string) bool {
+	return strings.HasPrefix(folder, asidePrefix) || strings.HasPrefix(folder, legacyAsidePrefix)
+}
+
 // asideAccount returns the account a folder set aside belongs to: its name
 // without the prefix and the time after the last "-".
 func asideAccount(folder string) string {
-	name := strings.TrimPrefix(folder, asidePrefix)
+	if !isAside(folder) {
+		return ""
+	}
+	name := strings.TrimPrefix(strings.TrimPrefix(folder, asidePrefix), legacyAsidePrefix)
 	i := strings.LastIndex(name, "-")
 	if i <= 0 {
 		return ""
@@ -492,7 +516,7 @@ func (s *Service) setAside(dir, account string) {
 // removeAside deletes an account folder that a newer sign-in replaced. It
 // holds the old linked device's keys, so it does not outlive the sign-in.
 func (s *Service) removeAside(dir string) {
-	if !strings.HasPrefix(filepath.Base(dir), asidePrefix) {
+	if !isAside(filepath.Base(dir)) {
 		return
 	}
 	if os.RemoveAll(dir) != nil {
@@ -1757,7 +1781,7 @@ func (s *Service) leftovers(base, account, own string) []string {
 			continue
 		}
 		switch {
-		case strings.HasPrefix(e.Name(), asidePrefix):
+		case isAside(e.Name()):
 			if asideAccount(e.Name()) == account {
 				out = append(out, dir)
 			}

@@ -95,9 +95,11 @@ A stop in the middle of signing in again can leave the new sign-in's folder
 beside the old one. At start the program settles every such folder before it
 opens any account: the sign-in marked complete last becomes the account, and
 the history of every older folder for that account joins it before the older
-folder goes. A folder set aside, named `.old-<account>-<time>`, is joined to
+folder goes. A folder set aside, named `.aside-<account>-<time>`, is joined to
 its account the same way; one with no account folder to join becomes that
-account's kept history. When a join or a move fails, nothing is removed: the
+account's kept history. Binaries before this one named such folders
+`.old-<account>-<time>`; one with that name is renamed to `.aside-` first and
+then joined the same way. When a join or a move fails, nothing is removed: the
 new sign-in opens from its own folder, the old folder is not opened, and the
 next start tries again. One folder and one account never open twice in one
 process.
@@ -479,5 +481,21 @@ each with a default. A folder from 74985f1 or 1ea3add (layout 0) or 44f9be3
 (layout 1) opens and keeps everything. Binaries from before c4fa4f7 name
 every column they write, so their writes still work on layout 2; binaries
 from c4fa4f7 on, 44f9be3 among them, refuse a layout 2 file.
+
+### Running an older binary on a newer folder
+
+Binaries 74985f1, 1ea3add, 44f9be3 and 3c93111 remove every `.old-` folder at
+start without a join, settle every `.pending-` folder, and leave any other
+folder whose name starts with `.` alone. So this binary names a folder it
+keeps after a failed join `.aside-`, and a folder `history.delete` is removing
+`.gone-`. After a downgrade:
+
+- A `.aside-` folder is neither opened nor removed. Its history does not show
+  until this binary, or a later one, starts again and joins it.
+- A `.gone-` folder stays on the drive until this binary starts again and
+  removes it. An older binary never opens it.
+- A folder with kept history opens in 3c93111 as signed out with its history,
+  and in 1ea3add and 74985f1 as signed out. 44f9be3 refuses its layout 2
+  `messages.db` and lists it as `folder_did_not_open`.
 
 `go.mod` pins the connector and mautrix-go to exact commits.

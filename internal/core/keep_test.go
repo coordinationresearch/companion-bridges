@@ -322,7 +322,7 @@ func TestTwoLogoutsOfOneAccountTakeTurns(t *testing.T) {
 // is joined to the account at the next start and then goes.
 func TestStartJoinsAFolderSetAside(t *testing.T) {
 	dir, fake := signedIn(t)
-	aside := filepath.Join(dir, "fake", asidePrefix+fakeAccount+"-1700000000")
+	aside := filepath.Join(dir, "fake", legacyAsidePrefix+fakeAccount+"-1700000000")
 	seedThree(t, aside)
 	must(t, os.WriteFile(filepath.Join(aside, "bridge.db"), []byte(fakeAccount), 0o600))
 	h := start(t, dir, fake)

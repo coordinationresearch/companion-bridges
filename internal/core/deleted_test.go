@@ -3,8 +3,44 @@ package core
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+// A folder the head keeps because its join failed must not carry a name an
+// older binary takes for its own leftover: binaries 74985f1, 1ea3add, 44f9be3
+// and 3c93111 remove every folder named ".old-..." at start, and settle every
+// ".pending-..." one. The head renames such a folder, from an older binary
+// too, before it tries the join.
+func TestAFolderKeptAfterAFailedJoinHasANameOlderBinariesLeave(t *testing.T) {
+	for _, old := range []string{".old-", ".pending-"} {
+		if strings.HasPrefix(asidePrefix, old) {
+			t.Fatalf("the head names folders set aside %q, which older binaries match as %q", asidePrefix, old)
+		}
+	}
+	dir, fake := signedIn(t)
+	newerFolder(t, dir) // no join can write into a newer layout
+	legacy := filepath.Join(dir, "fake", ".old-"+fakeAccount+"-1700000000")
+	seedThree(t, legacy)
+	h := start(t, dir, fake)
+	h.svc.Close()
+	var kept []string
+	for _, name := range hiddenFolders(t, dir) {
+		if strings.HasPrefix(name, ".old-") {
+			t.Errorf("a folder the head kept is still named for older binaries: %s", name)
+		}
+		if strings.HasPrefix(name, asidePrefix) {
+			kept = append(kept, name)
+		}
+	}
+	if len(kept) != 1 {
+		t.Fatalf("folders set aside: %v", kept)
+	}
+	// The next start still finds it as the account's.
+	if asideAccount(kept[0]) != fakeAccount {
+		t.Errorf("the folder set aside names %q", asideAccount(kept[0]))
+	}
+}
 
 // history.delete removes every folder of the account: a folder set aside
 // whose join failed and a finished sign-in's folder that never settled
