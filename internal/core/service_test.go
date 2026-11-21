@@ -455,6 +455,36 @@ func TestEventsReplayAndSeqOnlyGrows(t *testing.T) {
 	}
 }
 
+// more is true only when events newer than the last one answered were there
+// at the same moment. A page that is full and ends at the newest event says
+// false, so a reader does not ask again for nothing.
+func TestEventsSinceSaysWhenThereAreMore(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	for _, key := range []string{"a", "b", "c", "d"} {
+		h.ok("send", map[string]any{"chat": ownChatID, "key": key, "text": "n"})
+	}
+	latest := h.ok("hello", nil)["seq"].(float64)
+	cases := []struct {
+		name   string
+		seq    float64
+		events int
+		more   bool
+	}{
+		{"a full page with newer events after it", 0, 2, true},
+		{"a full page that ends at the newest event", latest - 2, 2, false},
+		{"a short page", latest - 1, 1, false},
+		{"nothing new", latest, 0, false},
+	}
+	for _, c := range cases {
+		res := h.ok("events.since", map[string]any{"seq": c.seq, "limit": 2})
+		if n := len(res["events"].([]any)); n != c.events || res["more"] != c.more || res["latest"].(float64) != latest {
+			t.Errorf("%s: %d events, more %v, latest %v; want %d events, more %v, latest %v", c.name, n, res["more"], res["latest"], c.events, c.more, latest)
+		}
+	}
+}
+
 func TestSignInByQRAndFileModes(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	fake := newFake()

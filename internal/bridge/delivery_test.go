@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"maunium.net/go/mautrix"
@@ -238,8 +239,27 @@ func TestBatchAppliesAnEditToAMessageInTheSameRun(t *testing.T) {
 	if msg == nil || msg.Text != "fixture first, edited" || msg.EditedTS != 1500 || msg.TS != 1000 {
 		t.Fatalf("the edit in the run was not applied: %+v", msg)
 	}
-	if _, messages, _ := m.st.Counts(); messages != 1 {
-		t.Errorf("want 1 row, got %d", messages)
+	// The row alone does not show the order: an edit read before its message
+	// is kept as the message, and the row ends up the same. The counts show
+	// that the edit found the message already stored.
+	line, _ := m.calls.line()
+	if !strings.Contains(line, "edit applied=1") || strings.Contains(line, "edit stored as a message") {
+		t.Errorf("the edit was read before the message it changes: %s", line)
+	}
+	// An edit that names its message only by the event it replaces has no
+	// other way to find it, so read too early it is dropped.
+	e2, x2 := textEvent(m, ghost.GetMXID(), "m2", "fixture second", 2000)
+	body2 := &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture second, edited"}
+	body2.SetEdit(e2.ID)
+	edit2 := &event.Event{Type: event.EventMessage, Sender: ghost.GetMXID(), Timestamp: 2500, ID: "$edit2", Content: event.Content{Parsed: body2}}
+	if _, err := m.BatchSend(ctx, fixtureRoom, &mautrix.ReqBeeperBatchSend{Events: []*event.Event{edit2, e2}}, []*bridgev2.MatrixSendExtra{nil, x2}); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := m.st.GetMessage(fixtureChat, "m2", ""); msg == nil || msg.Text != "fixture second, edited" || msg.EditedTS != 2500 {
+		t.Errorf("an edit with no message ID, ahead of its message in the run: %+v", msg)
+	}
+	if _, messages, _ := m.st.Counts(); messages != 2 {
+		t.Errorf("want 2 rows, got %d", messages)
 	}
 	if chat, _ := m.st.GetChat(fixtureChat); chat.Unread != 0 {
 		t.Errorf("older history counted as unread: %d", chat.Unread)

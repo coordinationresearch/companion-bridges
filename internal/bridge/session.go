@@ -82,8 +82,9 @@ type Session struct {
 
 const callLogEvery = 30 * time.Second
 
-// stopTimeout is how long Close waits for the Network to disconnect.
-const stopTimeout = 10 * time.Second
+// stopTimeout is how long Close waits for the Network to disconnect. It is
+// a variable so a test can shorten the wait.
+var stopTimeout = 10 * time.Second
 
 // logCalls writes the stand-in's counts while the Session runs, and once
 // more when it closes.

@@ -263,7 +263,9 @@ func (v *pairView) step(step *core.Step, raw []byte) {
 			fmt.Printf("This code lasts until %s. A new one follows.\n", time.UnixMilli(step.ExpiresAt).Format("15:04:05"))
 		}
 	case core.StepComplete:
-		var full struct{ Data struct{ Step struct{ Account string } } }
+		var full struct {
+			Data struct{ Step struct{ Account string } }
+		}
 		json.Unmarshal(raw, &full)
 		select {
 		case v.complete <- full.Data.Step.Account:
