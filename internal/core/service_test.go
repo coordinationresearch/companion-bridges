@@ -1123,3 +1123,26 @@ func checkModes(t *testing.T, dir string) {
 		t.Fatalf("only %d paths checked", count)
 	}
 }
+
+// A Network whose folder cannot be listed has no account to report, and the
+// ready signal must still come, or every account reads as connecting forever.
+func TestReadyComesWhenANetworkFolderCannotBeListed(t *testing.T) {
+	dir := t.TempDir()
+	fake := newFake()
+	// A file where the Network's folder belongs.
+	if err := os.WriteFile(filepath.Join(dir, fake.Name()), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(dir, Build{}, nil, nil, fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{t: t, dir: dir, fake: fake, svc: svc}
+	defer svc.Close()
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if after := h.ok("accounts", nil); after["ready"] != true {
+		t.Errorf("ready is %v", after["ready"])
+	}
+}

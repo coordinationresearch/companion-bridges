@@ -54,7 +54,10 @@ type Service struct {
 	startDone chan struct{} // closes when Start returns; nil before Start
 	ready     bool          // Start has tried every account folder
 	failed    []failedFolder
-	starting  map[string]bool // Networks with a login.start between its check and its listing
+	// failedNetworks names each Network whose own folder did not open at
+	// start, so none of its accounts could be listed.
+	failedNetworks []string
+	starting map[string]bool // Networks with a login.start between its check and its listing
 	bg        sync.WaitGroup
 
 	stop     chan struct{}
@@ -157,12 +160,16 @@ func (s *Service) Start(ctx context.Context) error {
 func (s *Service) openFolders(ctx context.Context) error {
 	for _, name := range s.order {
 		base := filepath.Join(s.dataDir, name)
+		// A Network whose folder cannot be made or listed has no account to
+		// report. The others still open, and the ready signal still comes.
 		if err := store.EnsureDir(base); err != nil {
-			return err
+			s.logf("a network folder did not open")
+			continue
 		}
 		entries, err := os.ReadDir(base)
 		if err != nil {
-			return err
+			s.logf("a network folder did not open")
+			continue
 		}
 		for _, e := range entries {
 			if !e.IsDir() {
@@ -201,7 +208,6 @@ func (s *Service) openFolders(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
 }
 
 // settlePending gives a finished sign-in's folder its account name, and
@@ -646,6 +652,7 @@ func (s *Service) accounts() (any, error) {
 	s.mu.Lock()
 	slots := append([]*slot(nil), s.slots...)
 	failed := append([]failedFolder(nil), s.failed...)
+	failedNetworks := append([]string{}, s.failedNetworks...)
 	ready := s.ready
 	s.mu.Unlock()
 	out := []accountOut{}
