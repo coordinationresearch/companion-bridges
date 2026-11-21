@@ -53,6 +53,12 @@ func (r *recSink) count(e string) int {
 	return n
 }
 
+func (r *recSink) reset() {
+	r.mu.Lock()
+	r.events = nil
+	r.mu.Unlock()
+}
+
 func (r *recSink) State(state, code string)             { r.note("state " + state) }
 func (r *recSink) ChatChanged(chat, reason string)      { r.note("chat " + reason) }
 func (r *recSink) ChatGone(chat string)                 { r.note("chat gone") }

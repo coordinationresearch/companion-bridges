@@ -765,10 +765,15 @@ func (a *api) SendState(ctx context.Context, roomID id.RoomID, eventType event.T
 	switch {
 	case !ok:
 	case eventType == event.StateRoomName:
+		// A name names a Chat that is stored and never makes one: bridgev2 can
+		// send it for a Chat that was just deleted, as it can a member change.
+		parse(eventType, content)
 		if name, ok := content.Parsed.(*event.RoomNameEventContent); ok {
-			a.m.st.EnsureChat(string(key.ID), string(key.Receiver), "")
-			a.m.st.SetChatName(string(key.ID), name.Name)
-			a.m.sink.ChatChanged(string(key.ID), "name")
+			if named, err := a.m.st.RenameChat(string(key.ID), name.Name); err == nil && named {
+				a.m.sink.ChatChanged(string(key.ID), "name")
+			} else if err == nil {
+				a.m.calls.hit("name dropped: Chat not stored")
+			}
 		}
 	case eventType == event.StateMember:
 		// bridgev2 reports each member of a Chat it already made this way:

@@ -228,9 +228,10 @@ These fields are all optional additions to protocol 2.
   other member's display name. `none`: nothing names the Chat, and `name` is
   empty. The program never makes a name from an ID.
 
-Members are stored only for a Chat the program holds. A member change the
-Network reports for a Chat that was deleted, or never made, is dropped: it
-makes no Chat and sends no event. Deleting a Chat deletes its members.
+Members are stored only for a Chat the program holds. A member change or a
+new Chat name the Network reports for a Chat that was deleted, or never made,
+is dropped: it makes no Chat and sends no event. Deleting a Chat deletes its
+members.
 
 A folder made before members were stored gets each one-to-one Chat's two
 members the next time it opens. A group gets its members when the Network next

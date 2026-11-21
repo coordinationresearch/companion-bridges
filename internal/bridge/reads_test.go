@@ -339,6 +339,48 @@ func TestMemberChangeNeverMakesAChat(t *testing.T) {
 	late() // a Chat that was deleted
 }
 
+// A room name, like a member change, must not bring back a Chat that was
+// deleted or make one that was never made. A stored Chat still takes it.
+func TestRoomNameNeverMakesAChat(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	key := networkid.PortalKey{ID: fixtureGroup}
+	room := m.GenerateDeterministicRoomID(key)
+	bot := m.BotIntent()
+	name := func(text string) {
+		t.Helper()
+		if _, err := bot.SendState(ctx, room, event.StateRoomName, "", &event.Content{Parsed: &event.RoomNameEventContent{Name: text}}, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	late := func() {
+		t.Helper()
+		name("Fixture Late Name")
+		if c, _ := m.st.GetChat(fixtureGroup); c != nil {
+			t.Fatalf("a room name made a Chat: %+v", c)
+		}
+		if n := sink.count("chat name"); n != 0 {
+			t.Fatalf("a room name for a Chat that is not stored sent %d events", n)
+		}
+	}
+	late() // a Chat that was never made
+	if _, err := bot.CreateRoom(ctx, &mautrix.ReqCreateRoom{BeeperLocalRoomID: room}); err != nil {
+		t.Fatal(err)
+	}
+	name("Fixture Group")
+	if c, _ := m.st.GetChat(fixtureGroup); c == nil || c.Name != "Fixture Group" || c.Kind != "group" {
+		t.Fatalf("a stored Chat did not take its name: %+v", c)
+	}
+	if n := sink.count("chat name"); n != 1 {
+		t.Fatalf("a stored Chat's name sent %d events, want 1", n)
+	}
+	sink.reset()
+	if err := bot.DeleteRoom(ctx, room, false); err != nil {
+		t.Fatal(err)
+	}
+	late() // a Chat that was deleted
+}
+
 // saidAdapter answers what the Network said about a Chat's history.
 type saidAdapter struct {
 	Adapter

@@ -241,6 +241,12 @@ func (s *Store) SetChatName(id, name string) error {
 	return err
 }
 
+// RenameChat names a Chat that is stored and reports whether it is. It never
+// makes a Chat.
+func (s *Store) RenameChat(id, name string) (bool, error) {
+	return changed(s.db.Exec(`UPDATE chats SET name = ? WHERE id = ?`, name, id))
+}
+
 // SetChatUnread sets a Chat's unread count.
 func (s *Store) SetChatUnread(id string, unread int) error {
 	_, err := s.db.Exec(`UPDATE chats SET unread = ? WHERE id = ?`, unread, id)
