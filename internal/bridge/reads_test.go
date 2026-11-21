@@ -248,6 +248,50 @@ func openFixtureSession(t *testing.T, dir string, st *store.Store) *Session {
 	return sess
 }
 
+// Every resync of a Chat invites and joins the account again, as the Owner
+// and as the account's own ghost. None of it is a change, so none sends an
+// event.
+func TestResyncOfTheAccountSendsNothing(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	m.self = func() networkid.UserID { return fixtureAccount }
+	key := networkid.PortalKey{ID: fixtureGroup}
+	room := m.GenerateDeterministicRoomID(key)
+	bot := m.BotIntent()
+	own := m.FormatGhostMXID(fixtureAccount)
+	if _, err := bot.CreateRoom(ctx, &mautrix.ReqCreateRoom{
+		BeeperLocalRoomID:    room,
+		BeeperInitialMembers: []id.UserID{botMXID, m.FormatGhostMXID(fixtureOther), ownerMXID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for round := 0; round < 3; round++ {
+		for _, who := range []id.UserID{ownerMXID, own, m.FormatGhostMXID(fixtureOther)} {
+			for _, membership := range []event.Membership{event.MembershipInvite, event.MembershipJoin} {
+				if _, err := bot.SendState(ctx, room, event.StateMember, who.String(), &event.Content{Parsed: &event.MemberEventContent{Membership: membership}}, time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := m.GhostIntent(fixtureAccount).EnsureJoined(ctx, room); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.flushMembers()
+	if n := sink.count("chat members"); n != 0 {
+		t.Errorf("a resync that changed nothing sent %d member events", n)
+	}
+	m.calls.mu.Lock()
+	stored := m.calls.n["member change stored"]
+	m.calls.mu.Unlock()
+	if stored != 0 {
+		t.Errorf("a resync that changed nothing stored %d member changes", stored)
+	}
+	if got := memberIDs(t, m, fixtureGroup); !sameMemberSet(got, store.Member{ID: fixtureOther}, store.Member{ID: fixtureAccount, Self: true}) {
+		t.Errorf("members after the resync: %+v", got)
+	}
+}
+
 // saidAdapter answers what the Network said about a Chat's history.
 type saidAdapter struct {
 	Adapter

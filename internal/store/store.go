@@ -609,9 +609,11 @@ func sameMembers(a, b []Member) bool {
 	return true
 }
 
-// changeMembers runs change in one transaction and reports whether the
-// Chat's member list is different afterwards.
-func (s *Store) changeMembers(chat string, change func(tx *sql.Tx) error) (bool, error) {
+// SetMembers replaces a Chat's member list and reports whether it changed.
+// It reads the whole list twice, which is right for a list that arrives
+// whole, once, with a new Chat. A single member goes through AddMember or
+// RemoveMember.
+func (s *Store) SetMembers(chat string, members []Member) (bool, error) {
 	before, err := s.Members(chat)
 	if err != nil {
 		return false, err
@@ -620,9 +622,14 @@ func (s *Store) changeMembers(chat string, change func(tx *sql.Tx) error) (bool,
 	if err != nil {
 		return false, err
 	}
-	if err := change(tx); err != nil {
-		tx.Rollback()
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM members WHERE chat = ?`, chat); err != nil {
 		return false, err
+	}
+	for _, m := range members {
+		if err := putMember(tx, chat, m); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
@@ -631,39 +638,54 @@ func (s *Store) changeMembers(chat string, change func(tx *sql.Tx) error) (bool,
 	return !sameMembers(before, after), err
 }
 
-// SetMembers replaces a Chat's member list and reports whether it changed.
-func (s *Store) SetMembers(chat string, members []Member) (bool, error) {
-	return s.changeMembers(chat, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`DELETE FROM members WHERE chat = ?`, chat); err != nil {
-			return err
-		}
-		for _, m := range members {
-			if err := putMember(tx, chat, m); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+// changed reports whether a statement wrote any row.
+func changed(res sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // AddMember adds one member to a Chat and reports whether the list changed.
+// It never reads the list: one statement writes the row and its result says
+// whether anything changed, so a group's members cost the same each however
+// many there are. A member who is already there writes nothing.
+//
+// A person's ID that the Chat holds as the account itself stays the account.
 func (s *Store) AddMember(chat string, m Member) (bool, error) {
-	return s.changeMembers(chat, func(tx *sql.Tx) error { return putMember(tx, chat, m) })
+	if !m.Self {
+		return changed(s.db.Exec(`INSERT INTO members (chat, member, is_self) VALUES (?, ?, 0)
+			ON CONFLICT (chat, member) DO NOTHING`, chat, m.ID))
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	wrote, err := changed(tx.Exec(`INSERT INTO members (chat, member, is_self) VALUES (?, ?, 1)
+		ON CONFLICT (chat, member) DO UPDATE SET is_self = 1 WHERE is_self = 0`, chat, m.ID))
+	if err != nil || !wrote {
+		// The account is already there under this ID, which a resync of the
+		// Chat reports again and again.
+		return false, err
+	}
+	// One row for the account itself, whichever of its IDs came last.
+	if _, err := tx.Exec(`DELETE FROM members WHERE chat = ? AND is_self = 1 AND member != ?`, chat, m.ID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // RemoveMember takes one member out of a Chat and reports whether the list
-// changed. The account itself is found by its mark, not its ID, and another
-// person only by an ID that is not the account's.
+// changed, from the one statement's result. The account itself is found by
+// its mark, not its ID, and another person only by an ID that is not the
+// account's.
 func (s *Store) RemoveMember(chat string, m Member) (bool, error) {
-	return s.changeMembers(chat, func(tx *sql.Tx) error {
-		var err error
-		if m.Self {
-			_, err = tx.Exec(`DELETE FROM members WHERE chat = ? AND is_self = 1`, chat)
-		} else {
-			_, err = tx.Exec(`DELETE FROM members WHERE chat = ? AND member = ? AND is_self = 0`, chat, m.ID)
-		}
-		return err
-	})
+	if m.Self {
+		return changed(s.db.Exec(`DELETE FROM members WHERE chat = ? AND is_self = 1`, chat))
+	}
+	return changed(s.db.Exec(`DELETE FROM members WHERE chat = ? AND member = ? AND is_self = 0`, chat, m.ID))
 }
 
 // ChatsWithoutMembers lists the Chats of one kind that have no member stored.
