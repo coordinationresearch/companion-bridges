@@ -167,6 +167,13 @@ An `account.state` event can come before `accounts` lists that account: the
 account connects while its folder opens and is listed once the folder has
 opened. A reader keeps such a state and does not drop it as unknown.
 
+Every event the Network causes carries its account. A sign-in's account is not
+known until the program has settled it, so what the Network sends between
+completing the sign-in and that point (states, Chats, messages, progress) is
+held and sent, in order, with the account once it is known. A sign-in the
+program refuses or undoes sends none of it. A slot holds at most 10,000 such
+events and drops any past that; a reader reads state afresh after a sign-in.
+
 When a Network's own folder cannot be made or listed, none of its accounts can
 be named. The program then sends one `account.state` event with that
 `network`, an empty `account`, state `error` and code `folder_did_not_open`,

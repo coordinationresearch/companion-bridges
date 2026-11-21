@@ -101,7 +101,17 @@ type slot struct {
 	lastStep    *Step
 	progressAt  time.Time
 	closed      bool
+	// holding is set while the slot's account is not known: a sign-in whose
+	// Network may have completed before the program has settled it. What the
+	// Network sends meanwhile waits in held, and is sent with the account once
+	// it is known, or dropped when the sign-in is not kept.
+	holding bool
+	held    []func()
 }
+
+// maxHeld bounds the events a slot holds while its account is not known.
+// Past it they are dropped; a reader reads state afresh after a sign-in.
+const maxHeld = 10000
 
 // New opens the data folder. out may be nil when nothing listens for events.
 func New(dataDir string, build Build, out *protocol.Writer, logw io.Writer, networks ...Network) (*Service, error) {
@@ -590,6 +600,7 @@ func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, err
 		text, _ := os.ReadFile(filepath.Join(dir, markerFile))
 		sl.account = strings.TrimSpace(string(text))
 	}
+	sl.holding = sl.account == ""
 	var sess Session
 	if kept {
 		sess, err = s.networks[network].OpenKept(ctx, dir, st, sl.account)
@@ -627,7 +638,48 @@ func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, err
 	}
 	s.slots = append(s.slots, sl)
 	s.mu.Unlock()
+	if account != "" {
+		sl.release()
+	}
 	return sl, nil
+}
+
+// sink sends an event the Network caused, by running fn, or holds it while
+// the slot's account is not known. Without the account the event would name
+// none, so history.delete could not find it and its Chat IDs would be wrong.
+func (sl *slot) sink(fn func()) {
+	sl.mu.Lock()
+	if sl.holding {
+		if !sl.closed && len(sl.held) < maxHeld {
+			sl.held = append(sl.held, fn)
+		}
+		sl.mu.Unlock()
+		return
+	}
+	sl.mu.Unlock()
+	fn()
+}
+
+// release sends the events held while the account was not known, in the
+// order they came, now that it is. One that comes meanwhile waits its turn.
+func (sl *slot) release() {
+	for {
+		sl.mu.Lock()
+		fns := sl.held
+		sl.held = nil
+		if len(fns) == 0 || sl.closed {
+			sl.held, sl.holding = nil, sl.closed
+			sl.mu.Unlock()
+			return
+		}
+		sl.mu.Unlock()
+		for _, fn := range fns {
+			func() {
+				defer safe.Catch("an event from the Network")
+				fn()
+			}()
+		}
+	}
 }
 
 func (sl *slot) close() {
@@ -637,6 +689,8 @@ func (sl *slot) close() {
 		return
 	}
 	sl.closed = true
+	// Events held for an account that was never known are dropped.
+	sl.held = nil
 	cancel := sl.loginCancel
 	sl.mu.Unlock()
 	if cancel != nil {
@@ -1015,46 +1069,54 @@ func (sl *slot) State(state, code string) {
 	sl.state, sl.code = state, code
 	sl.mu.Unlock()
 	if !same {
-		sl.emit("account.state", map[string]any{"state": state, "code": code})
+		sl.sink(func() { sl.emit("account.state", map[string]any{"state": state, "code": code}) })
 	}
 }
 
 // ChatChanged implements Sink.
 func (sl *slot) ChatChanged(chat, reason string) {
 	defer safe.Catch("an event from the Network")
-	c, err := sl.st.GetChat(chat)
-	if err != nil || c == nil {
-		return
-	}
-	sl.emit("chat.changed", map[string]any{"chat": sl.chatOut(*c), "reason": reason})
+	sl.sink(func() {
+		c, err := sl.st.GetChat(chat)
+		if err != nil || c == nil {
+			return
+		}
+		sl.emit("chat.changed", map[string]any{"chat": sl.chatOut(*c), "reason": reason})
+	})
 }
 
 // ChatGone implements Sink.
 func (sl *slot) ChatGone(chat string) {
 	defer safe.Catch("an event from the Network")
-	sl.emit("chat.changed", map[string]any{"chat": map[string]any{"id": chatID(sl.network, sl.accountName(), chat)}, "reason": "gone"})
+	sl.sink(func() {
+		sl.emit("chat.changed", map[string]any{"chat": map[string]any{"id": chatID(sl.network, sl.accountName(), chat)}, "reason": "gone"})
+	})
 }
 
 // MessageNew implements Sink.
 func (sl *slot) MessageNew(m store.Message) {
 	defer safe.Catch("an event from the Network")
-	sl.emit("message.new", map[string]any{"message": sl.messageOut(m)})
+	sl.sink(func() { sl.emit("message.new", map[string]any{"message": sl.messageOut(m)}) })
 }
 
 // MessageChanged implements Sink.
 func (sl *slot) MessageChanged(chat, id, part string) {
 	defer safe.Catch("an event from the Network")
-	m, err := sl.st.GetMessage(chat, id, part)
-	if err != nil || m == nil {
-		return
-	}
-	sl.emit("message.changed", map[string]any{"message": sl.messageOut(*m)})
+	sl.sink(func() {
+		m, err := sl.st.GetMessage(chat, id, part)
+		if err != nil || m == nil {
+			return
+		}
+		sl.emit("message.changed", map[string]any{"message": sl.messageOut(*m)})
+	})
 }
 
 // MessageGone implements Sink.
 func (sl *slot) MessageGone(chat, id, part string) {
 	defer safe.Catch("an event from the Network")
-	sl.emit("message.gone", map[string]any{"chat": chatID(sl.network, sl.accountName(), chat), "id": id, "part": part})
+	sl.sink(func() {
+		sl.emit("message.gone", map[string]any{"chat": chatID(sl.network, sl.accountName(), chat), "id": id, "part": part})
+	})
 }
 
 // Progress implements Sink. It sends at most one line a second.
@@ -1067,7 +1129,7 @@ func (sl *slot) Progress(p Progress) {
 	}
 	sl.progressAt = time.Now()
 	sl.mu.Unlock()
-	sl.emit("sync.progress", p)
+	sl.sink(func() { sl.emit("sync.progress", p) })
 }
 
 // ---------- methods ----------
@@ -1371,6 +1433,9 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 	sl.account = step.Account
 	sl.loginCancel = nil
 	sl.mu.Unlock()
+	// What the Network sent since it completed the sign-in goes out now,
+	// with the account, so history.delete finds it.
+	sl.release()
 	s.mu.Lock()
 	delete(s.logins, sl.loginID)
 	s.mu.Unlock()
