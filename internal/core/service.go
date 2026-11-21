@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -732,29 +733,71 @@ func clamp(n, def, max int) int {
 	return n
 }
 
+// A page cursor is opaque to the caller: it sends back what the last answer
+// gave as next, and sends none to start at the newest.
+func encodeCursor(v any) string {
+	b, _ := json.Marshal(v)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// decodeCursor fills into from a cursor and reports whether there was one.
+func decodeCursor(cursor string, into any) (bool, error) {
+	if cursor == "" {
+		return false, nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil || json.Unmarshal(b, into) != nil {
+		return false, protocol.Err(protocol.CodeBadRequest)
+	}
+	return true, nil
+}
+
 func (s *Service) chatsList(params json.RawMessage) (any, error) {
 	var p struct {
 		Account string
-		Before  int64
+		Cursor  string
 		Limit   int
+		// Before was the cursor in protocol 1. It paged wrongly, so a caller
+		// that still sends it is told, not answered with page one again.
+		Before json.RawMessage
 	}
 	if err := decode(params, &p); err != nil {
 		return nil, err
+	}
+	if len(p.Before) > 0 {
+		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
 	sl, err := s.slotForAccountID(p.Account)
 	if err != nil {
 		return nil, err
 	}
+	var after *store.ChatCursor
+	var c store.ChatCursor
+	if has, err := decodeCursor(p.Cursor, &c); err != nil {
+		return nil, err
+	} else if has {
+		after = &c
+	}
 	limit := clamp(p.Limit, 100, 1000)
-	chats, err := sl.st.ListChats(p.Before, limit)
+	// One more than asked, so "more" is true only when a next page has a Chat.
+	chats, err := sl.st.ListChats(after, limit+1)
 	if err != nil {
 		return nil, err
+	}
+	more := len(chats) > limit
+	if more {
+		chats = chats[:limit]
 	}
 	out := make([]chatOut, 0, len(chats))
 	for _, c := range chats {
 		out = append(out, sl.chatOut(c))
 	}
-	return map[string]any{"chats": out, "more": len(chats) == limit}, nil
+	res := map[string]any{"chats": out, "more": more}
+	if more {
+		last := chats[len(chats)-1]
+		res["next"] = encodeCursor(store.ChatCursor{TS: last.LastTS, ID: last.ID})
+	}
+	return res, nil
 }
 
 func (s *Service) chatsGet(params json.RawMessage) (any, error) {
@@ -778,18 +821,30 @@ func (s *Service) chatsGet(params json.RawMessage) (any, error) {
 
 func (s *Service) messagesPage(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
-		Chat     string
-		BeforeTS int64  `json:"before_ts"`
-		BeforeID string `json:"before_id"`
-		Limit    int
-		Older    bool
+		Chat   string
+		Cursor string
+		Limit  int
+		Older  bool
+		// The cursor of protocol 1, refused for the reason chats.list gives.
+		BeforeTS json.RawMessage `json:"before_ts"`
+		BeforeID json.RawMessage `json:"before_id"`
 	}
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
+	if len(p.BeforeTS) > 0 || len(p.BeforeID) > 0 {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
 	sl, chat, err := s.slotForChat(p.Chat)
 	if err != nil {
 		return nil, err
+	}
+	var after *store.MessageCursor
+	var c store.MessageCursor
+	if has, err := decodeCursor(p.Cursor, &c); err != nil {
+		return nil, err
+	} else if has {
+		after = &c
 	}
 	limit := clamp(p.Limit, 50, 500)
 	fetched := false
@@ -798,15 +853,24 @@ func (s *Service) messagesPage(ctx context.Context, params json.RawMessage) (any
 		fetched = sl.sess.FetchOlder(fetchCtx, chat) == nil
 		cancel()
 	}
-	msgs, err := sl.st.Page(chat, p.BeforeTS, p.BeforeID, limit)
+	msgs, err := sl.st.Page(chat, after, limit+1)
 	if err != nil {
 		return nil, err
+	}
+	more := len(msgs) > limit
+	if more {
+		msgs = msgs[:limit]
 	}
 	out := make([]messageOut, 0, len(msgs))
 	for _, m := range msgs {
 		out = append(out, sl.messageOut(m))
 	}
-	return map[string]any{"messages": out, "more": len(msgs) == limit, "fetched_older": fetched}, nil
+	res := map[string]any{"messages": out, "more": more, "fetched_older": fetched}
+	if more {
+		last := msgs[len(msgs)-1]
+		res["next"] = encodeCursor(store.MessageCursor{TS: last.TS, ID: last.ID, Part: last.Part})
+	}
+	return res, nil
 }
 
 func (s *Service) messagesGet(params json.RawMessage) (any, error) {

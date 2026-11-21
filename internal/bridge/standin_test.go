@@ -139,7 +139,7 @@ func TestStandInCarriesWhatBridgev2Sends(t *testing.T) {
 	if err != nil || len(resp.EventIDs) != 4 {
 		t.Fatalf("BatchSend: %v", err)
 	}
-	page, _ := m.st.Page(fixtureChat, 0, "", 10)
+	page, _ := m.st.Page(fixtureChat, nil, 10)
 	if len(page) != 3 || page[0].ID != "m3" || page[2].ID != "m1" || !page[1].FromMe || page[0].FromMe {
 		t.Fatalf("history was not stored in order with its senders: %+v", page)
 	}

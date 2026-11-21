@@ -220,12 +220,24 @@ func (s *Store) GetChat(id string) (*Chat, error) {
 	return scanChat(s.db.QueryRow(`SELECT `+chatCols+` FROM chats WHERE id = ?`, id))
 }
 
-// ListChats returns Chats, newest first. before is a last_ts to page below, or 0.
-func (s *Store) ListChats(before int64, limit int) ([]Chat, error) {
-	if before <= 0 {
-		before = 1<<62 - 1
+// ChatCursor names the last Chat of a page. The next page starts after it.
+type ChatCursor struct {
+	TS int64  `json:"t"`
+	ID string `json:"i"`
+}
+
+// ListChats returns Chats, newest first and by ID among Chats with the same
+// last_ts, which is 0 for every Chat with no message yet. after is the last
+// Chat of the page before, or nil to start at the newest.
+func (s *Store) ListChats(after *ChatCursor, limit int) ([]Chat, error) {
+	var rows *sql.Rows
+	var err error
+	if after == nil {
+		rows, err = s.db.Query(`SELECT `+chatCols+` FROM chats ORDER BY last_ts DESC, id LIMIT ?`, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT `+chatCols+` FROM chats WHERE last_ts < ? OR (last_ts = ? AND id > ?)
+			ORDER BY last_ts DESC, id LIMIT ?`, after.TS, after.TS, after.ID, limit)
 	}
-	rows, err := s.db.Query(`SELECT `+chatCols+` FROM chats WHERE last_ts < ? ORDER BY last_ts DESC, id LIMIT ?`, before, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -369,15 +381,29 @@ func (s *Store) UnreadAfter(chat string, ts int64) (int, error) {
 	return n, err
 }
 
-// Page returns up to limit messages of a Chat older than (beforeTS,
-// beforeID), newest first. A zero beforeTS starts at the newest.
-func (s *Store) Page(chat string, beforeTS int64, beforeID string, limit int) ([]Message, error) {
-	if beforeTS <= 0 {
-		beforeTS = 1<<62 - 1
+// MessageCursor names the last message part of a page. The next page starts
+// after it.
+type MessageCursor struct {
+	TS   int64  `json:"t"`
+	ID   string `json:"i"`
+	Part string `json:"p"`
+}
+
+// Page returns up to limit message parts of a Chat, newest first, with the
+// parts of one message in part order. after is the last part of the page
+// before, or nil to start at the newest. The part is in the cursor so that
+// a message split across two pages loses none of its parts.
+func (s *Store) Page(chat string, after *MessageCursor, limit int) ([]Message, error) {
+	var rows *sql.Rows
+	var err error
+	if after == nil {
+		rows, err = s.db.Query(`SELECT `+msgCols+` FROM messages WHERE chat = ?
+			ORDER BY ts DESC, id DESC, part LIMIT ?`, chat, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT `+msgCols+` FROM messages
+			WHERE chat = ? AND (ts < ? OR (ts = ? AND id < ?) OR (ts = ? AND id = ? AND part > ?))
+			ORDER BY ts DESC, id DESC, part LIMIT ?`, chat, after.TS, after.TS, after.ID, after.TS, after.ID, after.Part, limit)
 	}
-	rows, err := s.db.Query(`SELECT `+msgCols+` FROM messages
-		WHERE chat = ? AND (ts < ? OR (ts = ? AND id < ?))
-		ORDER BY ts DESC, id DESC, part LIMIT ?`, chat, beforeTS, beforeTS, beforeID, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -526,6 +526,73 @@ func TestUnknownThingsGetFixedCodes(t *testing.T) {
 	}
 }
 
+// Paging follows the answer's next cursor. No cursor means the start, and
+// more is true only when another page holds something.
+func TestPagingByCursor(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	st := h.svc.slotFor("fake", fakeAccount).st
+	var parts []store.Message
+	for i := 0; i < 5; i++ {
+		// No message has arrived in these Chats, so every last_ts is 0.
+		if err := st.EnsureChat("1555555020"+string(rune('0'+i))+"@fake", "", "group"); err != nil {
+			t.Fatal(err)
+		}
+		parts = append(parts, store.Message{Chat: fakeOtherChat, ID: "split", Part: string(rune('a' + i)), TS: 1000})
+	}
+	st.EnsureChat(fakeOtherChat, "", "dm")
+	if _, err := st.InsertMessages(parts, false); err != nil {
+		t.Fatal(err)
+	}
+	walk := func(method, list string, params map[string]any) int {
+		t.Helper()
+		seen := map[string]bool{}
+		for round := 0; ; round++ {
+			if round > 10 {
+				t.Fatalf("%s never ended", method)
+			}
+			res := h.ok(method, params)
+			for _, item := range res[list].([]any) {
+				row := item.(map[string]any)
+				key, _ := json.Marshal([]any{row["id"], row["part"]})
+				if seen[string(key)] {
+					t.Fatalf("%s repeated %s", method, key)
+				}
+				seen[string(key)] = true
+			}
+			if res["more"] != true {
+				if res["next"] != nil {
+					t.Errorf("%s gave a next cursor on its last page", method)
+				}
+				return len(seen)
+			}
+			params["cursor"] = res["next"]
+		}
+	}
+	if n := walk("chats.list", "chats", map[string]any{"account": accountKey, "limit": 2}); n != 6 {
+		t.Errorf("chats.list by 2 listed %d of 6 Chats", n)
+	}
+	if n := walk("messages.page", "messages", map[string]any{"chat": otherChatID, "limit": 2}); n != 5 {
+		t.Errorf("messages.page by 2 returned %d of 5 parts", n)
+	}
+	// An exact fit has no next page.
+	if res := h.ok("chats.list", map[string]any{"account": accountKey, "limit": 6}); res["more"] != false {
+		t.Errorf("a page that holds every Chat says more: %v", res["more"])
+	}
+	for _, bad := range []map[string]any{
+		{"account": accountKey, "cursor": "not a cursor"},
+		{"account": accountKey, "before": 0},
+	} {
+		if _, code := h.call("chats.list", bad); code != protocol.CodeBadRequest {
+			t.Errorf("chats.list %v: got %q", bad, code)
+		}
+	}
+	if _, code := h.call("messages.page", map[string]any{"chat": otherChatID, "before_ts": 5}); code != protocol.CodeBadRequest {
+		t.Errorf("messages.page with the old cursor: got %q", code)
+	}
+}
+
 // checkModes fails when anything under dir can be read by someone else.
 func checkModes(t *testing.T, dir string) {
 	t.Helper()
