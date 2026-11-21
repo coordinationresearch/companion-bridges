@@ -45,6 +45,10 @@ type Adapter interface {
 	// an ID that means nothing outside the Network. It must never give a
 	// hidden ID as a phone number.
 	Handle(user networkid.UserID) core.Handle
+	// HistoryComplete reports whether the Network itself said it holds no
+	// history for the Chat older than what it has sent. It is false whenever
+	// the Network did not say so.
+	HistoryComplete(ctx context.Context, login *bridgev2.UserLogin, portal networkid.PortalID) bool
 	// CodeLifetime is how long the nth code of a sign-in stays valid.
 	CodeLifetime(n int) time.Duration
 	// Watch is called once per signed-in login. percent reports the
@@ -272,10 +276,13 @@ func (s *Session) seedMembers(ctx context.Context) {
 	}
 }
 
-// ReachedStart implements core.Session. bridgev2 keeps one history task
-// per Chat and marks it done when the connector answers a request for older
-// messages with "no more". Nothing else sets the mark with this program's
-// settings, and the connector takes it back when the phone sends more.
+// ReachedStart implements core.Session. Two things must both hold. The
+// Network said it holds nothing older for the Chat, which the Adapter
+// answers. And everything the Network sent has been stored: bridgev2 keeps
+// one history task per Chat and marks it done when the connector answers a
+// request for older messages with "no more", and the connector takes the
+// mark back when the phone sends more. The mark alone is not enough, because
+// the connector also says "no more" when the phone still holds history.
 func (s *Session) ReachedStart(ctx context.Context, chat string) bool {
 	c, err := s.st.GetChat(chat)
 	if err != nil || c == nil {
@@ -283,7 +290,11 @@ func (s *Session) ReachedStart(ctx context.Context, chat string) bool {
 	}
 	key := networkid.PortalKey{ID: networkid.PortalID(chat), Receiver: networkid.UserLoginID(c.Receiver)}
 	task, err := s.br.DB.BackfillTask.GetNextForPortal(ctx, key, true)
-	return err == nil && task != nil && task.IsDone
+	if err != nil || task == nil || !task.IsDone {
+		return false
+	}
+	login := s.login()
+	return login != nil && s.ad.HistoryComplete(ctx, login, key.ID)
 }
 
 // Handle implements core.Session.

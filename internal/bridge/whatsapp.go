@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"strings"
@@ -8,7 +9,9 @@ import (
 	"unicode/utf8"
 
 	"go.mau.fi/mautrix-whatsapp/pkg/connector"
+	"go.mau.fi/mautrix-whatsapp/pkg/connector/wadb"
 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"gopkg.in/yaml.v3"
@@ -180,6 +183,33 @@ func isPhoneNumber(s string) bool {
 		}
 	}
 	return true
+}
+
+// HistoryComplete reads what the phone said about the Chat in the history it
+// sent at sign-in, which the connector keeps. The connector's answer to a
+// request for older messages cannot be used for this: it says "no more" for
+// a Chat the history never included, and when the phone still holds more
+// that it will not or cannot send.
+func (WhatsApp) HistoryComplete(ctx context.Context, login *bridgev2.UserLogin, portal networkid.PortalID) bool {
+	client := waClient(login)
+	if client == nil || client.Main == nil || client.Main.DB == nil {
+		return false
+	}
+	jid, err := waid.ParsePortalID(portal)
+	if err != nil {
+		return false
+	}
+	conv, err := client.Main.DB.Conversation.Get(ctx, login.ID, jid)
+	return err == nil && historyComplete(conv)
+}
+
+// historyComplete reports whether the phone said it holds nothing older for
+// a conversation. No row means the history never included the Chat, and no
+// type means the phone did not say. Type 0 means more is on the phone, and
+// types 2 and 3 mean more is on the phone after an on-demand request.
+func historyComplete(conv *wadb.Conversation) bool {
+	return conv != nil && conv.EndOfHistoryTransferType != nil &&
+		*conv.EndOfHistoryTransferType == waHistorySync.Conversation_COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY
 }
 
 func (WhatsApp) Watch(login *bridgev2.UserLogin, percent func(int)) {

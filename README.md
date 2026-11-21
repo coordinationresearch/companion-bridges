@@ -175,12 +175,23 @@ keeps every part. The `before`, `before_ts` and `before_id` parameters of
 protocol 1 get `bad_request`.
 
 `messages.page` also answers `start`. It is `true` when the page ends at the
-Chat's first message: no stored part is older than the page, and the Network
-has said it holds no older history for the Chat. The program reads that from
-bridgev2's history task for the Chat, which is marked done when a request for
-older messages comes back with "no more". An empty page never sets `start`,
-because history may still be on its way, and the Network can take it back by
-sending more.
+Chat's first message: no stored part is older than the page, the Network has
+said it holds no older history for the Chat, and everything it sent is stored.
+An empty page never sets `start`, because history may still be on its way, and
+the Network can take it back by sending more.
+
+For WhatsApp the program reads two things. The history the phone sent at
+sign-in marks each Chat with an end-of-history type, which the connector keeps,
+and only "complete, no more messages remain on the phone" counts. bridgev2's
+history task for the Chat must also be done, which means the connector has
+handed over all it stored. The task alone is not enough: the connector also
+ends it for a Chat the history never included, and when the phone still holds
+more that it does not send.
+
+So `start: false` does not promise older messages. It stays `false` for a Chat
+the sign-in history left out, and for a Chat the phone first marked "more
+remains" even after later requests fetch all of it, because the connector
+does not keep the type that comes with those later answers.
 
 ### Chats
 

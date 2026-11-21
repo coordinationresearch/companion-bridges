@@ -2,10 +2,18 @@ package bridge
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-whatsapp/pkg/connector"
+	"go.mau.fi/mautrix-whatsapp/pkg/connector/wadb"
+	"go.mau.fi/mautrix-whatsapp/pkg/waid"
+	"go.mau.fi/util/dbutil"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -240,6 +248,85 @@ func openFixtureSession(t *testing.T, dir string, st *store.Store) *Session {
 	return sess
 }
 
+// saidAdapter answers what the Network said about a Chat's history.
+type saidAdapter struct {
+	Adapter
+	complete *bool
+}
+
+func (a saidAdapter) HistoryComplete(context.Context, *bridgev2.UserLogin, networkid.PortalID) bool {
+	return *a.complete
+}
+
+// WhatsApp says a Chat's history is complete with one value only. No row, no
+// value, "more remains on the phone" and both on-demand answers that leave
+// more on the phone are all not complete.
+func TestOnlyOneEndOfHistoryTypeIsComplete(t *testing.T) {
+	if historyComplete(nil) {
+		t.Error("a Chat the history never included is complete")
+	}
+	if historyComplete(&wadb.Conversation{}) {
+		t.Error("a conversation with no end-of-history type is complete")
+	}
+	for value := range waHistorySync.Conversation_EndOfHistoryTransferType_name {
+		kind := waHistorySync.Conversation_EndOfHistoryTransferType(value)
+		want := kind == waHistorySync.Conversation_COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY
+		if got := historyComplete(&wadb.Conversation{EndOfHistoryTransferType: &kind}); got != want {
+			t.Errorf("end-of-history type %d: complete is %v, want %v", value, got, want)
+		}
+	}
+	if len(waHistorySync.Conversation_EndOfHistoryTransferType_name) != 4 {
+		t.Errorf("the library has a new end-of-history type; decide what it means for start")
+	}
+	// A login that is not WhatsApp's own client has said nothing.
+	if (WhatsApp{}).HistoryComplete(context.Background(), &bridgev2.UserLogin{}, fixtureChat) {
+		t.Error("a login with no WhatsApp client says the history is complete")
+	}
+}
+
+// HistoryComplete reads the connector's own table, through the connector's
+// own query, for the Chat the portal names.
+func TestHistoryCompleteReadsTheConnectorsConversation(t *testing.T) {
+	ctx := context.Background()
+	raw, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "bridge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	db, err := dbutil.NewWithDB(raw, "sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := &connector.WhatsAppConnector{DB: wadb.New("fixture", db, zerolog.Nop())}
+	if err := conn.DB.Upgrade(ctx); err != nil {
+		t.Fatal(err)
+	}
+	login := &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: fixtureAccount}}
+	login.Client = &connector.WhatsAppClient{Main: conn, UserLogin: login}
+	chats := map[waHistorySync.Conversation_EndOfHistoryTransferType]types.JID{
+		waHistorySync.Conversation_COMPLETE_BUT_MORE_MESSAGES_REMAIN_ON_PRIMARY:                   types.NewJID("15555550120", types.DefaultUserServer),
+		waHistorySync.Conversation_COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY:                 types.NewJID("15555550121", types.DefaultUserServer),
+		waHistorySync.Conversation_COMPLETE_ON_DEMAND_SYNC_BUT_MORE_MSG_REMAIN_ON_PRIMARY:         types.NewJID("15555550122", types.DefaultUserServer),
+		waHistorySync.Conversation_COMPLETE_ON_DEMAND_SYNC_WITH_MORE_MSG_ON_PRIMARY_BUT_NO_ACCESS: types.NewJID("15555550124", types.DefaultUserServer),
+	}
+	for kind, jid := range chats {
+		row := wadb.NewConversation(fixtureAccount, jid, &waHistorySync.Conversation{EndOfHistoryTransferType: &kind}, time.Unix(1700000000, 0))
+		if err := conn.DB.Conversation.Put(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for kind, jid := range chats {
+		want := kind == waHistorySync.Conversation_COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY
+		if got := (WhatsApp{}).HistoryComplete(ctx, login, waid.MakePortalID(jid)); got != want {
+			t.Errorf("a Chat stored with end-of-history type %d: complete is %v, want %v", kind, got, want)
+		}
+	}
+	never := waid.MakePortalID(types.NewJID("15555550125", types.DefaultUserServer))
+	if (WhatsApp{}).HistoryComplete(ctx, login, never) {
+		t.Error("a Chat the history never included is complete")
+	}
+}
+
 // The first message is reached only when bridgev2's history task for the
 // Chat says the Network has no more, and stops being reached when the
 // Network takes that back.
@@ -275,6 +362,14 @@ func TestReachedStartFollowsTheHistoryTask(t *testing.T) {
 		NextDispatchMinTS: database.BackfillNextDispatchNever}); err != nil {
 		t.Fatal(err)
 	}
+	// The task is done when the connector answers "no more", which it also
+	// does for a Chat the history never included and when the phone still
+	// holds more. Only the Network's own word makes it the start.
+	if sess.ReachedStart(ctx, fixtureChat) {
+		t.Error("the history task is done, the Network did not say the history is complete, and start is reached")
+	}
+	said := true
+	sess.ad = saidAdapter{Adapter: sess.ad, complete: &said}
 	if !sess.ReachedStart(ctx, fixtureChat) {
 		t.Error("the Network said there is no older history, and start is not reached")
 	}
