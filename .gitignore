@@ -1,0 +1,6 @@
+/logs/
+/bin/
+/companion-bridges
+*.db
+*.db-wal
+*.db-shm

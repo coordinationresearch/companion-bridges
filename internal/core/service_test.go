@@ -1,0 +1,557 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
+	"github.com/coordinationresearch/companion-bridges/internal/store"
+)
+
+// Fixture IDs. The 555 numbers are not real.
+const (
+	fakeAccount   = "15555550100"
+	fakeOwnChat   = "15555550100@fake"
+	fakeOtherChat = "15555550123@fake"
+)
+
+// fakeNet is a Network with no network behind it.
+type fakeNet struct {
+	mu       sync.Mutex
+	calls    []string
+	sendErr  error
+	panicNow bool
+	steps    chan *Step
+}
+
+func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4)} }
+
+func (f *fakeNet) Name() string  { return "fake" }
+func (f *fakeNet) Flows() []Flow { return []Flow{{ID: "qr", Name: "QR"}} }
+
+func (f *fakeNet) called(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fakeNet) note(call string) {
+	f.mu.Lock()
+	f.calls = append(f.calls, call)
+	f.mu.Unlock()
+}
+
+type fakeSess struct {
+	net     *fakeNet
+	dir     string
+	st      *store.Store
+	sink    Sink
+	account string
+}
+
+// The fake keeps its sign-in in one file, as a real Network keeps bridge.db.
+func (f *fakeNet) Open(ctx context.Context, dir string, st *store.Store, sink Sink) (Session, error) {
+	s := &fakeSess{net: f, dir: dir, st: st, sink: sink}
+	if b, err := os.ReadFile(filepath.Join(dir, "bridge.db")); err == nil {
+		s.account = strings.TrimSpace(string(b))
+		sink.State(StateConnected, "")
+	}
+	return s, nil
+}
+
+func (s *fakeSess) Account() string { return s.account }
+func (s *fakeSess) OwnChats() []string {
+	if s.account == "" {
+		return nil
+	}
+	return []string{fakeOwnChat}
+}
+func (s *fakeSess) IsOwnChat(chat string) bool { return s.account != "" && chat == fakeOwnChat }
+
+func (s *fakeSess) LoginStart(ctx context.Context, flow string) (*Step, error) {
+	if flow != "qr" {
+		return nil, errors.New("unknown flow")
+	}
+	return &Step{Type: StepQR, QR: "fake-code-1", ExpiresAt: time.Now().Add(time.Minute).UnixMilli(), Waits: true}, nil
+}
+
+func (s *fakeSess) LoginWait(ctx context.Context) (*Step, error) {
+	select {
+	case step := <-s.net.steps:
+		if step.Type == StepComplete {
+			s.account = step.Account
+			if err := os.WriteFile(filepath.Join(s.dir, "bridge.db"), []byte(step.Account), 0o600); err != nil {
+				return nil, err
+			}
+		}
+		return step, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *fakeSess) LoginSubmit(ctx context.Context, fields map[string]string) (*Step, error) {
+	return nil, errors.New("no input steps")
+}
+func (s *fakeSess) LoginCancel()                     { s.net.note("cancel") }
+func (s *fakeSess) Logout(ctx context.Context) error { s.net.note("logout"); return nil }
+
+func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, error) {
+	s.net.note("send " + chat)
+	if s.net.panicNow {
+		panic("the process died here")
+	}
+	if s.net.sendErr != nil {
+		return nil, s.net.sendErr
+	}
+	return &Sent{ID: chat + ":" + fakeAccount + ":3EB0FAKE", Ref: "$ref-1", Sender: fakeAccount, TS: time.Now().UnixMilli()}, nil
+}
+
+func (s *fakeSess) React(ctx context.Context, chat string, target store.Message, emoji string) error {
+	s.net.note("react " + chat)
+	return nil
+}
+func (s *fakeSess) MarkRead(ctx context.Context, chat string, upTo *store.Message) error {
+	s.net.note("read " + chat)
+	return nil
+}
+func (s *fakeSess) FetchOlder(ctx context.Context, chat string) error { return nil }
+func (s *fakeSess) File(ctx context.Context, m store.Message, dir string) (string, error) {
+	return "", errors.New("no files")
+}
+func (s *fakeSess) Close() {}
+
+// ---------- helpers ----------
+
+type harness struct {
+	t    *testing.T
+	dir  string
+	fake *fakeNet
+	svc  *Service
+	out  *bytes.Buffer
+}
+
+func start(t *testing.T, dir string, fake *fakeNet) *harness {
+	t.Helper()
+	out := &bytes.Buffer{}
+	svc, err := New(dir, Build{Version: "test", Commit: "abc", Source: "https://example.invalid"}, protocol.NewWriter(out), nil, fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return &harness{t: t, dir: dir, fake: fake, svc: svc, out: out}
+}
+
+func (h *harness) call(method string, params any) (map[string]any, string) {
+	h.t.Helper()
+	raw, _ := json.Marshal(params)
+	result, err := h.svc.Handle(context.Background(), method, raw)
+	if err != nil {
+		return nil, protocol.CodeOf(err)
+	}
+	b, _ := json.Marshal(result)
+	out := map[string]any{}
+	if err := json.Unmarshal(b, &out); err != nil {
+		h.t.Fatalf("%s result is not an object: %s", method, b)
+	}
+	return out, ""
+}
+
+func (h *harness) ok(method string, params any) map[string]any {
+	h.t.Helper()
+	out, code := h.call(method, params)
+	if code != "" {
+		h.t.Fatalf("%s failed with %s", method, code)
+	}
+	return out
+}
+
+// signedIn makes a data folder that already holds one fake account.
+func signedIn(t *testing.T) (string, *fakeNet) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "data")
+	account := filepath.Join(dir, "fake", fakeAccount)
+	if err := os.MkdirAll(account, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(account, "bridge.db"), []byte(fakeAccount), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir, newFake()
+}
+
+const (
+	ownChatID   = "fake##" + fakeAccount + "##" + fakeOwnChat
+	otherChatID = "fake##" + fakeAccount + "##" + fakeOtherChat
+	accountKey  = "fake:" + fakeAccount
+)
+
+// ---------- tests ----------
+
+func TestHelloAndAccounts(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	hello := h.ok("hello", nil)
+	if hello["protocol"].(float64) != protocol.Version || hello["commit"] != "abc" {
+		t.Errorf("hello: %v", hello)
+	}
+	nets := hello["networks"].([]any)
+	if len(nets) != 1 || nets[0].(map[string]any)["writes"] != "own_chat_only" {
+		t.Errorf("networks: %v", nets)
+	}
+	accounts := h.ok("accounts", nil)["accounts"].([]any)
+	if len(accounts) != 1 {
+		t.Fatalf("accounts: %v", accounts)
+	}
+	a := accounts[0].(map[string]any)
+	if a["id"] != accountKey || a["state"] != StateConnected || a["own_chat"] != ownChatID {
+		t.Errorf("account: %v", a)
+	}
+}
+
+func TestWritesGoOnlyToTheOwnChat(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	for method, params := range map[string]map[string]any{
+		"send":     {"chat": otherChatID, "key": "k1", "text": "hello"},
+		"react":    {"chat": otherChatID, "key": "k2", "message": "m", "emoji": "+"},
+		"markRead": {"chat": otherChatID, "key": "k3"},
+	} {
+		if _, code := h.call(method, params); code != protocol.CodeNotOwnChat {
+			t.Errorf("%s to another Chat: want %s, got %q", method, protocol.CodeNotOwnChat, code)
+		}
+	}
+	// A file is a send, so it passes the same gate.
+	if _, code := h.call("send", map[string]any{"chat": otherChatID, "key": "k4", "file": map[string]any{"path": "/dev/null"}}); code != protocol.CodeNotOwnChat {
+		t.Errorf("file to another Chat: got %q", code)
+	}
+	if n := len(fake.calls); n != 0 {
+		t.Fatalf("the Network was called %d times for refused writes: %v", n, fake.calls)
+	}
+	for _, key := range []string{"k1", "k2", "k3", "k4"} {
+		if st := h.ok("send.status", map[string]any{"account": accountKey, "key": key}); st["status"] != StatusNeverStarted {
+			t.Errorf("refused key %s was recorded: %v", key, st)
+		}
+	}
+	// The own Chat passes.
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "k5", "text": "note to self"}); st["status"] != StatusDone {
+		t.Errorf("own Chat send: %v", st)
+	}
+	if fake.called("send "+fakeOwnChat) != 1 {
+		t.Errorf("own Chat send did not reach the Network once: %v", fake.calls)
+	}
+}
+
+func TestOneKeySendsOnce(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	params := map[string]any{"chat": ownChatID, "key": "same", "text": "once"}
+	first := h.ok("send", params)
+	second := h.ok("send", params)
+	if first["status"] != StatusDone || second["status"] != StatusDone {
+		t.Fatalf("statuses: %v %v", first, second)
+	}
+	if fake.called("send") != 1 {
+		t.Fatalf("one key reached the Network %d times", fake.called("send"))
+	}
+	if _, code := h.call("react", map[string]any{"chat": ownChatID, "key": "same", "message": "m", "emoji": "+"}); code != protocol.CodeKeyReused {
+		t.Errorf("a key reused for another method: got %q", code)
+	}
+	if _, code := h.call("send", map[string]any{"chat": ownChatID, "text": "no key"}); code != protocol.CodeKeyRequired {
+		t.Errorf("a write without a key: got %q", code)
+	}
+	// The sending device gets no echo, so the program stores its own send.
+	page := h.ok("messages.page", map[string]any{"chat": ownChatID})["messages"].([]any)
+	if len(page) != 1 || page[0].(map[string]any)["text"] != "once" || page[0].(map[string]any)["from_me"] != true {
+		t.Errorf("own send was not stored once: %v", page)
+	}
+}
+
+func TestSureFailureIsNotDoneAndOtherFailuresAreUnsure(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	fake.sendErr = NotSent(errors.New("refused"))
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "sure", "text": "x"}); st["status"] != StatusNotDone {
+		t.Errorf("sure failure: %v", st)
+	}
+	fake.sendErr = errors.New("timed out")
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "maybe", "text": "x"}); st["status"] != StatusUnsure {
+		t.Errorf("unknown outcome: %v", st)
+	}
+	fake.sendErr = nil
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "maybe", "text": "x"}); st["status"] != StatusUnsure {
+		t.Errorf("an unsure key must not run again: %v", st)
+	}
+	if fake.called("send") != 2 {
+		t.Errorf("want 2 Network calls, got %d", fake.called("send"))
+	}
+}
+
+func TestWriteKeySurvivesACrash(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	if st := h.ok("send.status", map[string]any{"account": accountKey, "key": "crash"}); st["status"] != StatusNeverStarted {
+		t.Fatalf("before: %v", st)
+	}
+	// The process dies inside the Network call: the key is stored as
+	// started and no outcome ever is.
+	fake.panicNow = true
+	func() {
+		defer func() { recover() }()
+		h.call("send", map[string]any{"chat": ownChatID, "key": "crash", "text": "did this go?"})
+	}()
+	h.svc.Close()
+
+	fake2 := newFake()
+	h2 := start(t, dir, fake2)
+	defer h2.svc.Close()
+	if st := h2.ok("send.status", map[string]any{"account": accountKey, "key": "crash"}); st["status"] != StatusUnsure {
+		t.Fatalf("after the crash: %v", st)
+	}
+	if st := h2.ok("send", map[string]any{"chat": ownChatID, "key": "crash", "text": "did this go?"}); st["status"] != StatusUnsure {
+		t.Fatalf("retry after the crash: %v", st)
+	}
+	if n := len(fake2.calls); n != 0 {
+		t.Fatalf("the retry reached the Network: %v", fake2.calls)
+	}
+	// A finished key reads as done after a restart too.
+	if st := h2.ok("send", map[string]any{"chat": ownChatID, "key": "fine", "text": "ok"}); st["status"] != StatusDone {
+		t.Fatalf("send: %v", st)
+	}
+	h2.svc.Close()
+	h3 := start(t, dir, newFake())
+	defer h3.svc.Close()
+	st := h3.ok("send.status", map[string]any{"account": accountKey, "key": "fine"})
+	if st["status"] != StatusDone || st["result"] == nil {
+		t.Fatalf("done key after restart: %v", st)
+	}
+}
+
+func TestEventsReplayAndSeqOnlyGrows(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	for i, key := range []string{"a", "b", "c"} {
+		if st := h.ok("send", map[string]any{"chat": ownChatID, "key": key, "text": "n"}); st["status"] != StatusDone {
+			t.Fatalf("send %d: %v", i, st)
+		}
+	}
+	all := h.ok("events.since", map[string]any{"seq": 0})
+	events := all["events"].([]any)
+	if len(events) < 4 {
+		t.Fatalf("want the account state and 3 messages, got %d", len(events))
+	}
+	var last float64
+	for _, e := range events {
+		ev := e.(map[string]any)
+		seq := ev["seq"].(float64)
+		if seq <= last {
+			t.Fatalf("seq went from %v to %v", last, seq)
+		}
+		last = seq
+		if ev["network"] != "fake" || ev["account"] != accountKey {
+			t.Errorf("event without its network and account: %v", ev)
+		}
+	}
+	if all["latest"].(float64) != last || all["gap"] != false {
+		t.Errorf("latest %v, last %v, gap %v", all["latest"], last, all["gap"])
+	}
+	// The same lines went to stdout, in the same order.
+	lines := strings.Split(strings.TrimSpace(h.out.String()), "\n")
+	if len(lines) != len(events) {
+		t.Errorf("stdout carried %d events, the journal %d", len(lines), len(events))
+	}
+	mid := events[1].(map[string]any)["seq"].(float64)
+	tail := h.ok("events.since", map[string]any{"seq": mid})["events"].([]any)
+	if len(tail) != len(events)-2 || tail[0].(map[string]any)["seq"].(float64) != mid+1 {
+		t.Errorf("replay after %v gave %d events", mid, len(tail))
+	}
+	h.svc.Close()
+
+	// After a restart the seq carries on above the old ones, and the old
+	// events can still be replayed.
+	h2 := start(t, dir, newFake())
+	defer h2.svc.Close()
+	h2.ok("send", map[string]any{"chat": ownChatID, "key": "d", "text": "n"})
+	again := h2.ok("events.since", map[string]any{"seq": last})["events"].([]any)
+	if len(again) == 0 {
+		t.Fatal("no events after a restart")
+	}
+	for _, e := range again {
+		if seq := e.(map[string]any)["seq"].(float64); seq <= last {
+			t.Fatalf("seq %v after a restart is not above %v", seq, last)
+		}
+	}
+	if h2.ok("hello", nil)["seq"].(float64) <= last {
+		t.Error("hello does not report the newest seq")
+	}
+}
+
+func TestSignInByQRAndFileModes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	fake := newFake()
+	h := start(t, dir, fake)
+	started := h.ok("login.start", map[string]any{"network": "fake", "flow": "qr"})
+	step := started["step"].(map[string]any)
+	if step["type"] != StepQR || step["qr"] != "fake-code-1" || step["expires_at"].(float64) <= float64(time.Now().UnixMilli()) {
+		t.Fatalf("first step: %v", step)
+	}
+	if _, code := h.call("login.start", map[string]any{"network": "fake"}); code != protocol.CodeLoginRunning {
+		t.Errorf("second sign-in on one Network: got %q", code)
+	}
+	fake.steps <- &Step{Type: StepQR, QR: "fake-code-2", ExpiresAt: time.Now().Add(20 * time.Second).UnixMilli(), Waits: true}
+	fake.steps <- &Step{Type: StepComplete, Account: fakeAccount}
+	deadline := time.Now().Add(10 * time.Second)
+	var sawSecondCode, sawComplete bool
+	for !sawComplete {
+		if time.Now().After(deadline) {
+			t.Fatal("the complete step never came")
+		}
+		time.Sleep(10 * time.Millisecond)
+		for _, e := range h.ok("events.since", map[string]any{"seq": 0})["events"].([]any) {
+			ev := e.(map[string]any)
+			if ev["event"] != "login.step" {
+				continue
+			}
+			s := ev["data"].(map[string]any)["step"].(map[string]any)
+			sawSecondCode = sawSecondCode || s["qr"] == "fake-code-2"
+			sawComplete = sawComplete || (s["type"] == StepComplete && s["account"] == accountKey)
+		}
+	}
+	if !sawSecondCode {
+		t.Error("the second code never came as a login.step event")
+	}
+	if accounts := h.ok("accounts", nil)["accounts"].([]any); len(accounts) != 1 {
+		t.Fatalf("accounts after sign-in: %v", accounts)
+	}
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "first", "text": "hi"}); st["status"] != StatusDone {
+		t.Errorf("send right after sign-in: %v", st)
+	}
+	checkModes(t, dir)
+	h.svc.Close()
+
+	// The next start names the folder after its account.
+	h2 := start(t, dir, newFake())
+	defer h2.svc.Close()
+	accounts := h2.ok("accounts", nil)["accounts"].([]any)
+	if len(accounts) != 1 {
+		t.Fatalf("accounts after restart: %v", accounts)
+	}
+	want := filepath.Join(dir, "fake", fakeAccount)
+	if got := accounts[0].(map[string]any)["folder"]; got != want {
+		t.Errorf("folder: got %v, want %v", got, want)
+	}
+	if st := h2.ok("send.status", map[string]any{"account": accountKey, "key": "first"}); st["status"] != StatusDone {
+		t.Errorf("history moved with the folder: %v", st)
+	}
+	checkModes(t, dir)
+}
+
+func TestCancelledSignInLeavesNothing(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	fake := newFake()
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	login := h.ok("login.start", map[string]any{"network": "fake"})["login"]
+	h.ok("login.cancel", map[string]any{"login": login})
+	entries, err := os.ReadDir(filepath.Join(dir, "fake"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("a cancelled sign-in left %d folders", len(entries))
+	}
+	if _, code := h.call("login.cancel", map[string]any{"login": login}); code != protocol.CodeUnknownLogin {
+		t.Errorf("cancel twice: got %q", code)
+	}
+}
+
+func TestLogoutRemovesTheAccountFolder(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	h.ok("logout", map[string]any{"account": accountKey})
+	if fake.called("logout") != 1 {
+		t.Error("the Network was not told")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fake", fakeAccount)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the account folder is still there: %v", err)
+	}
+	if _, code := h.call("chats.list", map[string]any{"account": accountKey}); code != protocol.CodeUnknownAccount {
+		t.Errorf("after logout: got %q", code)
+	}
+}
+
+func TestUnknownThingsGetFixedCodes(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	cases := []struct {
+		method string
+		params map[string]any
+		code   string
+	}{
+		{"nope", nil, protocol.CodeUnknownMethod},
+		{"login.start", map[string]any{"network": "telegraph"}, protocol.CodeUnknownNetwork},
+		{"chats.list", map[string]any{"account": "fake:15555550199"}, protocol.CodeUnknownAccount},
+		{"chats.get", map[string]any{"chat": "not-a-chat-id"}, protocol.CodeBadRequest},
+		{"chats.get", map[string]any{"chat": otherChatID}, protocol.CodeUnknownChat},
+		{"messages.get", map[string]any{"chat": ownChatID, "id": "missing"}, protocol.CodeUnknownMessage},
+		{"file.get", map[string]any{"chat": ownChatID, "id": "missing"}, protocol.CodeUnknownMessage},
+	}
+	for _, c := range cases {
+		if _, code := h.call(c.method, c.params); code != c.code {
+			t.Errorf("%s %v: want %s, got %q", c.method, c.params, c.code, code)
+		}
+	}
+}
+
+// checkModes fails when anything under dir can be read by someone else.
+func checkModes(t *testing.T, dir string) {
+	t.Helper()
+	count := 0
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		count++
+		want := fs.FileMode(0o600)
+		if d.IsDir() {
+			want = 0o700
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s has mode %o, want %o", strings.TrimPrefix(path, dir), got, want)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count < 5 {
+		t.Fatalf("only %d paths checked", count)
+	}
+}
