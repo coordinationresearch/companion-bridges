@@ -40,6 +40,9 @@ type fakeNet struct {
 	steps        chan *Step
 	// openGate, when set, holds every Open until it closes.
 	openGate chan struct{}
+	// closeGate, when set, holds the Close of every Session in a folder that
+	// has a file named "hangs".
+	closeGate chan struct{}
 }
 
 func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4)} }
@@ -172,7 +175,15 @@ func (s *fakeSess) Handle(user string) Handle {
 func (s *fakeSess) File(ctx context.Context, m store.Message, dir string) (string, error) {
 	return "", errors.New("no files")
 }
-func (s *fakeSess) Close() { s.net.note("close") }
+func (s *fakeSess) Close() {
+	s.net.note("close")
+	// A folder with a file named "hangs" holds a Session whose stop does not
+	// end until closeGate closes.
+	if _, err := os.Stat(filepath.Join(s.dir, "hangs")); err == nil && s.net.closeGate != nil {
+		<-s.net.closeGate
+	}
+	s.net.note("stopped")
+}
 
 // ---------- helpers ----------
 

@@ -468,24 +468,76 @@ func (s *Service) dropSlot(sl *slot) {
 // Close stops every Session. It first waits for a Start that is still
 // opening folders, so no Session opens after its store has closed, and it
 // ends only when the sign-ins it was waiting on have let go.
-func (s *Service) Close() {
+func (s *Service) Close() { s.closeBy(nil) }
+
+// storeGrace is how long CloseWithin gives events.db and writes.db to close
+// once its limit has passed.
+const storeGrace = 3 * time.Second
+
+// CloseWithin is Close with a bound, for the program's exit. It reports
+// false when limit passed first. By then every account whose bridge stopped
+// in time has closed its store, and events.db and writes.db have closed too.
+// An account whose bridge is still stopping keeps its store open, because a
+// bridge never runs on a closed store, and the process ends with it. Nothing
+// is lost that way: every write that was answered is already in its file.
+func (s *Service) CloseWithin(limit time.Duration) bool {
+	late := make(chan struct{})
+	timer := time.AfterFunc(limit, func() { close(late) })
+	defer timer.Stop()
+	return s.closeBy(late)
+}
+
+// closeBy closes everything and reports whether it all ended before late
+// closed. A nil late never comes.
+func (s *Service) closeBy(late <-chan struct{}) bool {
 	s.mu.Lock()
 	s.closed = true
 	started := s.startDone
-	s.mu.Unlock()
-	if started != nil {
-		<-started
-	}
-	s.mu.Lock()
 	slots := append([]*slot(nil), s.slots...)
 	s.slots = nil
 	s.mu.Unlock()
+	// No slot joins the list once closed is set: a folder that Start is still
+	// opening closes itself in openSlot. So the slots close while Start ends,
+	// each on its own goroutine, and one that hangs holds up no other.
+	var closing sync.WaitGroup
 	for _, sl := range slots {
-		sl.close()
+		closing.Add(1)
+		go func() {
+			defer closing.Done()
+			defer safe.Catch("the close of an account")
+			sl.close()
+		}()
 	}
-	s.bg.Wait()
-	s.writes.Close()
-	s.journal.Close()
+	ended := make(chan struct{})
+	go func() {
+		if started != nil {
+			<-started
+		}
+		closing.Wait()
+		s.bg.Wait()
+		close(ended)
+	}()
+	inTime := true
+	select {
+	case <-ended:
+	case <-late:
+		inTime = false
+	}
+	stores := make(chan struct{})
+	go func() {
+		s.writes.Close()
+		s.journal.Close()
+		close(stores)
+	}()
+	if inTime {
+		<-stores
+		return true
+	}
+	select {
+	case <-stores:
+	case <-time.After(storeGrace):
+	}
+	return false
 }
 
 // background runs fn on its own goroutine, which Close waits for.

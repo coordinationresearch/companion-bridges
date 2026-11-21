@@ -63,6 +63,16 @@ answers the ones still running, and then closes its stores. It waits at most
 request and a signal. When the limit passes it prints one fixed line to stderr
 and closes its stores with those requests still running.
 
+Closing has a limit too, so the whole exit takes at most 30 seconds. Every
+account stops at once, each bridge before its own store closes, and the
+program waits at most 12 seconds for them and for a folder that is still
+opening. When that limit passes, `events.db` and `writes.db` close, with 3
+seconds to do it, the program prints
+`companion-bridges: stopping with accounts still closing` to stderr and exits
+with code 0. An account whose bridge had not stopped keeps its store open
+until the process ends. No answered write is lost: each was written to its
+file before its answer went out.
+
 `writes.db` is written through to the drive on every commit (`fullfsync`), so a
 power cut cannot lose the record that a send had started.
 

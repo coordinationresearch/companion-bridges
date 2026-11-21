@@ -186,13 +186,26 @@ func serve(args []string) int {
 	if !waitForRequests(done, stopWait, ctx.Done(), input.ended, svc.Stopped()) {
 		fmt.Fprintln(stderr, "companion-bridges: stopping with requests still running")
 	}
-	svc.Close()
+	closeService(svc)
 	return 0
 }
 
 // stopWait is how long the program waits for running requests once it has
 // a reason to stop: stdin closed, a shutdown request, SIGINT or SIGTERM.
 const stopWait = 15 * time.Second
+
+// closeWait is how long the program then waits for accounts to stop and
+// close. With stopWait and the 3 seconds the service gives its own two
+// stores after that, the whole exit takes at most 30 seconds.
+const closeWait = 12 * time.Second
+
+// closeService closes the service within closeWait. When the limit passes
+// it prints one fixed line, and the caller exits with accounts still closing.
+func closeService(svc *core.Service) {
+	if !svc.CloseWithin(closeWait) {
+		fmt.Fprintln(stderr, "companion-bridges: stopping with accounts still closing")
+	}
+}
 
 // waitForRequests returns true when the request loop ended with every
 // request answered, so no store closes under a write. Once any of the
@@ -329,7 +342,7 @@ func pair(args []string) int {
 		fmt.Fprintln(stderr, "companion-bridges: the data folder did not open")
 		return 1
 	}
-	defer svc.Close()
+	defer closeService(svc)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if err := svc.Start(ctx); err != nil {
