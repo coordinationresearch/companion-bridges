@@ -82,6 +82,21 @@ func TestUnsupportedContentLeavesARow(t *testing.T) {
 	}
 }
 
+// bridgev2's backfill passes a nil target when a reaction names a part that
+// the run does not hold. A nil dereference there loses the whole run.
+func TestReactionIDWithNoTarget(t *testing.T) {
+	m, _ := newStandIn(t)
+	first := m.GenerateReactionEventID(fixtureRoom, nil, fixtureOther, "+")
+	second := m.GenerateReactionEventID(fixtureRoom, nil, fixtureOther, "+")
+	if first == "" || first == second {
+		t.Errorf("two reactions with no target got IDs %q and %q", first, second)
+	}
+	target := &database.Message{ID: "m1"}
+	if a, b := m.GenerateReactionEventID(fixtureRoom, target, fixtureOther, "+"), m.GenerateReactionEventID(fixtureRoom, target, fixtureOther, "+"); a != b {
+		t.Error("a reaction with a target must get the same ID each time")
+	}
+}
+
 // An edit whose message never reached the store is kept as that message.
 func TestEditOfAMessageNotStoredIsKept(t *testing.T) {
 	ctx := context.Background()

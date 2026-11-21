@@ -190,7 +190,15 @@ func (m *matrix) GenerateDeterministicEventID(roomID id.RoomID, portalKey networ
 	return id.EventID("$m" + hashID(string(roomID), string(messageID), string(partID)))
 }
 
+// GenerateReactionEventID names a reaction. bridgev2's backfill passes a nil
+// target when a reaction names a part the run does not hold. With no
+// message to hash, the ID is a fresh one, so two such reactions never share
+// an ID and the run of history is not lost to a nil dereference.
 func (m *matrix) GenerateReactionEventID(roomID id.RoomID, targetMessage *database.Message, sender networkid.UserID, emojiID networkid.EmojiID) id.EventID {
+	if targetMessage == nil {
+		m.calls.hit("reaction ID with no target message")
+		return m.newEventID()
+	}
 	return id.EventID("$r" + hashID(string(roomID), string(targetMessage.ID), string(sender), string(emojiID)))
 }
 
