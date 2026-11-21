@@ -1480,8 +1480,14 @@ func (s *Service) completeSignIn(sl *slot, step *Step) error {
 }
 
 // folderNotOpen reports whether account has a folder on sl's Network that
-// is not open as a slot: one listed as did not open, or the folder named
-// after the account with no slot.
+// is not open as a slot and that this binary cannot join: one listed as did
+// not open, or the folder named after the account with no slot whose store
+// does not come to this layout, such as one from a newer layout.
+//
+// A named folder with no slot that does come to this layout is one a start
+// could not settle: its join or its move failed, and the account opened from
+// its sign-in's own folder. This sign-in joins it, so a failure at start
+// does not refuse every sign-in until a later start succeeds.
 func (s *Service) folderNotOpen(sl *slot, account string) bool {
 	if s.failedAt(sl.network, account) != nil {
 		return true
@@ -1493,7 +1499,11 @@ func (s *Service) folderNotOpen(sl *slot, account string) bool {
 	if _, err := os.Stat(named); err != nil {
 		return false
 	}
-	return s.slotAt(named) == nil
+	if s.slotAt(named) != nil {
+		return false
+	}
+	// Upgrade refuses a newer layout before it writes anything.
+	return hasStore(named) && store.Upgrade(filepath.Join(named, "messages.db")) != nil
 }
 
 // joinInto copies the history in an account folder whose store is not open

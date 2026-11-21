@@ -202,8 +202,14 @@ An account name comes from the Network. A sign-in fails, with the code
 starts with `.`, or holds `#`, `/`, a backslash or a control character. One sign-in runs per Network at a time, and a second
 `login.start` gets `login_running`.
 
-A sign-in to an account that has a folder that is not open, such as one in
-state `folder_did_not_open` or one from a newer layout, is refused: the
+A start whose join or move of a folder failed opens the account from its new
+sign-in's folder and leaves the account's old folder unopened. A later
+sign-in to that account joins the old folder then, as it joins any other, so
+a failure at start does not refuse sign-ins until a later start succeeds.
+
+A sign-in to an account that has a folder that is not open and that this
+binary cannot join, such as one in state `folder_did_not_open` or one from a
+newer layout, is refused: the
 program signs out the new device, and the answer is `folder_did_not_open`,
 or a `login.step` event of type `failed` carries `"code": "folder_did_not_open"`
 beside `step`. The folder is never joined, moved or removed, so a newer
