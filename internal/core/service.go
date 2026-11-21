@@ -1385,6 +1385,12 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 	// From here to the end the account's folders do not change under a
 	// sign-out or a history.delete of the same account.
 	defer s.takeTurn(sl.network, step.Account)()
+	return s.completeSignIn(sl, step)
+}
+
+// completeSignIn is afterStep for a complete step with a good account name.
+// The caller holds the account's turn.
+func (s *Service) completeSignIn(sl *slot, step *Step) error {
 	// A folder of this account that is not open, one that did not open at
 	// start among them, may hold history this binary cannot read. It is never
 	// joined, moved or removed: the sign-in is refused and its device signed
@@ -1622,16 +1628,23 @@ func (s *Service) logout(ctx context.Context, params json.RawMessage) (any, erro
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
-	if _, err := s.slotForAccountID(p.Account); err != nil {
+	asked, err := s.slotForAccountID(p.Account)
+	if err != nil {
 		return nil, err
 	}
 	// The account is found again once it is this request's turn: a sign-out
-	// or a sign-in that ran first may have changed its slot.
+	// or a sign-in that ran first may have changed its slot. The logout acts
+	// on the account as it was when asked. A sign-in that replaced its folder
+	// meanwhile is a device the caller had not seen, so it is left signed in.
+	// A folder opened again after a sign-in was undone is the same account.
 	network, name, _ := strings.Cut(p.Account, ":")
 	defer s.takeTurn(network, name)()
 	sl, err := s.slotForAccountID(p.Account)
 	if err != nil {
 		return nil, err
+	}
+	if sl.dir != asked.dir {
+		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
 	if sl.kept {
 		// Already signed out. Its history goes only by history.delete.

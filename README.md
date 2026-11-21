@@ -221,9 +221,12 @@ the history.
 
 A `logout`, the join of a sign-in that completes, and a `history.delete` of
 one account run one at a time, each to its end. A request that waits finds
-the account again when its turn comes: a second `logout` of an account that
-the first one signed out answers `bad_request`, and a `logout` that waited
-for a sign-in to the same account signs out that new sign-in.
+the account again when its turn comes, and a `logout` acts on the account as
+it was when asked: a second `logout` of an account that the first one signed
+out answers `bad_request`, and so does a `logout` that waited for a sign-in to
+the same account that replaced it, which leaves the device just paired signed
+in. A `logout` that waited for a sign-in that was undone signs out the account
+as it was.
 
 The program removes everything in the folder that
 could sign in or decrypt, which is everything but `messages.db` (with its WAL
