@@ -206,6 +206,13 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// Head c4fa4f7 could store members for a Chat with no row. They are
+	// removed here and not in a migration step, so the layout's version stays
+	// the same and that head still opens the folder.
+	if _, err := db.Exec(`DELETE FROM members WHERE chat NOT IN (SELECT id FROM chats)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db}, nil
 }
 
@@ -252,14 +259,21 @@ func (s *Store) SetChatTag(id, tag string) error {
 	return err
 }
 
-// DeleteChat removes a Chat and everything in it.
+// DeleteChat removes a Chat and everything in it, its members included, in
+// one transaction. The Chat's row goes with its members, so no member change
+// can land between the two and leave members with no Chat.
 func (s *Store) DeleteChat(id string) error {
-	for _, q := range []string{`DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM chats WHERE id = ?`} {
-		if _, err := s.db.Exec(q, id); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{`DELETE FROM chats WHERE id = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`} {
+		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 const chatCols = `id, receiver, name, kind, unread, last_ts, muted_until, tag`
@@ -610,7 +624,7 @@ func sameMembers(a, b []Member) bool {
 }
 
 // SetMembers replaces a Chat's member list and reports whether it changed.
-// It reads the whole list twice, which is right for a list that arrives
+// A Chat that is not stored gets no members. It reads the whole list twice, which is right for a list that arrives
 // whole, once, with a new Chat. A single member goes through AddMember or
 // RemoveMember.
 func (s *Store) SetMembers(chat string, members []Member) (bool, error) {
@@ -623,6 +637,10 @@ func (s *Store) SetMembers(chat string, members []Member) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
+	var stored bool
+	if err := tx.QueryRow(`SELECT `+chatExists, chat).Scan(&stored); err != nil || !stored {
+		return false, err
+	}
 	if _, err := tx.Exec(`DELETE FROM members WHERE chat = ?`, chat); err != nil {
 		return false, err
 	}
@@ -647,15 +665,21 @@ func changed(res sql.Result, err error) (bool, error) {
 	return n > 0, err
 }
 
+// chatExists is true when the Chat that parameter 1 names has a row. Members
+// are only ever written for such a Chat: a member change that the Network
+// reports for a Chat that was deleted, or never made, writes nothing.
+const chatExists = `EXISTS (SELECT 1 FROM chats WHERE id = ?1)`
+
 // AddMember adds one member to a Chat and reports whether the list changed.
 // It never reads the list: one statement writes the row and its result says
 // whether anything changed, so a group's members cost the same each however
-// many there are. A member who is already there writes nothing.
+// many there are. A member who is already there writes nothing, and so does
+// a member of a Chat that is not stored.
 //
 // A person's ID that the Chat holds as the account itself stays the account.
 func (s *Store) AddMember(chat string, m Member) (bool, error) {
 	if !m.Self {
-		return changed(s.db.Exec(`INSERT INTO members (chat, member, is_self) VALUES (?, ?, 0)
+		return changed(s.db.Exec(`INSERT INTO members (chat, member, is_self) SELECT ?1, ?2, 0 WHERE `+chatExists+`
 			ON CONFLICT (chat, member) DO NOTHING`, chat, m.ID))
 	}
 	tx, err := s.db.Begin()
@@ -663,7 +687,7 @@ func (s *Store) AddMember(chat string, m Member) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	wrote, err := changed(tx.Exec(`INSERT INTO members (chat, member, is_self) VALUES (?, ?, 1)
+	wrote, err := changed(tx.Exec(`INSERT INTO members (chat, member, is_self) SELECT ?1, ?2, 1 WHERE `+chatExists+`
 		ON CONFLICT (chat, member) DO UPDATE SET is_self = 1 WHERE is_self = 0`, chat, m.ID))
 	if err != nil || !wrote {
 		// The account is already there under this ID, which a resync of the

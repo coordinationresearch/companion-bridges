@@ -292,6 +292,53 @@ func TestResyncOfTheAccountSendsNothing(t *testing.T) {
 	}
 }
 
+// bridgev2 can report a member of a Chat that was deleted, or that it never
+// made a room for. That must not bring the Chat back, store a member or send
+// an event.
+func TestMemberChangeNeverMakesAChat(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	m.self = func() networkid.UserID { return fixtureAccount }
+	key := networkid.PortalKey{ID: fixtureGroup}
+	room := m.GenerateDeterministicRoomID(key)
+	bot := m.BotIntent()
+	late := func() {
+		t.Helper()
+		for _, membership := range []event.Membership{event.MembershipInvite, event.MembershipJoin, event.MembershipLeave, event.MembershipJoin} {
+			if _, err := bot.SendState(ctx, room, event.StateMember, m.FormatGhostMXID(fixtureThird).String(), &event.Content{Parsed: &event.MemberEventContent{Membership: membership}}, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := m.GhostIntent(fixtureOther).EnsureJoined(ctx, room); err != nil {
+			t.Fatal(err)
+		}
+		m.flushMembers()
+		if c, _ := m.st.GetChat(fixtureGroup); c != nil {
+			t.Fatalf("a member change made a Chat: %+v", c)
+		}
+		if n, _ := m.st.MemberCount(fixtureGroup); n != 0 {
+			t.Fatalf("a Chat that is not stored has %d members", n)
+		}
+		if n := sink.count("chat members"); n != 0 {
+			t.Fatalf("a member change for a Chat that is not stored sent %d events", n)
+		}
+	}
+	late() // a Chat that was never made
+	if _, err := bot.CreateRoom(ctx, &mautrix.ReqCreateRoom{
+		BeeperLocalRoomID:    room,
+		BeeperInitialMembers: []id.UserID{botMXID, m.FormatGhostMXID(fixtureOther), ownerMXID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := m.st.MemberCount(fixtureGroup); n != 2 {
+		t.Fatalf("a new Chat has %d members, want 2", n)
+	}
+	if err := bot.DeleteRoom(ctx, room, false); err != nil {
+		t.Fatal(err)
+	}
+	late() // a Chat that was deleted
+}
+
 // saidAdapter answers what the Network said about a Chat's history.
 type saidAdapter struct {
 	Adapter

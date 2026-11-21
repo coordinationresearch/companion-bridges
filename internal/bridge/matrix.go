@@ -776,8 +776,10 @@ func (a *api) SendState(ctx context.Context, roomID id.RoomID, eventType event.T
 		// are in. It invites a person and then joins as them, so an invite
 		// counts as being in.
 		parse(eventType, content)
+		// A member change never makes a Chat. bridgev2 can report one for a
+		// Chat that was just deleted, and making the row here would bring the
+		// Chat back with no kind and no name. The store drops such a change.
 		if member, ok := content.Parsed.(*event.MemberEventContent); ok && stateKey != "" {
-			a.m.st.EnsureChat(string(key.ID), string(key.Receiver), "")
 			switch member.Membership {
 			case event.MembershipJoin, event.MembershipInvite:
 				a.m.setMember(string(key.ID), id.UserID(stateKey), true)
@@ -936,7 +938,7 @@ func (a *api) SetProfile(ctx context.Context, data any) error {
 }
 
 // EnsureJoined records the caller as a member of the Chat, which is what
-// bridgev2 means by it.
+// bridgev2 means by it. For a Chat that is not stored it records nothing.
 func (a *api) EnsureJoined(ctx context.Context, roomID id.RoomID, params ...bridgev2.EnsureJoinedParams) error {
 	a.m.calls.hit("EnsureJoined")
 	if key, ok := portalKeyFor(roomID); ok {

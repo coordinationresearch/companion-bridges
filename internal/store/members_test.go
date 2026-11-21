@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -78,6 +79,72 @@ func TestThreeCallsPerMemberOfALargeGroup(t *testing.T) {
 	}
 	if n, _ := s.MemberCount(membersGroup); n != size {
 		t.Errorf("members: %d, want %d", n, size)
+	}
+}
+
+// Members belong to a stored Chat. A change for a Chat with no row writes
+// nothing, reports no change and does not make the Chat.
+func TestNoMembersWithoutAChat(t *testing.T) {
+	s := openTemp(t)
+	for _, m := range []Member{{ID: "15555550123"}, {ID: "15555550100", Self: true}} {
+		if changed, err := s.AddMember(membersGroup, m); err != nil || changed {
+			t.Errorf("adding %+v to a Chat that is not stored: changed %v, %v", m, changed, err)
+		}
+	}
+	if changed, err := s.SetMembers(membersGroup, []Member{{ID: "15555550123"}}); err != nil || changed {
+		t.Errorf("a member list for a Chat that is not stored: changed %v, %v", changed, err)
+	}
+	if n, _ := s.MemberCount(membersGroup); n != 0 {
+		t.Errorf("a Chat that is not stored has %d members", n)
+	}
+	if c, _ := s.GetChat(membersGroup); c != nil {
+		t.Errorf("a member change made the Chat: %+v", c)
+	}
+	// Deleting a Chat deletes its members, and a late change stays out.
+	if err := s.EnsureChat(membersGroup, "", "group"); err != nil {
+		t.Fatal(err)
+	}
+	if changed, _ := s.AddMember(membersGroup, Member{ID: "15555550123"}); !changed {
+		t.Fatal("a member of a stored Chat is a change")
+	}
+	if err := s.DeleteChat(membersGroup); err != nil {
+		t.Fatal(err)
+	}
+	if changed, _ := s.AddMember(membersGroup, Member{ID: "15555550145"}); changed {
+		t.Error("a member of a deleted Chat is a change")
+	}
+	if n, _ := s.MemberCount(membersGroup); n != 0 {
+		t.Errorf("a deleted Chat has %d members", n)
+	}
+}
+
+// A folder written by head c4fa4f7 can hold members of a Chat with no row.
+// Opening it removes them and keeps every other member.
+func TestOpenRemovesMembersWithNoChat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureChat(membersGroup, "", "group"); err != nil {
+		t.Fatal(err)
+	}
+	for _, chat := range []string{membersGroup, "15555550123@s.whatsapp.net"} {
+		if _, err := s.db.Exec(`INSERT INTO members (chat, member, is_self) VALUES (?, '15555550123', 0)`, chat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if n, _ := s.MemberCount("15555550123@s.whatsapp.net"); n != 0 {
+		t.Errorf("a Chat with no row kept %d members", n)
+	}
+	if n, _ := s.MemberCount(membersGroup); n != 1 {
+		t.Errorf("a stored Chat has %d members after opening again, want 1", n)
 	}
 }
 

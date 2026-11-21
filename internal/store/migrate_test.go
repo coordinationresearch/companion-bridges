@@ -160,6 +160,9 @@ func TestDatabaseFromTheOldSchemaOpensAndKeepsEverything(t *testing.T) {
 func TestMembers(t *testing.T) {
 	s := openTemp(t)
 	const chat = "15555550100-1600000000@g.us"
+	if err := s.EnsureChat(chat, "", "group"); err != nil {
+		t.Fatal(err)
+	}
 	set := func(members ...Member) bool {
 		t.Helper()
 		changed, err := s.SetMembers(chat, members)
