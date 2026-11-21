@@ -58,6 +58,7 @@ type Service struct {
 	// start, so none of its accounts could be listed.
 	failedNetworks []string
 	starting       map[string]bool // Networks with a login.start between its check and its listing
+	opening        map[string]bool // folders that openSlot is opening now
 	bg             sync.WaitGroup
 
 	stop     chan struct{}
@@ -103,7 +104,7 @@ func New(dataDir string, build Build, out *protocol.Writer, logw io.Writer, netw
 	}
 	s := &Service{
 		dataDir: dataDir, build: build, journal: journal, writes: writes, out: out, log: logw,
-		networks: map[string]Network{}, logins: map[string]*slot{}, starting: map[string]bool{}, stop: make(chan struct{}),
+		networks: map[string]Network{}, logins: map[string]*slot{}, starting: map[string]bool{}, opening: map[string]bool{}, stop: make(chan struct{}),
 	}
 	for _, n := range networks {
 		s.networks[n.Name()] = n
@@ -179,6 +180,21 @@ func (s *Service) openFolders(ctx context.Context) {
 			s.emit(name, "", "account.state", map[string]any{"state": StateError, "code": StateCodeFolderDidNotOpen})
 			continue
 		}
+		if s.isClosed() {
+			return
+		}
+		// Every folder a sign-in left behind is settled before any account
+		// folder is listed. Settling renames folders, so a list read before it
+		// can name one directory twice, and that directory would open twice.
+		inPlace, replaced := s.settleFolders(base, entries)
+		if entries, err = os.ReadDir(base); err != nil {
+			s.logf("a network folder did not open")
+			s.mu.Lock()
+			s.failedNetworks = append(s.failedNetworks, name)
+			s.mu.Unlock()
+			s.emit(name, "", "account.state", map[string]any{"state": StateError, "code": StateCodeFolderDidNotOpen})
+			continue
+		}
 		for _, e := range entries {
 			if !e.IsDir() {
 				continue
@@ -187,22 +203,20 @@ func (s *Service) openFolders(ctx context.Context) {
 				return
 			}
 			folder := e.Name()
-			if strings.HasPrefix(folder, asidePrefix) {
-				// A folder moved aside by a newer sign-in holds the old
-				// device's keys, and the stop came before it was removed.
-				s.removeAside(filepath.Join(base, folder))
+			if strings.HasPrefix(folder, ".") && !inPlace[folder] {
 				continue
 			}
-			if strings.HasPrefix(folder, pendingPrefix) {
-				folder = s.settlePending(base, folder)
-				if folder == "" {
-					continue
-				}
-			} else if strings.HasPrefix(folder, ".") {
+			if replaced[folder] {
+				// A finished sign-in took this account's place and the folder
+				// could not be moved aside. It is not the account any more.
 				continue
 			}
 			dir := filepath.Join(base, folder)
 			if _, err := s.openSlot(ctx, name, dir); err != nil && !errors.Is(err, errClosed) {
+				if errors.Is(err, errOpenTwice) {
+					s.logf("an account folder was already open")
+					continue
+				}
 				s.logf("an account folder did not open")
 				if strings.HasPrefix(folder, ".") {
 					continue // a sign-in that never finished names no account
@@ -218,32 +232,104 @@ func (s *Service) openFolders(ctx context.Context) {
 	}
 }
 
-// settlePending gives a finished sign-in's folder its account name, and
-// removes a folder whose sign-in never finished. It runs before any
-// database in the folder is open.
-func (s *Service) settlePending(base, folder string) string {
-	dir := filepath.Join(base, folder)
-	marker, err := os.ReadFile(filepath.Join(dir, markerFile))
-	account := strings.TrimSpace(string(marker))
-	if err != nil || !validAccount(account) {
-		os.RemoveAll(dir)
-		return ""
+// renameDir moves a folder. A test makes it fail.
+var renameDir = os.Rename
+
+// settleFolders deals with every folder in a Network's folder that a sign-in
+// left behind, before any database in them is open. It removes the folders
+// set aside and the pending folders whose sign-in never finished, and gives
+// each finished sign-in's folder its account name.
+//
+// inPlace names the pending folders that could not be renamed and so open
+// where they are. replaced names the accounts whose old folder could not be
+// moved out of the way of such a sign-in: that folder must not open, or the
+// account would be open twice.
+func (s *Service) settleFolders(base string, entries []os.DirEntry) (inPlace, replaced map[string]bool) {
+	inPlace, replaced = map[string]bool{}, map[string]bool{}
+	type pending struct {
+		folder string
+		marked time.Time
 	}
+	finished := map[string]pending{}
+	var accounts []string
+	for _, e := range entries {
+		folder := e.Name()
+		if !e.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(folder, asidePrefix) {
+			// A folder moved aside by a newer sign-in holds the old device's
+			// keys, and the stop came before it was removed.
+			s.removeAside(filepath.Join(base, folder))
+			continue
+		}
+		if !strings.HasPrefix(folder, pendingPrefix) {
+			continue
+		}
+		dir := filepath.Join(base, folder)
+		marker := filepath.Join(dir, markerFile)
+		text, err := os.ReadFile(marker)
+		account := strings.TrimSpace(string(text))
+		info, statErr := os.Stat(marker)
+		if err != nil || statErr != nil || !validAccount(account) {
+			os.RemoveAll(dir)
+			continue
+		}
+		// Two finished sign-ins for one account: the one marked last is the
+		// account, and the other holds an older device's keys.
+		p := pending{folder: folder, marked: info.ModTime()}
+		if other, ok := finished[account]; !ok {
+			accounts = append(accounts, account)
+		} else if other.marked.After(p.marked) {
+			os.RemoveAll(dir)
+			continue
+		} else {
+			os.RemoveAll(filepath.Join(base, other.folder))
+		}
+		finished[account] = p
+	}
+	for _, account := range accounts {
+		folder := finished[account].folder
+		if !s.settlePending(base, folder, account) {
+			inPlace[folder], replaced[account] = true, true
+		}
+	}
+	return inPlace, replaced
+}
+
+// settlePending gives a finished sign-in's folder its account name, after
+// moving an older folder of that name aside. It reports false when the
+// pending folder still has its own name.
+func (s *Service) settlePending(base, folder, account string) bool {
 	target := filepath.Join(base, account)
 	aside := ""
 	if _, err := os.Stat(target); err == nil {
 		aside = filepath.Join(base, fmt.Sprintf("%s%s-%d", asidePrefix, account, time.Now().Unix()))
-		if os.Rename(target, aside) != nil {
-			return folder
+		if renameDir(target, aside) != nil {
+			s.logf("an older account folder could not be moved aside")
+			return false
 		}
 	}
-	if os.Rename(dir, target) != nil {
-		return folder
-	}
+	settled := renameDir(filepath.Join(base, folder), target) == nil
 	if aside != "" {
 		s.removeAside(aside)
 	}
-	return account
+	return settled
+}
+
+// setAside moves a folder that a newer sign-in replaced out of the account's
+// place and removes it. When the move fails, a pending folder loses its
+// marker, so the next start removes it and never takes it for the account.
+func (s *Service) setAside(dir, account string) {
+	aside := filepath.Join(filepath.Dir(dir), fmt.Sprintf("%s%s-%d", asidePrefix, account, time.Now().UnixNano()))
+	if renameDir(dir, aside) != nil {
+		s.logf("an older account folder could not be moved aside")
+		if strings.HasPrefix(filepath.Base(dir), pendingPrefix) {
+			os.Remove(filepath.Join(dir, markerFile))
+		}
+		return
+	}
+	s.removeAside(aside)
 }
 
 // removeAside deletes an account folder that a newer sign-in replaced. It
@@ -274,7 +360,30 @@ func validAccount(a string) bool {
 	return true
 }
 
+// errOpenTwice refuses a second slot for a folder or an account that has one.
+var errOpenTwice = errors.New("the folder or the account is already open")
+
+// openSlot opens one account folder. One folder has one slot and one account
+// has one slot: a second would be a second client on the same database or
+// with the same device keys, so it is refused before any database opens.
 func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, error) {
+	dir = filepath.Clean(dir)
+	s.mu.Lock()
+	taken := s.opening[dir]
+	for _, other := range s.slots {
+		taken = taken || other.dir == dir
+	}
+	if taken {
+		s.mu.Unlock()
+		return nil, errOpenTwice
+	}
+	s.opening[dir] = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.opening, dir)
+		s.mu.Unlock()
+	}()
 	if err := store.EnsureDir(dir); err != nil {
 		return nil, err
 	}
@@ -310,6 +419,13 @@ func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, err
 		s.mu.Unlock()
 		sl.close()
 		return nil, errClosed
+	}
+	for _, other := range s.slots {
+		if account != "" && other.network == network && other.accountName() == account {
+			s.mu.Unlock()
+			sl.close()
+			return nil, errOpenTwice
+		}
 	}
 	s.slots = append(s.slots, sl)
 	s.mu.Unlock()
@@ -412,6 +528,18 @@ func (s *Service) slotFor(network, account string) *slot {
 	defer s.mu.Unlock()
 	for _, sl := range s.slots {
 		if sl.network == network && account != "" && sl.accountName() == account {
+			return sl
+		}
+	}
+	return nil
+}
+
+// slotAt returns the slot that has a folder open, or nil.
+func (s *Service) slotAt(dir string) *slot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sl := range s.slots {
+		if sl.dir == dir {
 			return sl
 		}
 	}
@@ -902,11 +1030,16 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 	// The write keys are in writes.db and stay.
 	if old := s.slotFor(sl.network, step.Account); old != nil && old != sl {
 		s.dropSlot(old)
-		aside := filepath.Join(filepath.Dir(old.dir), fmt.Sprintf("%s%s-%d", asidePrefix, step.Account, time.Now().Unix()))
-		if os.Rename(old.dir, aside) != nil {
-			s.logf("an older account folder could not be moved aside")
-		} else {
-			s.removeAside(aside)
+		s.setAside(old.dir, step.Account)
+	}
+	// The folder named after the account goes too when it is still there: one
+	// that did not open at start has no slot and holds the old keys all the same.
+	if named := filepath.Join(filepath.Dir(sl.dir), step.Account); named != sl.dir {
+		if _, err := os.Stat(named); err == nil {
+			if old := s.slotAt(named); old != nil && old != sl {
+				s.dropSlot(old)
+			}
+			s.setAside(named, step.Account)
 		}
 	}
 	sl.mu.Lock()

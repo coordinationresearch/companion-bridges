@@ -71,6 +71,13 @@ is complete, because it holds the old linked device's keys. Signing out removes
 the account's folder. The account's write keys stay in `writes.db`, without
 the answers they gave.
 
+A stop in the middle of signing in again can leave the new sign-in's folder
+beside the old one. At start the program settles every such folder before it
+opens any account: the sign-in marked complete last becomes the account and
+the older folders are removed. When an old folder cannot be moved, the new
+sign-in opens from its own folder and the old one is not opened. One folder
+and one account never open twice in one process.
+
 stderr carries a few fixed lines and never a name, number, message text or ID.
 A panic the program stops prints one line with its type, not its value or stack.
 
