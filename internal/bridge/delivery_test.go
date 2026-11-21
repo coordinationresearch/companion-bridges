@@ -126,6 +126,31 @@ func TestEditOfAMessageNotStoredIsKept(t *testing.T) {
 	}
 }
 
+// bridgev2 sends an edit with the stored part as its MessageMeta and the
+// part's event ID as the one replaced. It keeps that ID as the message's
+// handle, so a later "delete for everyone" names it.
+func TestEditKeptAsAMessageIsRemovedByTheOriginalID(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	ghost := m.GhostIntent(fixtureOther)
+	edit := &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture edit"}
+	edit.SetEdit("$orig")
+	meta := &bridgev2.MatrixSendExtra{MessageMeta: &database.Message{ID: "m9", SenderID: fixtureOther, MXID: "$orig"}}
+	if _, err := ghost.SendMessage(ctx, fixtureRoom, event.EventMessage, &event.Content{Parsed: edit}, meta); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := m.st.GetMessage(fixtureChat, "m9", ""); msg == nil || msg.Ref != "$orig" || msg.Text != "fixture edit" {
+		t.Fatalf("the edit kept as a message: %+v", msg)
+	}
+	removal := &event.Content{Parsed: &event.RedactionEventContent{Redacts: "$orig"}}
+	if _, err := ghost.SendMessage(ctx, fixtureRoom, event.EventRedaction, removal, nil); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := m.st.GetMessage(fixtureChat, "m9", ""); msg == nil || !msg.Gone || msg.Text != "" || sink.count("gone") != 1 {
+		t.Errorf("removing the original event did not remove the row: %+v, %v", msg, sink.events)
+	}
+}
+
 // In a run of history an edit can come before or after the message it
 // changes. Either way it finds the message.
 func TestBatchAppliesAnEditToAMessageInTheSameRun(t *testing.T) {

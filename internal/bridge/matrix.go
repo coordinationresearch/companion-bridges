@@ -367,9 +367,12 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 				return nil
 			}
 			// The message itself never reached the store. Keep the edited
-			// form as the message, so the Chat does not lose it.
+			// form as the message, so the Chat does not lose it. bridgev2
+			// keeps the replaced event's ID as the message's handle and
+			// later removes the message by it, so the row is stored under
+			// that ID and not under this edit event's own.
 			m.calls.hit("edit stored as a message")
-			msg := in.message(meta, ref, ts, kind, text, file)
+			msg := in.message(meta, replaces, ts, kind, text, file)
 			msg.EditedTS = ts.UnixMilli()
 			return in.insert(msg)
 		}
