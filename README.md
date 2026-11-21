@@ -236,8 +236,11 @@ as the connector's login ID. Only a sign-in whose name equals the old
 account's exactly joins it, and a sign-in to any other account is listed
 beside it and never reads it, so two accounts' history never mix. The join
 runs once the sign-in is marked complete and before the old folder is
-removed: the old folder's account closes, every Chat, message, reaction,
-member and name the new store lacks
+removed: the old folder's account closes, so its `messages.db` is open in
+one place only, and the join reads it and never writes to it. At start, an
+old folder that was not open is brought to this layout first, as opening it
+would. Every Chat,
+message, reaction, member and name the new store lacks
 is copied in, a Chat or message the new sign-in already brought keeps its new
 row, and files fetched before are linked into the new folder. When the join
 fails the sign-in is undone, its device signed out and `login_failed`

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 )
@@ -38,16 +39,12 @@ var joinSteps = []string{
 
 // JoinHistory copies the history in another messages.db into this one, in
 // one transaction. The caller must have made sure both are the same account's.
+//
+// The other file is opened once, by the attach, and only read. It must be at
+// this layout, so its columns match: a store that was open is, and Upgrade
+// brings up one that was not. A file at any other layout is refused.
 func (s *Store) JoinHistory(path string) error {
 	if _, err := os.Stat(path); err != nil {
-		return err
-	}
-	// The kept file is brought to this layout first, so its columns match.
-	kept, err := Open(path)
-	if err != nil {
-		return err
-	}
-	if err := kept.Close(); err != nil {
 		return err
 	}
 	ctx := context.Background()
@@ -61,6 +58,13 @@ func (s *Store) JoinHistory(path string) error {
 		return err
 	}
 	defer conn.ExecContext(ctx, `DETACH DATABASE kept`)
+	var version int
+	if err := conn.QueryRowContext(ctx, `PRAGMA kept.user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version != len(migrations) {
+		return errors.New("the other messages.db is not at this layout")
+	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -72,6 +76,17 @@ func (s *Store) JoinHistory(path string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// Upgrade brings the messages.db at path to this layout. Nothing else may
+// have the file open: JoinHistory needs it at this layout, and a store open
+// elsewhere was brought up when it opened.
+func Upgrade(path string) error {
+	s, err := Open(path)
+	if err != nil {
+		return err
+	}
+	return s.Close()
 }
 
 // JoinFiles links the files in one account folder's files/ into another's.

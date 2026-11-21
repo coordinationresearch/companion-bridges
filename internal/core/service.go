@@ -406,9 +406,14 @@ func (s *Service) settlePending(base, folder, account string) bool {
 }
 
 // joinFolders copies the history in the account folder from into the
-// account folder to. Neither store is open.
+// account folder to. Neither store is open. Each file is opened by one
+// store at a time: from is brought to this layout and closed before the join
+// reads it.
 func joinFolders(to, from string) error {
 	if hasStore(from) {
+		if err := store.Upgrade(filepath.Join(from, "messages.db")); err != nil {
+			return err
+		}
 		st, err := store.Open(filepath.Join(to, "messages.db"))
 		if err != nil {
 			return err
