@@ -29,7 +29,8 @@ runs it as a separate program and links none of its code.
   `internal/core/service.go`, and no flag or setting opens it.
 - Never sends the same request twice: each write carries a key, and
   `send.status` says whether a key never started, is done, is not done, or is
-  unsure.
+  unsure. Keys are kept per Network and account in `writes.db`, which signing
+  in again and signing out both leave in place.
 
 ## Run
 
@@ -40,12 +41,35 @@ runs it as a separate program and links none of its code.
 `<dir>` must sit outside any repository. Folders in it get mode 700 and files
 mode 600, so only the Mac account that ran the program can read them:
 
+    <dir>/lock                               held by the one process using <dir>
     <dir>/events.db                          events sent, for replay
+    <dir>/writes.db                          write keys, by Network and account
     <dir>/<network>/<account>/bridge.db      the connector's sign-in and state
-    <dir>/<network>/<account>/messages.db    Chats, messages, write keys
+    <dir>/<network>/<account>/messages.db    Chats and messages
     <dir>/<network>/<account>/files/         files fetched on request
 
+One process uses a data folder at a time. `serve` and `pair` take an exclusive
+lock on `<dir>/lock` before they open anything. A second process prints one
+line to stderr, answers nothing, and exits with code 3.
+
+Exit codes: 0 after stdin closes, a `shutdown` request or a signal; 1 when the
+data folder does not open; 2 for bad arguments; 3 when another process holds
+the data folder.
+
+When stdin closes, or on SIGINT or SIGTERM, the program takes no more requests,
+answers the ones still running, and then closes its stores. After a signal it
+waits at most 15 seconds for them.
+
+`writes.db` is written through to the drive on every commit (`fullfsync`), so a
+power cut cannot lose the record that a send had started.
+
+When an account signs in again, its old folder is removed once the new sign-in
+is complete, because it holds the old linked device's keys. Signing out removes
+the account's folder. The account's write keys stay in `writes.db`, without
+the answers they gave.
+
 stderr carries a few fixed lines and never a name, number, message text or ID.
+A panic prints one line with its type, not its value or stack.
 `serve --debug-log <file>` writes the libraries' full logs to a mode 600 file;
 that file does hold IDs, so keep it out of reports.
 
@@ -59,16 +83,74 @@ Each line is one JSON object.
     event     {"seq": 42, "event": "message.new", "network": "whatsapp",
                "account": "whatsapp:15555550100", "at": 1700000000000, "data": {...}}
 
-`seq` only grows, across restarts too. `events.since` replays what a reader
-missed, and answers `gap: true` when it asked for events older than the program
-still holds.
+`hello` reports `protocol: 2`.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
 `send.status`, `react`, `markRead`, `file.get`, `events.since`, `shutdown`.
 
-Events: `account.state`, `login.step`, `chat.changed`, `message.new`,
-`message.changed`, `message.gone`, `sync.progress`.
+Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
+`message.new`, `message.changed`, `message.gone`, `sync.progress`.
+
+### Events and replay
+
+`seq` only grows, across restarts too. The program keeps the newest 20,000
+events in `events.db` and trims older ones every 500 events, so it can hold up
+to 20,499. `events.since` takes `seq` and `limit` and answers `events`,
+`latest`, `more`, `gap` and `instance`, all read at one moment: every event up
+to `latest` has already been written to stdout. `gap: true` means events after
+`seq` have been trimmed, or `seq` is above `latest`, so the reader must read
+state afresh.
+
+`hello` and `events.since` carry `instance`, an ID made with `events.db`. It
+stays the same across restarts and changes only when `events.db` is made new.
+A reader that sees it change holds seqs from a lost journal, not a quiet one.
+
+### Accounts
+
+`serve` opens account folders in the background, so `hello` answers at once.
+`accounts` answers `ready: false` until every folder has been tried, and an
+`accounts.ready` event follows the last one. Before that, an account missing
+from the list may only not have opened yet.
+
+`account.state` and `accounts` carry a `state` and a `code`. The code is one of
+this list and never a library's own text:
+
+| state | code | what happens next |
+|---|---|---|
+| `connecting`, `connected`, `signed_out` | none | |
+| `reconnecting` | `network_unreachable` | the Network's library reconnects by itself |
+| `signed_out_by_network` | `signed_out_by_network` | nothing, until a new sign-in |
+| `error` | `internal` | the program reconnects by itself about every 2 minutes until it connects |
+| `error` | `stopped_by_network` | no retry: the Network refused in a way a retry cannot fix, such as another client taking the connection or a client that is out of date |
+| `error` | `folder_did_not_open` | no retry until the program starts again; the account answers `unknown_account` meanwhile |
+
+An account name comes from the Network. A sign-in fails, with the code
+`login_failed` or a `login.step` of type `failed`, when the name is empty,
+starts with `.`, or holds `#`, `/`, a backslash or a control character. One sign-in runs per Network at a time, and a second
+`login.start` gets `login_running`.
+
+### Paging
+
+`chats.list` and `messages.page` take `limit` and an optional `cursor`. No
+cursor starts at the newest. An answer with `more: true` carries `next`, which
+goes back as the next request's `cursor`. A cursor is opaque. Chats page by
+last message time and then ID, so Chats with no message yet page too.
+`messages.page` returns message parts, and a message split over two pages
+keeps every part. The `before`, `before_ts` and `before_id` parameters of
+protocol 1 get `bad_request`.
+
+### Messages
+
+A message's `kind` is `text`, `image`, `video`, `audio`, `voice`, `file`,
+`location`, `notice`, `emote`, `sticker` or `unsupported`. `unsupported` is a
+message the program cannot read, such as a poll. It has a sender and a time and
+no text, so the Chat shows that something arrived.
+
+### Writes
+
+`send`, `react` and `markRead` take `chat` and `key`. `send.status` takes
+`account` and `key`, and answers for an account that has signed out too.
 
 IDs:
 
@@ -87,5 +169,4 @@ The error codes are the constants in `internal/protocol/protocol.go`.
 
 The tests run on a fake Network and never touch the internet.
 
-`go.mod` pins the connector and mautrix-go to exact commits, and keeps one
-`replace` for the HTTP library the connectors expect.
+`go.mod` pins the connector and mautrix-go to exact commits.
