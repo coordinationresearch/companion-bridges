@@ -266,7 +266,12 @@ removed.
 
 `history.delete` takes `network` and `account`, the account's name as the
 `account` field of an `accounts` row gives it, or its `id`. It removes a
-signed-out account's kept history and its folder, sends a `history.deleted`
+signed-out account's kept history and every folder of that account: its own,
+a folder set aside for it whose join failed, and a finished sign-in's folder
+marked with it that never settled. What it removes never comes back. Each
+folder is first renamed to `.gone-<random>`, a name that means only "remove",
+so a stop part way leaves a folder the next start removes and never one that
+opens or joins the account. It then sends a `history.deleted`
 event with that `network` and `account` and empty data, and answers `{}`.
 It first removes every event of that account from `events.db`, so
 `events.since` never replays them, and overwrites what they held in the file.

@@ -27,7 +27,10 @@ import (
 const (
 	pendingPrefix = ".pending-"
 	asidePrefix   = ".old-"
-	markerFile    = "account"
+	// gonePrefix names a folder that history.delete is removing. Start
+	// removes any such folder, and no binary opens one.
+	gonePrefix = ".gone-"
+	markerFile = "account"
 	// keptFile marks an account folder that holds only kept history: the
 	// account signed out and everything that could sign in or decrypt is gone.
 	keptFile = "kept"
@@ -281,6 +284,13 @@ func (s *Service) settleFolders(base string, entries []os.DirEntry) (inPlace, re
 	for _, e := range entries {
 		folder := e.Name()
 		if !e.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(folder, gonePrefix) {
+			// A history.delete stopped part way. What it deleted stays deleted.
+			if os.RemoveAll(filepath.Join(base, folder)) != nil {
+				s.logf("a removed account folder could not be removed")
+			}
 			continue
 		}
 		if strings.HasPrefix(folder, asidePrefix) {
@@ -1653,12 +1663,61 @@ func (s *Service) historyDelete(params json.RawMessage) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	if err := os.RemoveAll(dir); err != nil {
-		s.logf("a signed-out account's history was not all removed")
-		return nil, protocol.Err(protocol.CodeInternal)
+	// Every other folder of the account goes before its own: a folder set
+	// aside whose join failed, and a finished sign-in that never settled,
+	// would each become the account's history again at the next start.
+	base := filepath.Join(s.dataDir, p.Network)
+	for _, d := range append(s.leftovers(base, account, dir), dir) {
+		if err := s.bury(d); err != nil {
+			s.logf("a signed-out account's history was not all removed")
+			return nil, protocol.Err(protocol.CodeInternal)
+		}
 	}
 	s.emit(p.Network, accountID(p.Network, account), "history.deleted", map[string]any{})
 	return map[string]any{}, nil
+}
+
+// leftovers lists the folders in base, other than own, that hold an
+// account's history and are not open: folders set aside for it, and
+// finished sign-ins marked with it.
+func (s *Service) leftovers(base, account, own string) []string {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		dir := filepath.Join(base, e.Name())
+		if !e.IsDir() || dir == own {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(e.Name(), asidePrefix):
+			if asideAccount(e.Name()) == account {
+				out = append(out, dir)
+			}
+		case strings.HasPrefix(e.Name(), pendingPrefix):
+			text, err := os.ReadFile(filepath.Join(dir, markerFile))
+			if err == nil && strings.TrimSpace(string(text)) == account && s.slotAt(dir) == nil {
+				out = append(out, dir)
+			}
+		}
+	}
+	return out
+}
+
+// bury removes an account folder for good. It is first renamed to a name
+// that only means "remove", so a stop part way leaves a folder the next
+// start removes, and never one that opens or joins an account.
+func (s *Service) bury(dir string) error {
+	grave := filepath.Join(filepath.Dir(dir), gonePrefix+randomID())
+	if err := renameDir(dir, grave); err != nil {
+		return err
+	}
+	if os.RemoveAll(grave) != nil {
+		s.logf("a removed account folder is left for the next start")
+	}
+	return nil
 }
 
 // failedAt returns the folder that did not open for an account, or nil.
