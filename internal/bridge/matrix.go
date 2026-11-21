@@ -292,9 +292,35 @@ func (m *matrix) progress() {
 	m.sink.Progress(core.Progress{Chats: chats, Messages: messages, Percent: int(m.percent.Load())})
 }
 
-// KindUnsupported marks a message whose content the stand-in does not read,
-// such as a poll. The row says that something arrived and holds none of it.
+// KindUnsupported marks a message whose content the stand-in does not read.
+// The row says that something arrived and holds none of it.
 const KindUnsupported = "unsupported"
+
+// KindPoll marks the start of a poll. Its text is the connector's own
+// rendering of the question and the options. The votes are not kept.
+const KindPoll = "poll"
+
+// pollStartKey is the field the connector adds to a poll's start. With its
+// extensible-events setting off, which is the default, a poll's start has
+// the plain message type and only this field says what it is.
+const pollStartKey = "org.matrix.msc3381.poll.start"
+
+// isPollStart reports whether an event starts a poll, by its type or by the
+// connector's field.
+func isPollStart(evtType event.Type, content *event.Content) bool {
+	if evtType == event.EventUnstablePollStart {
+		return true
+	}
+	_, ok := content.Raw[pollStartKey]
+	return ok
+}
+
+// isPollAnswer reports whether an event is a vote in a poll or a poll's end.
+// The connector sends a vote with an empty message body, so the type is the
+// only thing that tells it from a text message.
+func isPollAnswer(evtType event.Type) bool {
+	return evtType == event.EventUnstablePollResponse || evtType == event.EventUnstablePollEnd
+}
 
 func parse(evtType event.Type, content *event.Content) {
 	if content.Parsed == nil && len(content.VeryRaw) > 0 {
@@ -333,6 +359,13 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 	if extra != nil {
 		meta = extra.MessageMeta
 	}
+	if isPollAnswer(evtType) {
+		// A vote is not a message: it makes no row, no unread count and no
+		// event. The poll's own row stays as it arrived.
+		m.calls.hit("poll vote dropped")
+		return nil
+	}
+	poll := isPollStart(evtType, content)
 	switch parsed := content.Parsed.(type) {
 	case *event.MessageEventContent:
 		if replaces := parsed.RelatesTo.GetReplaceID(); replaces != "" {
@@ -341,6 +374,9 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 				edited = parsed.NewContent
 			}
 			kind, text, file := convert(evtType, edited)
+			if poll {
+				kind = KindPoll
+			}
 			target, err := m.st.MessageByRef(string(replaces))
 			if err != nil {
 				return err
@@ -382,6 +418,11 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			return nil
 		}
 		kind, text, file := convert(evtType, parsed)
+		if poll {
+			// The connector renders a poll's start as text: the question,
+			// the options and a line that says to vote on the phone.
+			kind = KindPoll
+		}
 		msg := in.message(meta, ref, ts, kind, text, file)
 		if batch != nil {
 			*batch = append(*batch, msg)

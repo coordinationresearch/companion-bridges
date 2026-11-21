@@ -82,6 +82,75 @@ func TestUnsupportedContentLeavesARow(t *testing.T) {
 	}
 }
 
+// The connector sends a poll vote as an event of the poll-response type
+// whose content is a message with no body. It is not a message.
+func TestPollVoteIsNotAMessage(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	ghost := m.GhostIntent(fixtureOther)
+	vote := func() *event.Content {
+		return &event.Content{
+			Parsed: &event.MessageEventContent{RelatesTo: &event.RelatesTo{Type: event.RelReference, EventID: "$poll"}},
+			Raw:    map[string]any{"org.matrix.msc3381.poll.response": map[string]any{"answers": []string{"fixture"}}},
+		}
+	}
+	meta := &bridgev2.MatrixSendExtra{MessageMeta: &database.Message{ID: "v1", SenderID: fixtureOther}}
+	resp, err := ghost.SendMessage(ctx, fixtureRoom, event.EventUnstablePollResponse, vote(), meta)
+	if err != nil || resp.EventID == "" {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	// The same in a run of the newest history, where a message would count as unread.
+	old := &event.Event{Type: event.EventUnstablePollResponse, Timestamp: 500, ID: "$v0", Sender: ghost.GetMXID(), Content: *vote()}
+	oldMeta := &bridgev2.MatrixSendExtra{MessageMeta: &database.Message{ID: "v0", SenderID: fixtureOther}}
+	if _, err := m.BatchSend(ctx, fixtureRoom, &mautrix.ReqBeeperBatchSend{Forward: true, Events: []*event.Event{old}}, []*bridgev2.MatrixSendExtra{oldMeta}); err != nil {
+		t.Fatal(err)
+	}
+	if _, messages, _ := m.st.Counts(); messages != 0 {
+		t.Errorf("a vote was stored as a message: %d rows", messages)
+	}
+	if chat, _ := m.st.GetChat(fixtureChat); chat != nil && chat.Unread != 0 {
+		t.Errorf("a vote counted as unread: %d", chat.Unread)
+	}
+	if sink.count("new") != 0 {
+		t.Errorf("a vote was announced as a new message: %v", sink.events)
+	}
+}
+
+// The connector renders a poll's start as text. With its default settings
+// the event has the plain message type and one extra field says it is a
+// poll; with extensible events on, the type says so.
+func TestPollStartKeepsItsTextAndSaysItIsAPoll(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	ghost := m.GhostIntent(fixtureOther)
+	body := &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture question\n\n1. fixture option\n"}
+	byField := &event.Content{Parsed: body, Raw: map[string]any{pollStartKey: map[string]any{"max_selections": 1}}}
+	byType := &event.Content{Parsed: body}
+	for i, c := range []struct {
+		evtType event.Type
+		content *event.Content
+	}{{event.EventMessage, byField}, {event.EventUnstablePollStart, byType}} {
+		msgID := networkid.MessageID([]string{"p1", "p2"}[i])
+		meta := &bridgev2.MatrixSendExtra{MessageMeta: &database.Message{ID: msgID, SenderID: fixtureOther}}
+		if _, err := ghost.SendMessage(ctx, fixtureRoom, c.evtType, c.content, meta); err != nil {
+			t.Fatal(err)
+		}
+		msg, _ := m.st.GetMessage(fixtureChat, string(msgID), "")
+		if msg == nil || msg.Kind != KindPoll || msg.Text != body.Body {
+			t.Errorf("%s: the row for a poll's start: %+v", c.evtType.Type, msg)
+		}
+	}
+	if chat, _ := m.st.GetChat(fixtureChat); chat == nil || chat.Unread != 2 || sink.count("new") != 2 {
+		t.Errorf("a poll's start must show as a new message: %+v, %v", chat, sink.events)
+	}
+	// A plain text message stays text.
+	e, x := textEvent(m, ghost.GetMXID(), "m1", "fixture text", 1000)
+	ghost.SendMessage(ctx, fixtureRoom, e.Type, &e.Content, x)
+	if msg, _ := m.st.GetMessage(fixtureChat, "m1", ""); msg == nil || msg.Kind != "text" {
+		t.Errorf("a text message: %+v", msg)
+	}
+}
+
 // bridgev2's backfill passes a nil target when a reaction names a part that
 // the run does not hold. A nil dereference there loses the whole run.
 func TestReactionIDWithNoTarget(t *testing.T) {

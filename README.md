@@ -143,9 +143,11 @@ protocol 1 get `bad_request`.
 ### Messages
 
 A message's `kind` is `text`, `image`, `video`, `audio`, `voice`, `file`,
-`location`, `notice`, `emote`, `sticker` or `unsupported`. `unsupported` is a
-message the program cannot read, such as a poll. It has a sender and a time and
-no text, so the Chat shows that something arrived.
+`location`, `notice`, `emote`, `sticker`, `poll` or `unsupported`. A `poll` is
+the start of a poll, and its text is the connector's rendering of the question
+and the options. A vote in a poll is not a message: it makes no row, no event
+and no unread count. `unsupported` is a message the program cannot read. It has
+a sender and a time and no text, so the Chat shows that something arrived.
 
 ### Writes
 
