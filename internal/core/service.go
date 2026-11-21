@@ -1480,6 +1480,9 @@ func (s *Service) loginCancel(params json.RawMessage) (any, error) {
 }
 
 func (s *Service) logout(ctx context.Context, params json.RawMessage) (any, error) {
+	// keep_history is still taken, so a caller that sends it does not break,
+	// and does nothing: a sign-out always keeps the history, which goes only
+	// by history.delete.
 	var p struct {
 		Account     string
 		KeepHistory bool `json:"keep_history"`
@@ -1497,22 +1500,14 @@ func (s *Service) logout(ctx context.Context, params json.RawMessage) (any, erro
 	}
 	logoutErr := sl.sess.Logout(context.WithoutCancel(ctx))
 	account := sl.accountName()
-	if !p.KeepHistory {
-		sl.State(StateSignedOut, "")
-	}
 	s.dropSlot(sl)
 	// The account's write keys stay in writes.db without what they answered,
 	// so a key from before still never runs twice if the account comes back.
 	if err := s.writes.ForgetResults(sl.network, account); err != nil {
 		s.logf("the answers of old writes were not removed")
 	}
-	base := filepath.Join(s.dataDir, sl.network)
-	inBase := filepath.Dir(sl.dir) == base && filepath.Base(sl.dir) != ""
-	if p.KeepHistory && inBase {
+	if filepath.Dir(sl.dir) == filepath.Join(s.dataDir, sl.network) {
 		s.keepHistory(ctx, sl.network, account, sl.dir)
-	} else if inBase {
-		// The folder holds the sign-in and the account's history. Both go.
-		os.RemoveAll(sl.dir)
 	}
 	if logoutErr != nil {
 		return map[string]any{"network_told": false}, nil

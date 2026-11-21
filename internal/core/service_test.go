@@ -645,19 +645,31 @@ func TestCancelledSignInLeavesNothing(t *testing.T) {
 	}
 }
 
-func TestLogoutRemovesTheAccountFolder(t *testing.T) {
-	dir, fake := signedIn(t)
-	h := start(t, dir, fake)
-	defer h.svc.Close()
-	h.ok("logout", map[string]any{"account": accountKey})
-	if fake.called("logout") != 1 {
-		t.Error("the Network was not told")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "fake", fakeAccount)); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("the account folder is still there: %v", err)
-	}
-	if _, code := h.call("chats.list", map[string]any{"account": accountKey}); code != protocol.CodeUnknownAccount {
-		t.Errorf("after logout: got %q", code)
+// logout always keeps the history, with keep_history false, true or left
+// out. Only the sign-in goes.
+func TestLogoutAlwaysKeepsTheHistory(t *testing.T) {
+	for _, params := range []map[string]any{
+		{"account": accountKey},
+		{"account": accountKey, "keep_history": false},
+		{"account": accountKey, "keep_history": true},
+	} {
+		dir, fake := signedIn(t)
+		seedThree(t, filepath.Join(dir, "fake", fakeAccount))
+		h := start(t, dir, fake)
+		h.ok("logout", params)
+		if fake.called("logout") != 1 {
+			t.Error("the Network was not told")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "fake", fakeAccount, "bridge.db")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%v: the sign-in is still there: %v", params, err)
+		}
+		if rows := accountRows(t, h); len(rows) != 1 || rows[0]["history"] != true || rows[0]["state"] != StateSignedOut {
+			t.Errorf("%v: accounts: %v", params, rows)
+		}
+		if got := pageTexts(t, h, otherChatID); len(got) != 3 {
+			t.Errorf("%v: messages after logout: %v", params, got)
+		}
+		h.svc.Close()
 	}
 }
 

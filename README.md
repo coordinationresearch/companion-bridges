@@ -81,9 +81,10 @@ When an account signs in again, every folder it already has joins the new
 sign-in, whether the account was signed in, signed out by the Network, or
 signed out with its history kept: its Chats, messages and files are copied
 into the new folder, and then the old folder goes, because it holds the old
-linked device's keys. Signing out removes the account's folder, unless it
-keeps the history (see "Signing out" below). The account's write keys stay in
-`writes.db`, without the answers they gave.
+linked device's keys. Signing out removes the keys and keeps the history (see
+"Signing out" below). The program never removes stored history except
+through `history.delete`. The account's write keys stay in `writes.db`,
+without the answers they gave.
 
 A stop in the middle of signing in again can leave the new sign-in's folder
 beside the old one. At start the program settles every such folder before it
@@ -197,15 +198,14 @@ program decided carries a `code` the same way, such as `login_failed`.
 
 ### Signing out
 
-`logout` takes `account` and an optional `keep_history`, false by default. It
-signs out at the Network and answers `network_told`, false when the Network
-could not be told.
+`logout` takes `account`. It signs out at the Network and answers
+`network_told`, false when the Network could not be told. A sign-out always
+keeps the history; deleting it is a second, separate request,
+`history.delete`. `logout` still takes `keep_history`, which callers of
+earlier versions sent, and ignores it: `false`, `true` and no value all keep
+the history.
 
-Without `keep_history` the account's folder goes, its history with it. An
-`account.state` event with state `signed_out` follows, and `accounts` no
-longer lists the account.
-
-With `keep_history: true` the program removes everything in the folder that
+The program removes everything in the folder that
 could sign in or decrypt, which is everything but `messages.db` (with its WAL
 files), `files/` and two marker files: the connector's `bridge.db`, which
 holds WhatsApp's device keys and session store, goes whole, and so does any
