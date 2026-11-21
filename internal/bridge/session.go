@@ -1,0 +1,607 @@
+package bridge
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/dbutil"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
+	"maunium.net/go/mautrix/bridgev2/commands"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+	"maunium.net/go/mautrix/mediaproxy"
+
+	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/store"
+)
+
+// Adapter is what one Network adds on top of bridgev2.
+type Adapter interface {
+	Name() string
+	Flows() []core.Flow
+	// Connector builds a fresh connector for one account folder.
+	Connector() (bridgev2.NetworkConnector, error)
+	// OwnChats lists the portal IDs of the account's own Chat, preferred first.
+	OwnChats(login *bridgev2.UserLogin) []networkid.PortalID
+	// IsOwnChat reports whether a portal is the account's own Chat.
+	IsOwnChat(login *bridgev2.UserLogin, portal networkid.PortalID) bool
+	// CodeLifetime is how long the nth code of a sign-in stays valid.
+	CodeLifetime(n int) time.Duration
+	// Watch is called once per signed-in login. percent reports the
+	// Network's own history progress from 0 to 100.
+	Watch(login *bridgev2.UserLogin, percent func(int))
+}
+
+// Network makes a core.Network out of an Adapter.
+type Network struct {
+	Adapter Adapter
+	// DebugLog receives the libraries' full logs, which hold IDs. Nil drops them.
+	DebugLog io.Writer
+}
+
+func (n *Network) Name() string       { return n.Adapter.Name() }
+func (n *Network) Flows() []core.Flow { return n.Adapter.Flows() }
+
+// Session is one account folder running one bridge.
+type Session struct {
+	ad   Adapter
+	br   *bridgev2.Bridge
+	conn bridgev2.NetworkConnector
+	mx   *matrix
+	st   *store.Store
+	dir  string
+
+	mu       sync.Mutex
+	proc     bridgev2.LoginProcess
+	lastStep bridgev2.LoginStepType
+	codes    int
+	watched  map[*bridgev2.UserLogin]bool
+	closed   bool
+}
+
+// Open starts the bridge in dir. It connects any account already signed in there.
+func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink core.Sink) (core.Session, error) {
+	raw, err := store.OpenDB(filepath.Join(dir, "bridge.db"))
+	if err != nil {
+		return nil, err
+	}
+	db, err := dbutil.NewWithDB(raw, "sqlite")
+	if err != nil {
+		raw.Close()
+		return nil, err
+	}
+	conn, err := n.Adapter.Connector()
+	if err != nil {
+		raw.Close()
+		return nil, err
+	}
+	log := zerolog.Nop()
+	if n.DebugLog != nil {
+		log = zerolog.New(n.DebugLog).With().Timestamp().Logger()
+	}
+	s := &Session{ad: n.Adapter, conn: conn, st: st, dir: dir, watched: map[*bridgev2.UserLogin]bool{}}
+	s.mx = &matrix{st: st, sink: sink, dir: dir}
+	s.mx.percent.Store(-1)
+	s.mx.isOwn = s.isOwnUser
+	// bridgev2 runs a message that starts with the command prefix as a bridge
+	// command and does not send it. Nothing here may run commands, and the
+	// prefix is one no message can start with by accident.
+	all := &bridgeconfig.Permissions{SendEvents: true, Commands: false, Login: true, DoublePuppet: true}
+	cfg := &bridgeconfig.BridgeConfig{
+		CommandPrefix: commandPrefix,
+		// One-to-one Chats get their own names, so Companion can list them.
+		PrivateChatPortalMeta: true,
+		Permissions:           bridgeconfig.PermissionConfig{string(ownerMXID): all},
+		Backfill: bridgeconfig.BackfillConfig{
+			Enabled:              true,
+			MaxInitialMessages:   50,
+			MaxCatchupMessages:   500,
+			UnreadHoursThreshold: 720,
+			// The queue brings in the rest of the history the phone sent,
+			// one page per Chat at a time, in the background.
+			Queue: bridgeconfig.BackfillQueueConfig{Enabled: true, BatchSize: 100, BatchDelay: 1, MaxBatches: -1},
+		},
+	}
+	// PortalEventBuffer stays 0: a send is then handled in line and
+	// QueueMatrixEvent returns its real result.
+	s.br = bridgev2.NewBridge(networkid.BridgeID(n.Adapter.Name()), db, log, cfg, s.mx, conn, commands.NewProcessor)
+	if dm, ok := conn.(bridgev2.DirectMediableNetwork); ok {
+		// Files stay with the Network until file.get asks for one.
+		dm.SetUseDirectMedia()
+	}
+	if err := s.br.Start(context.WithoutCancel(ctx)); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	if login := s.login(); login != nil {
+		s.watch(login)
+	}
+	return s, nil
+}
+
+func (s *Session) login() *bridgev2.UserLogin {
+	logins := s.br.GetAllCachedUserLogins()
+	if len(logins) == 0 {
+		return nil
+	}
+	return logins[0]
+}
+
+func (s *Session) watch(login *bridgev2.UserLogin) {
+	s.mu.Lock()
+	seen := s.watched[login]
+	s.watched[login] = true
+	s.mu.Unlock()
+	if seen {
+		return
+	}
+	s.ad.Watch(login, func(percent int) {
+		s.mx.percent.Store(int64(percent))
+		s.mx.progress()
+	})
+}
+
+func (s *Session) isOwnUser(user networkid.UserID) bool {
+	login := s.login()
+	if login == nil || login.Client == nil {
+		return false
+	}
+	return login.Client.IsThisUser(context.Background(), user)
+}
+
+// Account implements core.Session.
+func (s *Session) Account() string {
+	if login := s.login(); login != nil {
+		return string(login.ID)
+	}
+	return ""
+}
+
+// OwnChats implements core.Session. A Chat the store already knows comes first.
+func (s *Session) OwnChats() []string {
+	login := s.login()
+	if login == nil {
+		return nil
+	}
+	var known, unknown []string
+	for _, portal := range s.ad.OwnChats(login) {
+		if c, _ := s.st.GetChat(string(portal)); c != nil {
+			known = append(known, string(portal))
+		} else {
+			unknown = append(unknown, string(portal))
+		}
+	}
+	return append(known, unknown...)
+}
+
+// IsOwnChat implements core.Session.
+func (s *Session) IsOwnChat(chat string) bool {
+	login := s.login()
+	return login != nil && chat != "" && s.ad.IsOwnChat(login, networkid.PortalID(chat))
+}
+
+// ---------- sign-in ----------
+
+// LoginStart implements core.Session.
+func (s *Session) LoginStart(ctx context.Context, flow string) (*core.Step, error) {
+	user, err := s.br.GetUserByMXID(ctx, ownerMXID)
+	if err != nil {
+		return nil, err
+	}
+	proc, err := s.br.Network.CreateLogin(ctx, user, flow)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.proc, s.codes = proc, 0
+	s.mu.Unlock()
+	step, err := proc.Start(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.step(step)
+}
+
+// LoginWait implements core.Session.
+func (s *Session) LoginWait(ctx context.Context) (*core.Step, error) {
+	s.mu.Lock()
+	proc := s.proc
+	s.mu.Unlock()
+	waiter, ok := proc.(bridgev2.LoginProcessDisplayAndWait)
+	if !ok {
+		return nil, errors.New("this sign-in step does not wait")
+	}
+	step, err := waiter.Wait(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.step(step)
+}
+
+// LoginSubmit implements core.Session.
+func (s *Session) LoginSubmit(ctx context.Context, fields map[string]string) (*core.Step, error) {
+	s.mu.Lock()
+	proc, last := s.proc, s.lastStep
+	s.mu.Unlock()
+	var step *bridgev2.LoginStep
+	var err error
+	switch last {
+	case bridgev2.LoginStepTypeUserInput:
+		input, ok := proc.(bridgev2.LoginProcessUserInput)
+		if !ok {
+			return nil, errors.New("this sign-in takes no input")
+		}
+		step, err = input.SubmitUserInput(ctx, fields)
+	case bridgev2.LoginStepTypeCookies:
+		cookies, ok := proc.(bridgev2.LoginProcessCookies)
+		if !ok {
+			return nil, errors.New("this sign-in takes no cookies")
+		}
+		step, err = cookies.SubmitCookies(ctx, fields)
+	default:
+		return nil, errors.New("this sign-in step takes nothing")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.step(step)
+}
+
+func (s *Session) step(step *bridgev2.LoginStep) (*core.Step, error) {
+	if step == nil {
+		return nil, errors.New("the connector returned no step")
+	}
+	s.mu.Lock()
+	s.lastStep = step.Type
+	s.mu.Unlock()
+	out := &core.Step{StepID: step.StepID, Instructions: step.Instructions}
+	switch step.Type {
+	case bridgev2.LoginStepTypeDisplayAndWait:
+		params := step.DisplayAndWaitParams
+		if params == nil {
+			return nil, errors.New("a display step with nothing to display")
+		}
+		out.Waits = true
+		s.mu.Lock()
+		n := s.codes
+		s.codes++
+		s.mu.Unlock()
+		// The connector does not say when a code runs out, so the adapter does.
+		if life := s.ad.CodeLifetime(n); life > 0 {
+			out.ExpiresAt = time.Now().Add(life).UnixMilli()
+		}
+		switch params.Type {
+		case bridgev2.LoginDisplayTypeQR:
+			out.Type, out.QR = core.StepQR, params.Data
+		default:
+			out.Type, out.Code = core.StepCode, params.Data
+		}
+	case bridgev2.LoginStepTypeUserInput:
+		out.Type = core.StepInput
+		if step.UserInputParams != nil {
+			for _, f := range step.UserInputParams.Fields {
+				out.Fields = append(out.Fields, core.Field{ID: f.ID, Name: f.Name, Type: string(f.Type)})
+			}
+		}
+	case bridgev2.LoginStepTypeCookies:
+		out.Type = core.StepCookies
+		if step.CookiesParams != nil {
+			out.URL = step.CookiesParams.URL
+			for _, f := range step.CookiesParams.Fields {
+				out.Fields = append(out.Fields, core.Field{ID: f.ID, Name: f.ID})
+			}
+		}
+	case bridgev2.LoginStepTypeComplete:
+		out.Type = core.StepComplete
+		if step.CompleteParams == nil {
+			return nil, errors.New("a complete step with no account")
+		}
+		out.Account = string(step.CompleteParams.UserLoginID)
+		if step.CompleteParams.UserLogin != nil {
+			s.watch(step.CompleteParams.UserLogin)
+		}
+	default:
+		return nil, fmt.Errorf("sign-in step type %q is not supported", step.Type)
+	}
+	return out, nil
+}
+
+// LoginCancel implements core.Session.
+func (s *Session) LoginCancel() {
+	s.mu.Lock()
+	proc := s.proc
+	s.proc = nil
+	s.mu.Unlock()
+	if proc != nil {
+		proc.Cancel()
+	}
+}
+
+// Logout implements core.Session. It unlinks this device on the Network.
+func (s *Session) Logout(ctx context.Context) error {
+	login := s.login()
+	if login == nil {
+		return errors.New("not signed in")
+	}
+	login.Logout(ctx)
+	return nil
+}
+
+// Close implements core.Session.
+func (s *Session) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.mu.Unlock()
+	s.br.Stop()
+}
+
+// ---------- writes ----------
+
+// portal finds a Chat's portal and makes sure the bridge has a room for it.
+func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat string) (*bridgev2.Portal, error) {
+	// One-to-one Chats, the own Chat among them, are keyed per account.
+	key := networkid.PortalKey{ID: networkid.PortalID(chat), Receiver: login.ID}
+	if c, _ := s.st.GetChat(chat); c != nil {
+		key.Receiver = networkid.UserLoginID(c.Receiver)
+	}
+	portal, err := s.br.GetPortalByKey(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if portal == nil {
+		return nil, errors.New("no portal")
+	}
+	if portal.MXID == "" {
+		if err := portal.CreateMatrixRoom(ctx, login, nil); err != nil {
+			return nil, err
+		}
+	}
+	return portal, nil
+}
+
+// deliver hands one event to bridgev2 as if the Owner had sent it from a
+// Matrix client, and reads back what the Network did with it.
+func (s *Session) deliver(ctx context.Context, evt *event.Event) error {
+	res := s.br.QueueMatrixEvent(ctx, evt)
+	if res.Error != nil {
+		var ms bridgev2.MessageStatus
+		if errors.As(res.Error, &ms) && ms.IsCertain {
+			return core.NotSent(res.Error)
+		}
+		return res.Error
+	}
+	if res.Ignored {
+		return core.NotSent(errors.New("the bridge ignored the event"))
+	}
+	if !res.Success {
+		return errors.New("the bridge reported no success")
+	}
+	return nil
+}
+
+func (s *Session) ready() (*bridgev2.UserLogin, error) {
+	login := s.login()
+	if login == nil || login.Client == nil || !login.Client.IsLoggedIn() {
+		return nil, core.NotSent(errors.New("not signed in"))
+	}
+	return login, nil
+}
+
+// commandPrefix starts with a control character, which no typed message does.
+const commandPrefix = "\x01companion-bridges-no-commands\x01"
+
+// Send implements core.Session.
+func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*core.Sent, error) {
+	login, err := s.ready()
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(out.Text, commandPrefix) {
+		return nil, core.NotSent(errors.New("the text starts like a bridge command"))
+	}
+	portal, err := s.portal(ctx, login, chat)
+	if err != nil {
+		return nil, core.NotSent(err)
+	}
+	content := &event.MessageEventContent{MsgType: event.MsgText, Body: out.Text}
+	if out.FilePath != "" {
+		info, err := os.Stat(out.FilePath)
+		if err != nil {
+			return nil, core.NotSent(err)
+		}
+		uri, done := s.mx.offer(out.FilePath)
+		defer done()
+		content.MsgType = msgTypeFor(out.Mime)
+		content.URL = uri
+		content.FileName = out.FileName
+		content.Body = out.FileName
+		if out.Text != "" {
+			content.Body = out.Text
+		}
+		content.Info = &event.FileInfo{MimeType: out.Mime, Size: int(info.Size())}
+	}
+	if out.ReplyTo != nil && out.ReplyTo.Ref != "" {
+		content.RelatesTo = (&event.RelatesTo{}).SetReplyTo(id.EventID(out.ReplyTo.Ref))
+	}
+	evt := &event.Event{
+		Type: event.EventMessage, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
+		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
+	}
+	if err := s.deliver(ctx, evt); err != nil {
+		return nil, err
+	}
+	sent := &core.Sent{Ref: string(evt.ID), TS: evt.Timestamp, Sender: string(login.ID)}
+	if row, err := s.br.DB.Message.GetPartByMXID(ctx, evt.ID); err == nil && row != nil {
+		sent.ID, sent.Part, sent.Sender = string(row.ID), string(row.PartID), string(row.SenderID)
+		if !row.Timestamp.IsZero() {
+			sent.TS = row.Timestamp.UnixMilli()
+		}
+	} else {
+		// Sent, but the bridge kept no row. The event ID still names it here.
+		sent.ID = string(evt.ID)
+	}
+	return sent, nil
+}
+
+func msgTypeFor(mime string) event.MessageType {
+	switch {
+	case len(mime) >= 6 && mime[:6] == "image/":
+		return event.MsgImage
+	case len(mime) >= 6 && mime[:6] == "video/":
+		return event.MsgVideo
+	case len(mime) >= 6 && mime[:6] == "audio/":
+		return event.MsgAudio
+	}
+	return event.MsgFile
+}
+
+// React implements core.Session.
+func (s *Session) React(ctx context.Context, chat string, target store.Message, emoji string) error {
+	login, err := s.ready()
+	if err != nil {
+		return err
+	}
+	if target.Ref == "" {
+		return core.NotSent(errors.New("the bridge does not know this message"))
+	}
+	portal, err := s.portal(ctx, login, chat)
+	if err != nil {
+		return core.NotSent(err)
+	}
+	evt := &event.Event{
+		Type: event.EventReaction, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
+		Timestamp: time.Now().UnixMilli(),
+		Content: event.Content{Parsed: &event.ReactionEventContent{
+			RelatesTo: event.RelatesTo{Type: event.RelAnnotation, EventID: id.EventID(target.Ref), Key: emoji},
+		}},
+	}
+	return s.deliver(ctx, evt)
+}
+
+// MarkRead implements core.Session.
+func (s *Session) MarkRead(ctx context.Context, chat string, upTo *store.Message) error {
+	login, err := s.ready()
+	if err != nil {
+		return err
+	}
+	if upTo == nil || upTo.Ref == "" {
+		return nil // nothing to mark
+	}
+	portal, err := s.portal(ctx, login, chat)
+	if err != nil {
+		return core.NotSent(err)
+	}
+	receipts := event.ReceiptEventContent{}
+	receipts.Set(id.EventID(upTo.Ref), event.ReceiptTypeRead, ownerMXID, event.ReadReceipt{Timestamp: time.Now()})
+	evt := &event.Event{
+		Type: event.EphemeralEventReceipt, RoomID: portal.MXID,
+		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: &receipts},
+	}
+	evt.Mautrix.EventSource = event.SourceEphemeral
+	return s.deliver(ctx, evt)
+}
+
+// FetchOlder implements core.Session. It runs one page of backwards
+// history for the Chat ahead of the queue.
+func (s *Session) FetchOlder(ctx context.Context, chat string) error {
+	login, err := s.ready()
+	if err != nil {
+		return err
+	}
+	portal, err := s.portal(ctx, login, chat)
+	if err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	s.br.WakeupBackfillQueue(&bridgev2.ManualBackfill{
+		Source: login, Portal: portal, RequestCtx: ctx,
+		DoneCallback: func(err error) {
+			select {
+			case done <- err:
+			default:
+			}
+		},
+	})
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// File implements core.Session.
+func (s *Session) File(ctx context.Context, m store.Message, dir string) (string, error) {
+	if m.File == nil || m.File.URI == "" {
+		return "", errors.New("no file")
+	}
+	uri := id.ContentURIString(m.File.URI)
+	if local := s.mx.localPath(uri); local != "" {
+		return local, nil
+	}
+	sum := sha256.Sum256([]byte(m.File.URI))
+	dest := filepath.Join(dir, "d"+hex.EncodeToString(sum[:16]))
+	if _, err := os.Stat(dest); err == nil {
+		return dest, nil
+	}
+	dm, ok := s.conn.(bridgev2.DirectMediableNetwork)
+	if !ok {
+		return "", errors.New("this Network cannot fetch files")
+	}
+	mediaID, err := s.mx.ParseContentURI(ctx, uri)
+	if err != nil {
+		return "", err
+	}
+	resp, err := dm.Download(ctx, mediaID, nil)
+	if err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(dir, "tmp-*")
+	if err != nil {
+		return "", err
+	}
+	source := tmp.Name()
+	switch r := resp.(type) {
+	case *mediaproxy.GetMediaResponseData:
+		_, err = io.Copy(tmp, r.Reader)
+		r.Reader.Close()
+	case *mediaproxy.GetMediaResponseCallback:
+		_, err = r.Callback(tmp)
+	case *mediaproxy.GetMediaResponseFile:
+		var meta *mediaproxy.FileMeta
+		meta, err = r.Callback(tmp)
+		if err == nil && meta != nil && meta.ReplacementFile != "" {
+			os.Remove(tmp.Name())
+			source = meta.ReplacementFile
+		}
+	default:
+		err = errors.New("the Network answered with a link, not the file")
+	}
+	tmp.Close()
+	if err != nil {
+		os.Remove(source)
+		return "", err
+	}
+	if err := os.Rename(source, dest); err != nil {
+		os.Remove(source)
+		return "", err
+	}
+	os.Chmod(dest, 0o600)
+	return dest, nil
+}

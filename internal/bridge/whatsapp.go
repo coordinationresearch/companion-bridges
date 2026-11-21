@@ -1,0 +1,161 @@
+package bridge
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"go.mau.fi/mautrix-whatsapp/pkg/connector"
+	"go.mau.fi/mautrix-whatsapp/pkg/waid"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	"gopkg.in/yaml.v3"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+
+	"github.com/coordinationresearch/companion-bridges/internal/core"
+)
+
+// DeviceName is what the phone shows under Linked devices: "Companion (the
+// Mac's name)", or plain "Companion" when the Mac has no name or a name
+// over 40 characters.
+func DeviceName(macName string) string {
+	macName = strings.TrimSpace(macName)
+	if macName == "" || utf8.RuneCountInString(macName) > 40 {
+		return "Companion"
+	}
+	return "Companion (" + macName + ")"
+}
+
+// MacName reads the name the Owner gave this Mac in System Settings.
+func MacName() string {
+	if out, err := exec.Command("/usr/sbin/scutil", "--get", "ComputerName").Output(); err == nil {
+		if name := strings.TrimSpace(string(out)); name != "" {
+			return name
+		}
+	}
+	host, _ := os.Hostname()
+	return strings.TrimSuffix(host, ".local")
+}
+
+// WhatsApp is the Adapter for mautrix-whatsapp.
+type WhatsApp struct {
+	// Device is the linked device's name on the phone.
+	Device string
+}
+
+func (WhatsApp) Name() string { return "whatsapp" }
+
+func (WhatsApp) Flows() []core.Flow {
+	var out []core.Flow
+	for _, f := range (&connector.WhatsAppConnector{}).GetLoginFlows() {
+		out = append(out, core.Flow{ID: f.ID, Name: f.Name, Description: f.Description})
+	}
+	return out
+}
+
+func (w WhatsApp) Connector() (bridgev2.NetworkConnector, error) {
+	conn := &connector.WhatsAppConnector{}
+	// The example config sets the connector's defaults, including a name
+	// template it cannot run without.
+	if err := yaml.Unmarshal([]byte(connector.ExampleConfig), &conn.Config); err != nil {
+		return nil, err
+	}
+	device := w.Device
+	if device == "" {
+		device = DeviceName("")
+	}
+	conn.Config.OSName = device
+	// Ask the phone for all of its history at sign-in. All three limits
+	// must be above zero or the connector sends none of them.
+	conn.Config.HistorySync.RequestFullSync = true
+	conn.Config.HistorySync.FullSyncConfig.DaysLimit = 3650
+	conn.Config.HistorySync.FullSyncConfig.SizeLimit = 10240
+	conn.Config.HistorySync.FullSyncConfig.StorageQuota = 10240
+	conn.Config.HistorySync.MaxInitialConversations = -1
+	// When the stored history of a Chat runs out, ask the phone for more.
+	conn.Config.HistorySync.BackwardsOnDemand = true
+	return conn, nil
+}
+
+// WhatsApp shows a first code for 60 seconds and five more for 20 each.
+func (WhatsApp) CodeLifetime(n int) time.Duration {
+	if n == 0 {
+		return 60 * time.Second
+	}
+	return 20 * time.Second
+}
+
+func waClient(login *bridgev2.UserLogin) *connector.WhatsAppClient {
+	if login == nil {
+		return nil
+	}
+	client, _ := login.Client.(*connector.WhatsAppClient)
+	return client
+}
+
+func (WhatsApp) OwnChats(login *bridgev2.UserLogin) []networkid.PortalID {
+	client := waClient(login)
+	if client == nil {
+		return nil
+	}
+	var out []networkid.PortalID
+	// WhatsApp is moving one-to-one Chats from phone numbers to hidden
+	// IDs, so the own Chat can be keyed either way.
+	if lid := client.GetLID().ToNonAD(); !lid.IsEmpty() {
+		out = append(out, waid.MakePortalID(lid))
+	}
+	if pn := client.JID.ToNonAD(); !pn.IsEmpty() {
+		out = append(out, waid.MakePortalID(pn))
+	}
+	return out
+}
+
+func (WhatsApp) IsOwnChat(login *bridgev2.UserLogin, portal networkid.PortalID) bool {
+	client := waClient(login)
+	if client == nil {
+		return false
+	}
+	jid, err := waid.ParsePortalID(portal)
+	if err != nil {
+		return false
+	}
+	return isOwnJID(jid, client.JID, client.GetLID())
+}
+
+// isOwnJID reports whether chat is the one-to-one Chat of the account with
+// itself: the account's own phone-number ID or its own hidden ID, and
+// nothing else. Groups, broadcasts, other people and IDs the account used
+// in the past all fail.
+func isOwnJID(chat, ownPN, ownLID types.JID) bool {
+	if chat.User == "" || chat.Device != 0 || chat.RawAgent != 0 {
+		return false
+	}
+	switch chat.Server {
+	case types.DefaultUserServer:
+		return ownPN.Server == types.DefaultUserServer && ownPN.User != "" && chat.User == ownPN.User
+	case types.HiddenUserServer:
+		return ownLID.Server == types.HiddenUserServer && ownLID.User != "" && chat.User == ownLID.User
+	}
+	return false
+}
+
+func (WhatsApp) Watch(login *bridgev2.UserLogin, percent func(int)) {
+	client := waClient(login)
+	if client == nil || client.Client == nil {
+		return
+	}
+	// The phone sends history in pieces, and each piece's notice says how
+	// far along it is.
+	client.Client.AddEventHandler(func(evt any) {
+		msg, ok := evt.(*events.Message)
+		if !ok || msg.Message == nil {
+			return
+		}
+		if notice := msg.Message.GetProtocolMessage().GetHistorySyncNotification(); notice != nil && notice.Progress != nil {
+			percent(int(notice.GetProgress()))
+		}
+	})
+}
