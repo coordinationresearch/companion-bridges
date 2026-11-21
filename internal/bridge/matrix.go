@@ -225,29 +225,39 @@ func (m *matrix) BatchSend(ctx context.Context, roomID id.RoomID, req *mautrix.R
 		}
 		return nil
 	}
-	in := ingest{m: m, chat: chat, quiet: true}
-	// Messages first, so a reaction in the same run finds its message.
-	for i, evt := range req.Events {
-		if evt.Type != event.EventReaction {
-			in.owner = evt.Sender == ownerMXID
-			in.event(evt.Type, &evt.Content, extraAt(i), ids[i], time.UnixMilli(evt.Timestamp), &batch)
-		}
-	}
-	m.st.EnsureChat(chat, string(key.Receiver), "")
 	// A forward run that bridgev2 does not mark read holds the Chat's newest
 	// messages, some of them unread. They all count here, and the MarkRead
 	// that bridgev2 sends next brings the count down to what the phone said.
 	// Older history never counts.
 	unread := req.Forward && req.MarkReadBy == ""
+	in := ingest{m: m, chat: chat, quiet: true, countUnread: unread}
+	// Messages first, so an edit or a reaction in the same run finds its
+	// message in the store.
+	later := make([]bool, len(req.Events))
+	for i, evt := range req.Events {
+		if later[i] = evt.Type == event.EventReaction || isEdit(evt.Type, &evt.Content); later[i] {
+			continue
+		}
+		in.owner = evt.Sender == ownerMXID
+		if err := in.event(evt.Type, &evt.Content, extraAt(i), ids[i], time.UnixMilli(evt.Timestamp), &batch); err != nil {
+			return nil, err
+		}
+	}
+	if err := m.st.EnsureChat(chat, string(key.Receiver), ""); err != nil {
+		return nil, err
+	}
 	added, err := m.st.InsertMessages(batch, unread)
 	if err != nil {
 		return nil, err
 	}
 	m.calls.add("BatchSend messages stored", added)
 	for i, evt := range req.Events {
-		if evt.Type == event.EventReaction {
-			in.owner = evt.Sender == ownerMXID
-			in.event(evt.Type, &evt.Content, extraAt(i), ids[i], time.UnixMilli(evt.Timestamp), nil)
+		if !later[i] {
+			continue
+		}
+		in.owner = evt.Sender == ownerMXID
+		if err := in.event(evt.Type, &evt.Content, extraAt(i), ids[i], time.UnixMilli(evt.Timestamp), nil); err != nil {
+			return nil, err
 		}
 	}
 	m.sink.ChatChanged(chat, "history")
@@ -263,22 +273,46 @@ func (m *matrix) progress() {
 	m.sink.Progress(core.Progress{Chats: chats, Messages: messages, Percent: int(m.percent.Load())})
 }
 
+// KindUnsupported marks a message whose content the stand-in does not read,
+// such as a poll. The row says that something arrived and holds none of it.
+const KindUnsupported = "unsupported"
+
+func parse(evtType event.Type, content *event.Content) {
+	if content.Parsed == nil && len(content.VeryRaw) > 0 {
+		content.ParseRaw(evtType)
+	}
+}
+
+// isEdit reports whether an event replaces an earlier message.
+func isEdit(evtType event.Type, content *event.Content) bool {
+	parse(evtType, content)
+	parsed, ok := content.Parsed.(*event.MessageEventContent)
+	return ok && parsed.RelatesTo.GetReplaceID() != ""
+}
+
 // ingest turns one Matrix-shaped event into store rows and Companion events.
 type ingest struct {
-	m     *matrix
-	chat  string
-	owner bool // sent through the Owner's intent
-	quiet bool // history: store, but send no event per message
+	m           *matrix
+	chat        string
+	owner       bool // sent through the Owner's intent
+	quiet       bool // history: store, but send no event per message
+	countUnread bool // a new message from someone else adds to the Chat's unread count
 }
 
 func (in *ingest) fromMe(sender networkid.UserID) bool {
 	return in.owner || (in.m.isOwn != nil && in.m.isOwn(sender))
 }
 
-func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridgev2.MatrixSendExtra, ref id.EventID, ts time.Time, batch *[]store.Message) {
+// event stores what one event carries. It returns an error only when the
+// store failed, so the caller can refuse the event and bridgev2 does not
+// record as delivered a message that was lost. An event that carries nothing
+// to store is counted and returns nil.
+func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridgev2.MatrixSendExtra, ref id.EventID, ts time.Time, batch *[]store.Message) error {
 	m := in.m
-	if content.Parsed == nil && len(content.VeryRaw) > 0 {
-		content.ParseRaw(evtType)
+	parse(evtType, content)
+	var meta *database.Message
+	if extra != nil {
+		meta = extra.MessageMeta
 	}
 	switch parsed := content.Parsed.(type) {
 	case *event.MessageEventContent:
@@ -287,54 +321,56 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			if parsed.NewContent != nil {
 				edited = parsed.NewContent
 			}
-			_, text, _ := convert(evtType, edited)
-			target, _ := m.st.MessageByRef(string(replaces))
-			if target == nil {
-				m.calls.hit("edit dropped: message not stored")
-				return
+			kind, text, file := convert(evtType, edited)
+			target, err := m.st.MessageByRef(string(replaces))
+			if err != nil {
+				return err
 			}
-			m.calls.hit("edit applied")
-			m.st.EditMessage(string(replaces), text, ts.UnixMilli())
-			if !in.quiet {
-				m.sink.MessageChanged(target.Chat, target.ID, target.Part)
+			if target == nil && meta != nil {
+				// The handle is not stored, but the connector names the
+				// message, so look for it by its own ID.
+				if target, err = m.st.GetMessage(in.chat, string(meta.ID), string(meta.PartID)); err != nil {
+					return err
+				}
 			}
-			return
+			if target != nil {
+				if err := m.st.EditMessageByID(target.Chat, target.ID, target.Part, text, ts.UnixMilli()); err != nil {
+					return err
+				}
+				m.calls.hit("edit applied")
+				if !in.quiet {
+					m.sink.MessageChanged(target.Chat, target.ID, target.Part)
+				}
+				return nil
+			}
+			if meta == nil {
+				m.calls.hit("edit dropped: message not stored and not named")
+				return nil
+			}
+			// The message itself never reached the store. Keep the edited
+			// form as the message, so the Chat does not lose it.
+			m.calls.hit("edit stored as a message")
+			msg := in.message(meta, ref, ts, kind, text, file)
+			msg.EditedTS = ts.UnixMilli()
+			return in.insert(msg)
 		}
-		if extra == nil || extra.MessageMeta == nil {
+		if meta == nil {
 			// A notice from the bridge itself, not a message from the Network.
 			m.calls.hit("message dropped: no message ID from the connector")
-			return
+			return nil
 		}
-		meta := extra.MessageMeta
 		kind, text, file := convert(evtType, parsed)
-		msg := store.Message{
-			Chat: in.chat, ID: string(meta.ID), Part: string(meta.PartID), Ref: string(ref),
-			Sender: string(meta.SenderID), FromMe: in.fromMe(meta.SenderID),
-			TS: meta.Timestamp.UnixMilli(), Kind: kind, Text: text, File: file,
-			ReplyTo: string(meta.ReplyTo.MessageID),
-		}
-		if meta.Timestamp.IsZero() {
-			msg.TS = ts.UnixMilli()
-		}
+		msg := in.message(meta, ref, ts, kind, text, file)
 		if batch != nil {
 			*batch = append(*batch, msg)
-			return
+			return nil
 		}
-		m.st.EnsureChat(in.chat, "", "")
-		added, err := m.st.InsertMessages([]store.Message{msg}, true)
-		switch {
-		case err != nil:
-			m.calls.hit("message dropped: store error")
-		case added == 0:
-			m.calls.hit("message already stored")
-		default:
-			m.calls.hit("message stored")
-			if !in.quiet {
-				m.sink.MessageNew(msg)
-			}
-		}
+		return in.insert(msg)
 	case *event.ReactionEventContent:
-		target, _ := m.st.MessageByRef(string(parsed.RelatesTo.EventID))
+		target, err := m.st.MessageByRef(string(parsed.RelatesTo.EventID))
+		if err != nil {
+			return err
+		}
 		r := store.Reaction{Emoji: parsed.RelatesTo.Key, Ref: string(ref), TS: ts.UnixMilli(), FromMe: in.owner}
 		messageID := ""
 		if target != nil {
@@ -351,10 +387,12 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 		}
 		if messageID == "" {
 			m.calls.hit("reaction dropped: message not stored")
-			return
+			return nil
+		}
+		if err := m.st.PutReaction(in.chat, messageID, r, false); err != nil {
+			return err
 		}
 		m.calls.hit("reaction stored")
-		m.st.PutReaction(in.chat, messageID, r, false)
 		if !in.quiet {
 			part := ""
 			if target != nil {
@@ -362,23 +400,85 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			}
 			m.sink.MessageChanged(in.chat, messageID, part)
 		}
+		return nil
 	case *event.RedactionEventContent:
 		ref := string(parsed.Redacts)
-		if target, _ := m.st.MessageByRef(ref); target != nil {
-			m.calls.hit("message removed")
-			m.st.MarkGone(ref)
-			m.sink.MessageGone(target.Chat, target.ID, target.Part)
-			return
+		target, err := m.st.MessageByRef(ref)
+		if err != nil {
+			return err
 		}
-		if chat, message, _ := m.st.RemoveReactionByRef(ref); message != "" {
+		if target != nil {
+			if err := m.st.MarkGone(ref); err != nil {
+				return err
+			}
+			m.calls.hit("message removed")
+			m.sink.MessageGone(target.Chat, target.ID, target.Part)
+			return nil
+		}
+		chat, message, err := m.st.RemoveReactionByRef(ref)
+		if err != nil {
+			return err
+		}
+		if message != "" {
 			m.calls.hit("reaction removed")
 			m.sink.MessageChanged(chat, message, "")
-			return
+			return nil
 		}
 		m.calls.hit("removal dropped: target not stored")
+		return nil
 	default:
-		m.calls.hit("event dropped: content of a kind the stand-in does not read")
+		if meta == nil {
+			m.calls.hit("event dropped: content of a kind the stand-in does not read, and no message ID")
+			return nil
+		}
+		// A poll, or anything else the Network sent as a message that the
+		// stand-in cannot read. The row holds its kind and nothing guessed
+		// from its content.
+		m.calls.hit("message of an unsupported kind")
+		msg := in.message(meta, ref, ts, KindUnsupported, "", nil)
+		if batch != nil {
+			*batch = append(*batch, msg)
+			return nil
+		}
+		return in.insert(msg)
 	}
+}
+
+// message builds the row for a message the connector named.
+func (in *ingest) message(meta *database.Message, ref id.EventID, ts time.Time, kind, text string, file *store.File) store.Message {
+	msg := store.Message{
+		Chat: in.chat, ID: string(meta.ID), Part: string(meta.PartID), Ref: string(ref),
+		Sender: string(meta.SenderID), FromMe: in.fromMe(meta.SenderID),
+		TS: meta.Timestamp.UnixMilli(), Kind: kind, Text: text, File: file,
+		ReplyTo: string(meta.ReplyTo.MessageID),
+	}
+	if meta.Timestamp.IsZero() {
+		msg.TS = ts.UnixMilli()
+	}
+	return msg
+}
+
+// insert stores one message outside a history run.
+func (in *ingest) insert(msg store.Message) error {
+	m := in.m
+	if err := m.st.EnsureChat(in.chat, "", ""); err != nil {
+		m.calls.hit("message refused: store error")
+		return err
+	}
+	added, err := m.st.InsertMessages([]store.Message{msg}, in.countUnread)
+	switch {
+	case err != nil:
+		m.calls.hit("message refused: store error")
+		return err
+	case added == 0:
+		m.calls.hit("message already stored")
+	default:
+		m.calls.hit("message stored")
+		if !in.quiet {
+			m.sink.MessageNew(msg)
+		}
+	}
+	return nil
 }
 
 // convert reads what Companion needs out of a Matrix message body.
@@ -448,8 +548,12 @@ func (a *api) SendMessage(ctx context.Context, roomID id.RoomID, eventType event
 		if extra != nil && !extra.Timestamp.IsZero() {
 			ts = extra.Timestamp
 		}
-		in := ingest{m: a.m, chat: string(key.ID), owner: a.owner}
-		in.event(eventType, content, extra, ref, ts, nil)
+		in := ingest{m: a.m, chat: string(key.ID), owner: a.owner, countUnread: true}
+		// A store failure is returned, so bridgev2 does not record the
+		// message as delivered and can hand it over again.
+		if err := in.event(eventType, content, extra, ref, ts, nil); err != nil {
+			return nil, err
+		}
 	}
 	return &mautrix.RespSendEvent{EventID: ref}, nil
 }

@@ -1,0 +1,138 @@
+package bridge
+
+import (
+	"context"
+	"testing"
+
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/event"
+)
+
+var fixtureRoom = roomIDFor(networkid.PortalKey{ID: fixtureChat, Receiver: fixtureAccount})
+
+// When the store fails, SendMessage must fail too. An event ID in the
+// answer makes bridgev2 record the message as delivered and never hand it
+// over again.
+func TestStoreFailureIsNotReportedAsDelivered(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	ghost := m.GhostIntent(fixtureOther)
+	m.st.Close() // the store now fails every call
+	e, x := textEvent(m, ghost.GetMXID(), "m1", "fixture text", 1000)
+	resp, err := ghost.SendMessage(ctx, fixtureRoom, e.Type, &e.Content, x)
+	if err == nil {
+		t.Errorf("a message the store lost was reported as delivered: %v", resp)
+	}
+	if sink.count("new") != 0 {
+		t.Error("a message that was not stored was announced")
+	}
+	poll := &event.Content{Parsed: &event.PollStartEventContent{}}
+	if _, err := ghost.SendMessage(ctx, fixtureRoom, event.EventUnstablePollStart, poll, x); err == nil {
+		t.Error("an unsupported message the store lost was reported as delivered")
+	}
+	edit := &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture edit"}
+	edit.SetEdit("$unknown")
+	if _, err := ghost.SendMessage(ctx, fixtureRoom, event.EventMessage, &event.Content{Parsed: edit}, x); err == nil {
+		t.Error("an edit the store lost was reported as delivered")
+	}
+	if _, err := m.BatchSend(ctx, fixtureRoom, &mautrix.ReqBeeperBatchSend{Events: []*event.Event{e}}, []*bridgev2.MatrixSendExtra{x}); err == nil {
+		t.Error("a run of history the store lost was reported as delivered")
+	}
+}
+
+// A poll, or any other content the stand-in does not read, leaves a row
+// that says something arrived and holds none of its content.
+func TestUnsupportedContentLeavesARow(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	ghost := m.GhostIntent(fixtureOther)
+	poll := &event.Content{Parsed: &event.PollStartEventContent{}}
+	poll.Parsed.(*event.PollStartEventContent).PollStart.Question.Text = "fixture question"
+	meta := &bridgev2.MatrixSendExtra{MessageMeta: &database.Message{ID: "p1", SenderID: fixtureOther}}
+	resp, err := ghost.SendMessage(ctx, fixtureRoom, event.EventUnstablePollStart, poll, meta)
+	if err != nil || resp.EventID == "" {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	msg, _ := m.st.GetMessage(fixtureChat, "p1", "")
+	if msg == nil || msg.Kind != KindUnsupported || msg.Text != "" || msg.File != nil || msg.Sender != fixtureOther {
+		t.Fatalf("the row for a poll: %+v", msg)
+	}
+	if chat, _ := m.st.GetChat(fixtureChat); chat == nil || chat.Unread != 1 || sink.count("new") != 1 {
+		t.Errorf("the Chat does not show that something arrived: %+v, %v", chat, sink.events)
+	}
+	// The same in a run of history.
+	old := &event.Event{Type: event.EventUnstablePollStart, Timestamp: 500, ID: "$p0", Sender: ghost.GetMXID(),
+		Content: event.Content{Parsed: &event.PollStartEventContent{}}}
+	oldMeta := &bridgev2.MatrixSendExtra{MessageMeta: &database.Message{ID: "p0", SenderID: fixtureOther}}
+	if _, err := m.BatchSend(ctx, fixtureRoom, &mautrix.ReqBeeperBatchSend{Events: []*event.Event{old}}, []*bridgev2.MatrixSendExtra{oldMeta}); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := m.st.GetMessage(fixtureChat, "p0", ""); msg == nil || msg.Kind != KindUnsupported || msg.TS != 500 {
+		t.Fatalf("the row for a poll in history: %+v", msg)
+	}
+	// With no message ID there is nothing to store, and nothing was lost.
+	if _, err := m.BotIntent().SendMessage(ctx, fixtureRoom, event.EventUnstablePollStart, poll, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, messages, _ := m.st.Counts(); messages != 2 {
+		t.Errorf("want 2 rows, got %d", messages)
+	}
+}
+
+// An edit whose message never reached the store is kept as that message.
+func TestEditOfAMessageNotStoredIsKept(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	ghost := m.GhostIntent(fixtureOther)
+	edit := &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture edit"}
+	edit.SetEdit("$never-stored")
+	meta := &bridgev2.MatrixSendExtra{MessageMeta: &database.Message{ID: "m9", SenderID: fixtureOther}}
+	if _, err := ghost.SendMessage(ctx, fixtureRoom, event.EventMessage, &event.Content{Parsed: edit}, meta); err != nil {
+		t.Fatal(err)
+	}
+	msg, _ := m.st.GetMessage(fixtureChat, "m9", "")
+	if msg == nil || msg.Text != "fixture edit" || msg.EditedTS == 0 || sink.count("new") != 1 {
+		t.Fatalf("the edit was dropped: %+v, %v", msg, sink.events)
+	}
+	// A second edit finds the row by the message's own ID.
+	again := &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture edit two"}
+	again.SetEdit("$never-stored")
+	if _, err := ghost.SendMessage(ctx, fixtureRoom, event.EventMessage, &event.Content{Parsed: again}, meta); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ = m.st.GetMessage(fixtureChat, "m9", ""); msg.Text != "fixture edit two" || sink.count("changed") != 1 {
+		t.Fatalf("the second edit: %+v, %v", msg, sink.events)
+	}
+	if _, messages, _ := m.st.Counts(); messages != 1 {
+		t.Errorf("want 1 row, got %d", messages)
+	}
+}
+
+// In a run of history an edit can come before or after the message it
+// changes. Either way it finds the message.
+func TestBatchAppliesAnEditToAMessageInTheSameRun(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newStandIn(t)
+	ghost := m.GhostIntent(fixtureOther)
+	e1, x1 := textEvent(m, ghost.GetMXID(), "m1", "fixture first", 1000)
+	body := &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture first, edited"}
+	body.SetEdit(e1.ID)
+	edit := &event.Event{Type: event.EventMessage, Sender: ghost.GetMXID(), Timestamp: 1500, ID: "$edit1", Content: event.Content{Parsed: body}}
+	_, err := m.BatchSend(ctx, fixtureRoom, &mautrix.ReqBeeperBatchSend{Events: []*event.Event{edit, e1}}, []*bridgev2.MatrixSendExtra{x1, x1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, _ := m.st.GetMessage(fixtureChat, "m1", "")
+	if msg == nil || msg.Text != "fixture first, edited" || msg.EditedTS != 1500 || msg.TS != 1000 {
+		t.Fatalf("the edit in the run was not applied: %+v", msg)
+	}
+	if _, messages, _ := m.st.Counts(); messages != 1 {
+		t.Errorf("want 1 row, got %d", messages)
+	}
+	if chat, _ := m.st.GetChat(fixtureChat); chat.Unread != 0 {
+		t.Errorf("older history counted as unread: %d", chat.Unread)
+	}
+}

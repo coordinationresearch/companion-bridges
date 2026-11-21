@@ -264,9 +264,9 @@ func (s *Store) InsertMessages(msgs []Message, countUnread bool) (int, error) {
 	defer tx.Rollback()
 	added := 0
 	for _, m := range msgs {
-		res, err := tx.Exec(`INSERT INTO messages (chat, id, part, ref, sender, from_me, ts, kind, text, reply_to, file)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
-			m.Chat, m.ID, m.Part, m.Ref, m.Sender, b2i(m.FromMe), m.TS, m.Kind, m.Text, m.ReplyTo, encodeFile(m.File))
+		res, err := tx.Exec(`INSERT INTO messages (chat, id, part, ref, sender, from_me, ts, kind, text, reply_to, file, edited_ts)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+			m.Chat, m.ID, m.Part, m.Ref, m.Sender, b2i(m.FromMe), m.TS, m.Kind, m.Text, m.ReplyTo, encodeFile(m.File), m.EditedTS)
 		if err != nil {
 			return 0, err
 		}
@@ -405,9 +405,9 @@ func (s *Store) Page(chat string, after *MessageCursor, limit int) ([]Message, e
 	return out, nil
 }
 
-// EditMessage replaces the text of the message with a bridge handle.
-func (s *Store) EditMessage(ref, text string, ts int64) error {
-	_, err := s.db.Exec(`UPDATE messages SET text = ?, edited_ts = ? WHERE ref = ?`, text, ts, ref)
+// EditMessageByID replaces the text of one message part.
+func (s *Store) EditMessageByID(chat, id, part, text string, ts int64) error {
+	_, err := s.db.Exec(`UPDATE messages SET text = ?, edited_ts = ? WHERE chat = ? AND id = ? AND part = ?`, text, ts, chat, id, part)
 	return err
 }
 
