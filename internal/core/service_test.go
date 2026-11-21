@@ -35,7 +35,9 @@ type fakeNet struct {
 	// failStore closes the account's store just after the Network takes a
 	// send, so the message cannot be recorded.
 	failStore bool
-	steps     chan *Step
+	// reachedStart is what the Network says about every Chat's history.
+	reachedStart bool
+	steps        chan *Step
 	// openGate, when set, holds every Open until it closes.
 	openGate chan struct{}
 }
@@ -152,6 +154,21 @@ func (s *fakeSess) MarkRead(ctx context.Context, chat string, upTo *store.Messag
 	return nil
 }
 func (s *fakeSess) FetchOlder(ctx context.Context, chat string) error { return nil }
+func (s *fakeSess) ReachedStart(ctx context.Context, chat string) bool {
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	return s.net.reachedStart
+}
+
+// The fake Network's rule: an ID of digits only is a phone number.
+func (s *fakeSess) Handle(user string) Handle {
+	for _, r := range user {
+		if r < '0' || r > '9' {
+			return NetworkIDHandle(user)
+		}
+	}
+	return Handle{Kind: HandlePhone, Value: "+" + user}
+}
 func (s *fakeSess) File(ctx context.Context, m store.Message, dir string) (string, error) {
 	return "", errors.New("no files")
 }

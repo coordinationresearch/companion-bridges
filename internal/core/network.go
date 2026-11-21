@@ -141,6 +141,25 @@ type Progress struct {
 	Percent int `json:"percent"`
 }
 
+// Handle kinds.
+const (
+	// HandlePhone: Value is a phone number in international form, "+" and digits.
+	HandlePhone = "phone"
+	// HandleNetworkID: Value is the Network's own ID for the person, which
+	// means nothing outside that Network.
+	HandleNetworkID = "network_id"
+)
+
+// Handle is how a person can be recognised outside the Network: by a phone
+// number when the Network's ID is one, and by the Network's ID otherwise.
+type Handle struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+
+// NetworkIDHandle is the Handle of an ID that is not known to be a phone number.
+func NetworkIDHandle(user string) Handle { return Handle{Kind: HandleNetworkID, Value: user} }
+
 // Sink is how a Session tells the program what happened. Chat arguments are
 // the Network's own Chat IDs.
 type Sink interface {
@@ -184,6 +203,13 @@ type Session interface {
 	MarkRead(ctx context.Context, chat string, upTo *store.Message) error
 	// FetchOlder asks the Network for messages older than the stored ones.
 	FetchOlder(ctx context.Context, chat string) error
+	// ReachedStart reports whether the Network has said that it holds no
+	// history older than what the Chat has stored. It is false until the
+	// Network says so, and an empty page is never taken as that.
+	ReachedStart(ctx context.Context, chat string) bool
+	// Handle turns one of the Network's user IDs into a Handle. Each Network
+	// has its own rule for which IDs are phone numbers.
+	Handle(user string) Handle
 	// File puts a message's attachment in dir and returns its path.
 	File(ctx context.Context, m store.Message, dir string) (string, error)
 

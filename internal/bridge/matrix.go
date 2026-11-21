@@ -78,8 +78,111 @@ type matrix struct {
 	counter  atomic.Uint64
 	outgoing sync.Map // file ID to local path, for files the Owner sends
 	isOwn    func(networkid.UserID) bool
-	percent  atomic.Int64
-	calls    tally
+	// self returns the account's own user ID on the Network, or "" when it
+	// is not known. May be nil.
+	self    func() networkid.UserID
+	percent atomic.Int64
+	calls   tally
+	notes   memberNotes
+}
+
+// memberNoteDelay is how long member changes in one Chat are gathered into
+// one chat.changed event. bridgev2 reports a member list one person at a
+// time, so a large group would otherwise send an event per member.
+var memberNoteDelay = 300 * time.Millisecond
+
+// memberNotes holds the Chats whose member change has not been announced yet.
+type memberNotes struct {
+	mu      sync.Mutex
+	pending map[string]*time.Timer
+}
+
+// membersChanged announces a Chat's member change after memberNoteDelay,
+// once for every change that arrives before then.
+func (m *matrix) membersChanged(chat string) {
+	m.notes.mu.Lock()
+	defer m.notes.mu.Unlock()
+	if m.notes.pending == nil {
+		m.notes.pending = map[string]*time.Timer{}
+	}
+	if m.notes.pending[chat] != nil {
+		return
+	}
+	m.notes.pending[chat] = time.AfterFunc(memberNoteDelay, func() { m.announceMembers(chat) })
+}
+
+func (m *matrix) announceMembers(chat string) {
+	m.notes.mu.Lock()
+	_, waiting := m.notes.pending[chat]
+	delete(m.notes.pending, chat)
+	m.notes.mu.Unlock()
+	if waiting {
+		m.sink.ChatChanged(chat, "members")
+	}
+}
+
+// flushMembers announces every member change still waiting. Close calls it
+// so none is lost, and tests call it so they need not wait.
+func (m *matrix) flushMembers() {
+	m.notes.mu.Lock()
+	var chats []string
+	for chat, timer := range m.notes.pending {
+		timer.Stop()
+		chats = append(chats, chat)
+	}
+	m.notes.mu.Unlock()
+	for _, chat := range chats {
+		m.announceMembers(chat)
+	}
+}
+
+// memberFor turns the Matrix user ID bridgev2 uses for a member into a
+// member of the Chat. The Owner's own ID and the ghost of the account's own
+// user ID are both the account itself, and are stored as one member under
+// the account's user ID. The bridge's bot is no member.
+func (m *matrix) memberFor(mxid id.UserID) (store.Member, bool) {
+	own := ""
+	if m.self != nil {
+		own = string(m.self())
+	}
+	if mxid == ownerMXID {
+		// Without the account's ID there is nothing to name the member by.
+		return store.Member{ID: own, Self: true}, own != ""
+	}
+	user, ok := m.ParseGhostMXID(mxid)
+	if !ok || user == "" {
+		return store.Member{}, false
+	}
+	if m.isOwn != nil && m.isOwn(user) {
+		if own == "" {
+			own = string(user)
+		}
+		return store.Member{ID: own, Self: true}, true
+	}
+	return store.Member{ID: string(user)}, true
+}
+
+// setMember records that one member joined or left a Chat.
+func (m *matrix) setMember(chat string, mxid id.UserID, in bool) {
+	who, ok := m.memberFor(mxid)
+	if !ok {
+		return
+	}
+	var changed bool
+	var err error
+	if in {
+		changed, err = m.st.AddMember(chat, who)
+	} else {
+		changed, err = m.st.RemoveMember(chat, who)
+	}
+	if err != nil {
+		m.calls.hit("member change not stored")
+		return
+	}
+	if changed {
+		m.calls.hit("member change stored")
+		m.membersChanged(chat)
+	}
 }
 
 var _ bridgev2.MatrixConnector = (*matrix)(nil)
@@ -198,9 +301,29 @@ func (m *matrix) GetPowerLevels(ctx context.Context, roomID id.RoomID) (*event.P
 	return &event.PowerLevelsEventContent{}, nil
 }
 
+// GetMembers answers with the members the store holds. bridgev2 compares a
+// member list from the Network against this answer and reports only the
+// difference, and it can only tell that someone left a Chat when the
+// answer names them.
 func (m *matrix) GetMembers(ctx context.Context, roomID id.RoomID) (map[id.UserID]*event.MemberEventContent, error) {
-	m.calls.hit("GetMembers (empty)")
-	return map[id.UserID]*event.MemberEventContent{}, nil
+	m.calls.hit("GetMembers")
+	out := map[id.UserID]*event.MemberEventContent{}
+	key, ok := portalKeyFor(roomID)
+	if !ok {
+		return out, nil
+	}
+	members, err := m.st.Members(string(key.ID))
+	if err != nil {
+		return nil, err
+	}
+	for _, member := range members {
+		mxid := ownerMXID
+		if !member.Self {
+			mxid = m.FormatGhostMXID(networkid.UserID(member.ID))
+		}
+		out[mxid] = &event.MemberEventContent{Membership: event.MembershipJoin}
+	}
+	return out, nil
 }
 
 func (m *matrix) GetMemberInfo(ctx context.Context, roomID id.RoomID, userID id.UserID) (*event.MemberEventContent, error) {
@@ -452,11 +575,14 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 		r := store.Reaction{Emoji: parsed.RelatesTo.Key, Ref: string(ref), TS: ts.UnixMilli(), FromMe: in.owner}
 		messageID := ""
 		if target != nil {
-			messageID = target.ID
+			messageID, r.Part = target.ID, target.Part
 		}
 		if extra != nil && extra.ReactionMeta != nil {
+			// The connector names the message and the part of it the
+			// reaction is on. When the Network names no part, bridgev2 fills
+			// in the first one.
 			meta := extra.ReactionMeta
-			messageID = string(meta.MessageID)
+			messageID, r.Part = string(meta.MessageID), string(meta.MessagePartID)
 			r.Sender = string(meta.SenderID)
 			r.FromMe = in.fromMe(meta.SenderID)
 			if !meta.Timestamp.IsZero() {
@@ -472,11 +598,7 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 		}
 		m.calls.hit("reaction stored")
 		if !in.quiet {
-			part := ""
-			if target != nil {
-				part = target.Part
-			}
-			m.sink.MessageChanged(in.chat, messageID, part)
+			m.sink.MessageChanged(in.chat, messageID, m.st.ReactionPart(in.chat, messageID, r.Part))
 		}
 		return nil
 	case *event.RedactionEventContent:
@@ -493,13 +615,13 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			m.sink.MessageGone(target.Chat, target.ID, target.Part)
 			return nil
 		}
-		chat, message, err := m.st.RemoveReactionByRef(ref)
+		chat, message, part, err := m.st.RemoveReactionByRef(ref)
 		if err != nil {
 			return err
 		}
 		if message != "" {
 			m.calls.hit("reaction removed")
-			m.sink.MessageChanged(chat, message, "")
+			m.sink.MessageChanged(chat, message, m.st.ReactionPart(chat, message, part))
 			return nil
 		}
 		m.calls.hit("removal dropped: target not stored")
@@ -637,13 +759,31 @@ func (a *api) SendMessage(ctx context.Context, roomID id.RoomID, eventType event
 }
 
 func (a *api) SendState(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, content *event.Content, ts time.Time) (*mautrix.RespSendEvent, error) {
-	// Only a Chat's name is kept. Members, avatars, topics and the rest are counted and dropped.
+	// A Chat's name and its members are kept. Avatars, topics and the rest are counted and dropped.
 	a.m.calls.hit("SendState " + eventType.Type)
-	if key, ok := portalKeyFor(roomID); ok && eventType == event.StateRoomName {
+	key, ok := portalKeyFor(roomID)
+	switch {
+	case !ok:
+	case eventType == event.StateRoomName:
 		if name, ok := content.Parsed.(*event.RoomNameEventContent); ok {
 			a.m.st.EnsureChat(string(key.ID), string(key.Receiver), "")
 			a.m.st.SetChatName(string(key.ID), name.Name)
 			a.m.sink.ChatChanged(string(key.ID), "name")
+		}
+	case eventType == event.StateMember:
+		// bridgev2 reports each member of a Chat it already made this way:
+		// the state key is the member, and the membership says whether they
+		// are in. It invites a person and then joins as them, so an invite
+		// counts as being in.
+		parse(eventType, content)
+		if member, ok := content.Parsed.(*event.MemberEventContent); ok && stateKey != "" {
+			a.m.st.EnsureChat(string(key.ID), string(key.Receiver), "")
+			switch member.Membership {
+			case event.MembershipJoin, event.MembershipInvite:
+				a.m.setMember(string(key.ID), id.UserID(stateKey), true)
+			case event.MembershipLeave, event.MembershipBan:
+				a.m.setMember(string(key.ID), id.UserID(stateKey), false)
+			}
 		}
 	}
 	return &mautrix.RespSendEvent{EventID: a.m.newEventID()}, nil
@@ -677,6 +817,22 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 	}
 	if name != "" {
 		a.m.st.SetChatName(chat, name)
+	}
+	// bridgev2 hands over a new Chat's whole member list with the room.
+	initial := req.BeeperInitialMembers
+	if len(initial) == 0 {
+		initial = req.Invite
+	}
+	var members []store.Member
+	for _, mxid := range initial {
+		if who, ok := a.m.memberFor(mxid); ok {
+			members = append(members, who)
+		}
+	}
+	if len(members) > 0 {
+		if _, err := a.m.st.SetMembers(chat, members); err != nil {
+			return "", err
+		}
 	}
 	a.m.sink.ChatChanged(chat, "created")
 	a.m.progress()
@@ -779,8 +935,13 @@ func (a *api) SetProfile(ctx context.Context, data any) error {
 	return nil
 }
 
+// EnsureJoined records the caller as a member of the Chat, which is what
+// bridgev2 means by it.
 func (a *api) EnsureJoined(ctx context.Context, roomID id.RoomID, params ...bridgev2.EnsureJoinedParams) error {
-	a.m.calls.hit("EnsureJoined (dropped)")
+	a.m.calls.hit("EnsureJoined")
+	if key, ok := portalKeyFor(roomID); ok {
+		a.m.setMember(string(key.ID), a.mxid, true)
+	}
 	return nil
 }
 

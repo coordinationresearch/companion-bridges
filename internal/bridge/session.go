@@ -18,6 +18,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/commands"
+	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -38,6 +39,12 @@ type Adapter interface {
 	OwnChats(login *bridgev2.UserLogin) []networkid.PortalID
 	// IsOwnChat reports whether a portal is the account's own Chat.
 	IsOwnChat(login *bridgev2.UserLogin, portal networkid.PortalID) bool
+	// Self is the account's own user ID on the Network, or "" when it is not known.
+	Self(login *bridgev2.UserLogin) networkid.UserID
+	// Handle says what one of the Network's user IDs is: a phone number, or
+	// an ID that means nothing outside the Network. It must never give a
+	// hidden ID as a phone number.
+	Handle(user networkid.UserID) core.Handle
 	// CodeLifetime is how long the nth code of a sign-in stays valid.
 	CodeLifetime(n int) time.Duration
 	// Watch is called once per signed-in login. percent reports the
@@ -169,6 +176,7 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 	s.mx = &matrix{st: st, sink: sink, dir: dir}
 	s.mx.percent.Store(-1)
 	s.mx.isOwn = s.isOwnUser
+	s.mx.self = s.selfUser
 	s.br = bridgev2.NewBridge(networkid.BridgeID(n.Adapter.Name()), db, log, bridgeConfig(), s.mx, conn, commands.NewProcessor)
 	if dm, ok := conn.(bridgev2.DirectMediableNetwork); ok {
 		// Files stay with the Network until file.get asks for one.
@@ -181,6 +189,7 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 	if login := s.login(); login != nil {
 		s.watch(login)
 	}
+	s.seedMembers(ctx)
 	if n.CallLog != nil {
 		s.callLog, s.stopLog, s.logEnded = n.CallLog, make(chan struct{}), make(chan struct{})
 		go s.logCalls()
@@ -217,6 +226,69 @@ func (s *Session) isOwnUser(user networkid.UserID) bool {
 		return false
 	}
 	return login.Client.IsThisUser(context.Background(), user)
+}
+
+func (s *Session) selfUser() networkid.UserID {
+	login := s.login()
+	if login == nil {
+		return ""
+	}
+	return s.ad.Self(login)
+}
+
+// seedMembers gives a one-to-one Chat with no member stored its two
+// members, from what bridgev2 already keeps. A folder made before members
+// were stored has none, and bridgev2 does not report a one-to-one Chat's
+// members again by itself. A group's members come with the Network's next
+// report of the group. It sends no event.
+func (s *Session) seedMembers(ctx context.Context) {
+	defer safe.Catch("the members of Chats stored earlier")
+	chats, err := s.st.ChatsWithoutMembers("dm")
+	if err != nil || len(chats) == 0 {
+		return
+	}
+	portals, err := s.br.DB.Portal.GetAllWithMXID(ctx)
+	if err != nil {
+		return
+	}
+	other := map[networkid.PortalKey]networkid.UserID{}
+	for _, p := range portals {
+		if p.RoomType == database.RoomTypeDM && p.OtherUserID != "" {
+			other[p.PortalKey] = p.OtherUserID
+		}
+	}
+	for _, c := range chats {
+		user, ok := other[networkid.PortalKey{ID: networkid.PortalID(c.ID), Receiver: networkid.UserLoginID(c.Receiver)}]
+		if !ok {
+			continue
+		}
+		var members []store.Member
+		for _, mxid := range []id.UserID{s.mx.FormatGhostMXID(user), ownerMXID} {
+			if who, ok := s.mx.memberFor(mxid); ok {
+				members = append(members, who)
+			}
+		}
+		s.st.SetMembers(c.ID, members)
+	}
+}
+
+// ReachedStart implements core.Session. bridgev2 keeps one history task
+// per Chat and marks it done when the connector answers a request for older
+// messages with "no more". Nothing else sets the mark with this program's
+// settings, and the connector takes it back when the phone sends more.
+func (s *Session) ReachedStart(ctx context.Context, chat string) bool {
+	c, err := s.st.GetChat(chat)
+	if err != nil || c == nil {
+		return false
+	}
+	key := networkid.PortalKey{ID: networkid.PortalID(chat), Receiver: networkid.UserLoginID(c.Receiver)}
+	task, err := s.br.DB.BackfillTask.GetNextForPortal(ctx, key, true)
+	return err == nil && task != nil && task.IsDone
+}
+
+// Handle implements core.Session.
+func (s *Session) Handle(user string) core.Handle {
+	return s.ad.Handle(networkid.UserID(user))
 }
 
 // Account implements core.Session.
@@ -408,6 +480,7 @@ func (s *Session) Close() {
 	s.mu.Unlock()
 	// A disconnect that hangs must not hold the program's exit.
 	s.br.StopWithTimeout(stopTimeout)
+	s.mx.flushMembers()
 	if s.stopLog != nil {
 		close(s.stopLog)
 		<-s.logEnded

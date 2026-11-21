@@ -167,7 +167,61 @@ last message time and then ID, so Chats with no message yet page too.
 keeps every part. The `before`, `before_ts` and `before_id` parameters of
 protocol 1 get `bad_request`.
 
+`messages.page` also answers `start`. It is `true` when the page ends at the
+Chat's first message: no stored part is older than the page, and the Network
+has said it holds no older history for the Chat. The program reads that from
+bridgev2's history task for the Chat, which is marked done when a request for
+older messages comes back with "no more". An empty page never sets `start`,
+because history may still be on its way, and the Network can take it back by
+sending more.
+
+### Chats
+
+These fields are all optional additions to protocol 2.
+
+- `member_count`, on `chats.list` and `chats.get`, counts the Chat's stored
+  members.
+- `members`, on `chats.get` only, lists them. Each has `id` (the Network's user
+  ID), `name` when the Network gave one, `is_self` and `handle`. The account is
+  one member, whichever of its IDs the Network used. A member change sends
+  `chat.changed` with the reason `members`. Changes that arrive within 300 ms
+  of each other in one Chat make one event.
+- `last`, on both, is the newest stored message: `id`, `part`, `ts`, `sender`,
+  `sender_name`, `sender_handle`, `from_me`, `kind` and `text`. A removed
+  message keeps its `kind`, has no text, and has `gone: true`. A Chat with no
+  stored message has no `last`. It is read when the answer is made, so it is
+  right after an edit, a removal and a run of history.
+- `name_source` says where `name` came from. `network`: the Network named the
+  Chat. `member`: a one-to-one Chat with no name of its own, named after its
+  other member's display name. `none`: nothing names the Chat, and `name` is
+  empty. The program never makes a name from an ID.
+
+A folder made before members were stored gets each one-to-one Chat's two
+members the next time it opens. A group gets its members when the Network next
+reports the group.
+
+`archived` and `marked_unread` are not answered. The WhatsApp connector reports
+an archived Chat only as a room tag, and only when its `archive_tag` setting
+and bridgev2's `only_bridge_tags` setting are both set, which this program
+leaves off. It reports "marked unread" only inside history at sign-in, where it
+decides whether the run counts as read.
+
+### Handles
+
+Every sender and member has a Handle: `sender_handle` on a message and on
+`last`, `handle` on a member and on each of a message's `reactions`. A Handle
+is `{"kind": "phone", "value": "+15555550123"}` when the Network's ID is a
+phone number, and `{"kind": "network_id", "value": ...}` otherwise. Each
+Network has its own rule, behind its adapter. WhatsApp's rule follows the
+connector's user IDs: only an ID on the phone-number server that is 7 to 15
+digits is a phone number. A hidden ID (LID) and a bot are always `network_id`,
+so a hidden ID never shows as a number. A message with no sender has no Handle.
+
 ### Messages
+
+A reaction belongs to one part of a split message. When the Network names the
+part, the reaction shows on that part only. When it names none, or names a part
+the store does not hold, the reaction shows on the first part only.
 
 A message's `kind` is `text`, `image`, `video`, `audio`, `voice`, `file`,
 `location`, `notice`, `emote`, `sticker`, `poll` or `unsupported`. A `poll` is

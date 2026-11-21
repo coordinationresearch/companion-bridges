@@ -145,6 +145,43 @@ func isOwnJID(chat, ownPN, ownLID types.JID) bool {
 	return false
 }
 
+// Self is the account's phone-number ID, the one its own messages carry.
+func (WhatsApp) Self(login *bridgev2.UserLogin) networkid.UserID {
+	client := waClient(login)
+	if client == nil {
+		return ""
+	}
+	return waid.MakeUserID(client.JID.ToNonAD())
+}
+
+// Handle follows the connector's own rule for user IDs (waid.MakeUserID and
+// waid.ParseUserID): a person on the phone-number server has the bare
+// number as their ID, a hidden ID (LID) has the prefix "lid-" and a bot has
+// "bot-". Only the first is a phone number. A hidden ID is digits too, so
+// the prefix is the only thing that tells them apart, and an ID that is not
+// plainly a number is given as the Network's ID.
+func (WhatsApp) Handle(user networkid.UserID) core.Handle {
+	jid := waid.ParseUserID(user)
+	if jid.Server == types.DefaultUserServer && isPhoneNumber(jid.User) {
+		return core.Handle{Kind: core.HandlePhone, Value: "+" + jid.User}
+	}
+	return core.NetworkIDHandle(string(user))
+}
+
+// isPhoneNumber reports whether s is a full international number without
+// its plus sign: 7 to 15 digits that do not start with 0.
+func isPhoneNumber(s string) bool {
+	if len(s) < 7 || len(s) > 15 || s[0] == '0' {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (WhatsApp) Watch(login *bridgev2.UserLogin, percent func(int)) {
 	client := waClient(login)
 	if client == nil || client.Client == nil {

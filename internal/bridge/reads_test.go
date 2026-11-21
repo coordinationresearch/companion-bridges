@@ -1,0 +1,336 @@
+package bridge
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/store"
+)
+
+// More fixture IDs. The 555 numbers are not real and the hidden ID is made up.
+const (
+	fixtureThird  = "15555550145"
+	fixtureHidden = "lid-900000000000001"
+	fixtureGroup  = "15555550100-1600000000@g.us"
+)
+
+func memberIDs(t *testing.T, m *matrix, chat string) []store.Member {
+	t.Helper()
+	members, err := m.st.Members(chat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return members
+}
+
+func sameMemberSet(got []store.Member, want ...store.Member) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	seen := map[store.Member]bool{}
+	for _, g := range got {
+		seen[g] = true
+	}
+	for _, w := range want {
+		if !seen[w] {
+			return false
+		}
+	}
+	return true
+}
+
+// The stand-in keeps a Chat's members in the shapes bridgev2 reports them:
+// a whole list with a new room, then one member at a time.
+func TestStandInKeepsMembers(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	m.self = func() networkid.UserID { return fixtureAccount }
+	key := networkid.PortalKey{ID: fixtureGroup}
+	room := m.GenerateDeterministicRoomID(key)
+	bot := m.BotIntent()
+	ghost := func(user string) id.UserID { return m.FormatGhostMXID(networkid.UserID(user)) }
+	self := store.Member{ID: fixtureAccount, Self: true}
+
+	// The account comes both as the Owner and as its own ghost: one member.
+	if _, err := bot.CreateRoom(ctx, &mautrix.ReqCreateRoom{
+		BeeperLocalRoomID:    room,
+		BeeperInitialMembers: []id.UserID{botMXID, ghost(fixtureOther), ghost(fixtureAccount), ownerMXID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := memberIDs(t, m, fixtureGroup); !sameMemberSet(got, store.Member{ID: fixtureOther}, self) {
+		t.Fatalf("members after CreateRoom: %+v", got)
+	}
+	m.flushMembers()
+	if sink.count("chat members") != 0 || sink.count("chat created") != 1 {
+		t.Fatalf("a new Chat's members come with its created event: %v", sink.events)
+	}
+
+	state := func(user id.UserID, membership event.Membership) {
+		t.Helper()
+		if _, err := bot.SendState(ctx, room, event.StateMember, user.String(), &event.Content{Parsed: &event.MemberEventContent{Membership: membership}}, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Two people join, the way bridgev2 reports each: an invite, then a join.
+	state(ghost(fixtureThird), event.MembershipInvite)
+	state(ghost(fixtureThird), event.MembershipJoin)
+	if err := m.GhostIntent(fixtureHidden).EnsureJoined(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	state(botMXID, event.MembershipJoin)
+	if got := memberIDs(t, m, fixtureGroup); !sameMemberSet(got, store.Member{ID: fixtureOther}, store.Member{ID: fixtureThird}, store.Member{ID: fixtureHidden}, self) {
+		t.Fatalf("members after two joins: %+v", got)
+	}
+	m.flushMembers()
+	if sink.count("chat members") != 1 {
+		t.Fatalf("changes close together make one event: %v", sink.events)
+	}
+
+	// bridgev2 learns who is in the Chat from the stand-in, so that it can
+	// report who left.
+	listed, err := m.GetMembers(ctx, room)
+	if err != nil || len(listed) != 4 || listed[ownerMXID] == nil || listed[ghost(fixtureHidden)] == nil || listed[ghost(fixtureAccount)] != nil {
+		t.Fatalf("GetMembers: %d members, %v", len(listed), err)
+	}
+	for _, content := range listed {
+		if content.Membership != event.MembershipJoin {
+			t.Errorf("a stored member is listed as %q", content.Membership)
+		}
+	}
+
+	state(ghost(fixtureOther), event.MembershipLeave)
+	state(ghost(fixtureOther), event.MembershipLeave) // again: no change, no event
+	m.flushMembers()
+	if got := memberIDs(t, m, fixtureGroup); !sameMemberSet(got, store.Member{ID: fixtureThird}, store.Member{ID: fixtureHidden}, self) {
+		t.Fatalf("members after one left: %+v", got)
+	}
+	state(ownerMXID, event.MembershipLeave)
+	m.flushMembers()
+	if got := memberIDs(t, m, fixtureGroup); !sameMemberSet(got, store.Member{ID: fixtureThird}, store.Member{ID: fixtureHidden}) || sink.count("chat members") != 3 {
+		t.Fatalf("after the account left: %+v, %v", got, sink.events)
+	}
+
+	// Without a flush, the event still arrives by itself.
+	old := memberNoteDelay
+	memberNoteDelay = 10 * time.Millisecond
+	defer func() { memberNoteDelay = old }()
+	state(ghost(fixtureOther), event.MembershipJoin)
+	deadline := time.Now().Add(5 * time.Second)
+	for sink.count("chat members") != 4 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sink.count("chat members") != 4 {
+		t.Fatalf("a member change was never announced: %v", sink.events)
+	}
+}
+
+// A hidden ID is digits like a phone number. Only the connector's prefix
+// tells them apart, and a hidden ID must never be given as a number.
+func TestWhatsAppHandles(t *testing.T) {
+	for user, want := range map[string]core.Handle{
+		"15555550123":         {Kind: "phone", Value: "+15555550123"},
+		"lid-900000000000001": {Kind: "network_id", Value: "lid-900000000000001"},
+		"lid-15555550123":     {Kind: "network_id", Value: "lid-15555550123"},
+		"bot-15555550123":     {Kind: "network_id", Value: "bot-15555550123"},
+		"05555550123":         {Kind: "network_id", Value: "05555550123"},
+		"555":                 {Kind: "network_id", Value: "555"},
+		"1555555012345678":    {Kind: "network_id", Value: "1555555012345678"},
+		"1555555x123":         {Kind: "network_id", Value: "1555555x123"},
+		"":                    {Kind: "network_id", Value: ""},
+	} {
+		if got := (WhatsApp{}).Handle(networkid.UserID(user)); got != want {
+			t.Errorf("%q: got %+v, want %+v", user, got, want)
+		}
+	}
+}
+
+// A reaction stays on the part of a split message the connector names, in
+// history and live, and its removal is announced for that part.
+func TestReactionsKeepTheirPart(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newStandIn(t)
+	key := networkid.PortalKey{ID: fixtureChat, Receiver: fixtureAccount}
+	room := m.GenerateDeterministicRoomID(key)
+	ghost := m.GhostIntent(fixtureOther)
+	if _, err := m.BotIntent().CreateRoom(ctx, &mautrix.ReqCreateRoom{IsDirect: true, BeeperLocalRoomID: room}); err != nil {
+		t.Fatal(err)
+	}
+	part := func(partID, text string) (*event.Event, *bridgev2.MatrixSendExtra) {
+		evt, extra := textEvent(m, ghost.GetMXID(), "split", text, 1000)
+		evt.ID = m.GenerateDeterministicEventID(room, key, "split", networkid.PartID(partID))
+		extra.MessageMeta.PartID = networkid.PartID(partID)
+		return evt, extra
+	}
+	ea, xa := part("a", "caption")
+	eb, xb := part("b", "second")
+	reaction := func(ref id.EventID, target id.EventID, partID string, sender networkid.UserID) (*event.Event, *bridgev2.MatrixSendExtra) {
+		return &event.Event{
+			Type: event.EventReaction, Sender: ghost.GetMXID(), Timestamp: 1010, ID: ref,
+			Content: event.Content{Parsed: &event.ReactionEventContent{RelatesTo: event.RelatesTo{Type: event.RelAnnotation, EventID: target, Key: "+"}}},
+		}, &bridgev2.MatrixSendExtra{ReactionMeta: &database.Reaction{MessageID: "split", MessagePartID: networkid.PartID(partID), SenderID: sender}}
+	}
+	rb, xrb := reaction("$rb", eb.ID, "b", fixtureOther)
+	if _, err := m.BatchSend(ctx, room, &mautrix.ReqBeeperBatchSend{Forward: true, Events: []*event.Event{ea, eb, rb}},
+		[]*bridgev2.MatrixSendExtra{xa, xb, xrb}); err != nil {
+		t.Fatal(err)
+	}
+	on := func(partID string) []store.Reaction {
+		t.Helper()
+		msg, err := m.st.GetMessage(fixtureChat, "split", partID)
+		if err != nil || msg == nil {
+			t.Fatalf("part %q: %v", partID, err)
+		}
+		return msg.Reactions
+	}
+	if len(on("a")) != 0 || len(on("b")) != 1 {
+		t.Fatalf("a reaction on the second part in history: first part %+v, second part %+v", on("a"), on("b"))
+	}
+	// Live, on the first part, from someone else.
+	ra, xra := reaction("", ea.ID, "a", fixtureThird)
+	live, err := ghost.SendMessage(ctx, room, event.EventReaction, &ra.Content, xra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(on("a")) != 1 || on("a")[0].Sender != fixtureThird || len(on("b")) != 1 || on("b")[0].Sender != fixtureOther {
+		t.Fatalf("live reaction on the first part: first part %+v, second part %+v", on("a"), on("b"))
+	}
+	if _, err := ghost.SendMessage(ctx, room, event.EventRedaction, &event.Content{Parsed: &event.RedactionEventContent{Redacts: live.EventID}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(on("a")) != 0 || len(on("b")) != 1 {
+		t.Fatalf("after removing the first part's reaction: first part %+v, second part %+v", on("a"), on("b"))
+	}
+}
+
+// selfAdapter is hangAdapter for an account whose own ID is known.
+type selfAdapter struct{ hangAdapter }
+
+func (selfAdapter) Self(*bridgev2.UserLogin) networkid.UserID { return fixtureAccount }
+
+func openFixtureSession(t *testing.T, dir string, st *store.Store) *Session {
+	t.Helper()
+	ctx := context.Background()
+	conn := &hangConnector{entered: make(chan struct{}), release: make(chan struct{})}
+	close(conn.release) // this Network's disconnect returns at once
+	opened, err := (&Network{Adapter: selfAdapter{hangAdapter{conn: conn}}}).Open(ctx, dir, st, &recSink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := opened.(*Session)
+	if sess.Account() == "" {
+		user, err := sess.br.GetUserByMXID(ctx, ownerMXID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := user.NewLogin(ctx, &database.UserLogin{ID: fixtureAccount, RemoteName: "fixture"}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return sess
+}
+
+// The first message is reached only when bridgev2's history task for the
+// Chat says the Network has no more, and stops being reached when the
+// Network takes that back.
+func TestReachedStartFollowsTheHistoryTask(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sess := openFixtureSession(t, dir, st)
+	defer sess.Close()
+	key := networkid.PortalKey{ID: fixtureChat, Receiver: fixtureAccount}
+	if _, err := sess.br.GetPortalByKey(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if sess.ReachedStart(ctx, fixtureChat) {
+		t.Error("a Chat the store does not hold has reached its start")
+	}
+	st.EnsureChat(fixtureChat, fixtureAccount, "dm")
+	if sess.ReachedStart(ctx, fixtureChat) {
+		t.Error("a Chat with no history task has reached its start")
+	}
+	tasks := sess.br.DB.BackfillTask
+	if err := tasks.EnsureExists(ctx, key, fixtureAccount); err != nil {
+		t.Fatal(err)
+	}
+	if sess.ReachedStart(ctx, fixtureChat) {
+		t.Error("a history task that is not done has reached the start")
+	}
+	if err := tasks.Upsert(ctx, &database.BackfillTask{PortalKey: key, UserLoginID: fixtureAccount, BatchCount: 1, IsDone: true,
+		NextDispatchMinTS: database.BackfillNextDispatchNever}); err != nil {
+		t.Fatal(err)
+	}
+	if !sess.ReachedStart(ctx, fixtureChat) {
+		t.Error("the Network said there is no older history, and start is not reached")
+	}
+	if err := tasks.MarkNotDone(ctx, key, fixtureAccount); err != nil {
+		t.Fatal(err)
+	}
+	if sess.ReachedStart(ctx, fixtureChat) {
+		t.Error("the Network sent more history, and start is still reached")
+	}
+}
+
+// A folder from before members were stored gets each one-to-one Chat's two
+// members when it opens, from what bridgev2 already keeps.
+func TestOpenGivesOldOneToOneChatsTheirMembers(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sess := openFixtureSession(t, dir, st)
+	key := networkid.PortalKey{ID: fixtureChat, Receiver: fixtureAccount}
+	portal, err := sess.br.GetPortalByKey(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.MXID = sess.mx.GenerateDeterministicRoomID(key)
+	portal.RoomType = database.RoomTypeDM
+	portal.OtherUserID = fixtureOther
+	if err := portal.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st.EnsureChat(fixtureChat, fixtureAccount, "dm")
+	st.EnsureChat(fixtureGroup, "", "group")
+	sess.Close()
+	if n, _ := st.MemberCount(fixtureChat); n != 0 {
+		t.Fatalf("the Chat has %d members before the folder opens again", n)
+	}
+
+	sink := &recSink{}
+	conn := &hangConnector{entered: make(chan struct{}), release: make(chan struct{})}
+	close(conn.release)
+	again, err := (&Network{Adapter: selfAdapter{hangAdapter{conn: conn}}}).Open(ctx, dir, st, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	members, _ := st.Members(fixtureChat)
+	if !sameMemberSet(members, store.Member{ID: fixtureOther}, store.Member{ID: fixtureAccount, Self: true}) {
+		t.Errorf("the one-to-one Chat's members: %+v", members)
+	}
+	if n, _ := st.MemberCount(fixtureGroup); n != 0 {
+		t.Errorf("a group got %d members from nothing", n)
+	}
+	if sink.count("chat members") != 0 {
+		t.Errorf("filling in old members sent events: %v", sink.events)
+	}
+}

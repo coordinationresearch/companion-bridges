@@ -469,26 +469,136 @@ func (sl *slot) emit(event string, data any) {
 	sl.svc.emit(sl.network, account, event, data)
 }
 
+// Where a Chat's name came from.
+const (
+	NameFromNetwork = "network" // the Network named the Chat
+	NameFromMember  = "member"  // a one-to-one Chat named after its other member
+	NameNone        = "none"    // nothing names the Chat, and name is empty
+)
+
 type chatOut struct {
 	ID      string `json:"id"`
 	Account string `json:"account"`
 	store.Chat
 	OwnChat bool `json:"own_chat"`
+	// NameSource says where name came from, so an empty name is never
+	// mistaken for a name that has not loaded.
+	NameSource  string   `json:"name_source"`
+	MemberCount int      `json:"member_count"`
+	Last        *lastOut `json:"last,omitempty"`
+	// Members is set by chats.get only.
+	Members []memberOut `json:"members,omitempty"`
+}
+
+// lastOut is a Chat's newest stored message, as a Chat row shows it.
+type lastOut struct {
+	ID           string  `json:"id"`
+	Part         string  `json:"part,omitempty"`
+	TS           int64   `json:"ts"`
+	Sender       string  `json:"sender"`
+	SenderName   string  `json:"sender_name,omitempty"`
+	SenderHandle *Handle `json:"sender_handle,omitempty"`
+	FromMe       bool    `json:"from_me"`
+	Kind         string  `json:"kind"`
+	Text         string  `json:"text"`
+	Gone         bool    `json:"gone,omitempty"`
+}
+
+type memberOut struct {
+	ID     string `json:"id"`
+	Name   string `json:"name,omitempty"`
+	IsSelf bool   `json:"is_self"`
+	Handle Handle `json:"handle"`
+}
+
+type reactionOut struct {
+	store.Reaction
+	SenderName string  `json:"sender_name,omitempty"`
+	Handle     *Handle `json:"handle,omitempty"`
 }
 
 type messageOut struct {
 	Chat string `json:"chat"`
 	store.Message
-	SenderName string `json:"sender_name,omitempty"`
+	SenderName   string  `json:"sender_name,omitempty"`
+	SenderHandle *Handle `json:"sender_handle,omitempty"`
+	// Reactions takes the place of the stored list, with each sender's Handle.
+	Reactions []reactionOut `json:"reactions,omitempty"`
+}
+
+// handle asks the Network's own rule what a user ID is. An empty ID, which
+// a notice from the Network itself has, gets no Handle.
+func (sl *slot) handle(user string) *Handle {
+	if user == "" {
+		return nil
+	}
+	h := NetworkIDHandle(user)
+	if sl.sess != nil {
+		h = sl.sess.Handle(user)
+	}
+	return &h
+}
+
+func (sl *slot) memberOut(m store.Member) memberOut {
+	out := memberOut{ID: m.ID, Name: sl.st.ContactName(m.ID), IsSelf: m.Self, Handle: NetworkIDHandle(m.ID)}
+	if h := sl.handle(m.ID); h != nil {
+		out.Handle = *h
+	}
+	return out
 }
 
 func (sl *slot) chatOut(c store.Chat) chatOut {
 	account := sl.accountName()
-	return chatOut{ID: chatID(sl.network, account, c.ID), Account: accountID(sl.network, account), Chat: c, OwnChat: sl.sess != nil && sl.sess.IsOwnChat(c.ID)}
+	out := chatOut{ID: chatID(sl.network, account, c.ID), Account: accountID(sl.network, account), Chat: c, OwnChat: sl.sess != nil && sl.sess.IsOwnChat(c.ID)}
+	out.MemberCount, _ = sl.st.MemberCount(c.ID)
+	out.Name, out.NameSource = sl.chatName(c)
+	// The newest message is read when the answer is made, so it is right
+	// after an edit, a removal and a run of history without any bookkeeping.
+	if m, err := sl.st.NewestMessage(c.ID); err == nil && m != nil {
+		out.Last = &lastOut{ID: m.ID, Part: m.Part, TS: m.TS, Sender: m.Sender, SenderName: sl.st.ContactName(m.Sender),
+			SenderHandle: sl.handle(m.Sender), FromMe: m.FromMe, Kind: m.Kind, Text: m.Text, Gone: m.Gone}
+	}
+	return out
+}
+
+// chatName returns a Chat's name and where it came from. A one-to-one Chat
+// the Network did not name takes the name of its one other member when that
+// is known. Nothing is made up from an ID.
+func (sl *slot) chatName(c store.Chat) (name, source string) {
+	if c.Name != "" {
+		return c.Name, NameFromNetwork
+	}
+	if c.Kind != "dm" {
+		return "", NameNone
+	}
+	members, err := sl.st.Members(c.ID)
+	if err != nil {
+		return "", NameNone
+	}
+	other := ""
+	for _, m := range members {
+		if m.Self {
+			continue
+		}
+		if other != "" {
+			return "", NameNone // more than one other member: not a name to guess
+		}
+		other = m.ID
+	}
+	if other != "" {
+		if name := sl.st.ContactName(other); name != "" {
+			return name, NameFromMember
+		}
+	}
+	return "", NameNone
 }
 
 func (sl *slot) messageOut(m store.Message) messageOut {
-	return messageOut{Chat: chatID(sl.network, sl.accountName(), m.Chat), Message: m, SenderName: sl.st.ContactName(m.Sender)}
+	out := messageOut{Chat: chatID(sl.network, sl.accountName(), m.Chat), Message: m, SenderName: sl.st.ContactName(m.Sender), SenderHandle: sl.handle(m.Sender)}
+	for _, r := range m.Reactions {
+		out.Reactions = append(out.Reactions, reactionOut{Reaction: r, SenderName: sl.st.ContactName(r.Sender), Handle: sl.handle(r.Sender)})
+	}
+	return out
 }
 
 // State implements Sink.
@@ -1029,7 +1139,15 @@ func (s *Service) chatsGet(params json.RawMessage) (any, error) {
 	if c == nil {
 		return nil, protocol.Err(protocol.CodeUnknownChat)
 	}
-	return map[string]any{"chat": sl.chatOut(*c)}, nil
+	out := sl.chatOut(*c)
+	members, err := sl.st.Members(chat)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range members {
+		out.Members = append(out.Members, sl.memberOut(m))
+	}
+	return map[string]any{"chat": out}, nil
 }
 
 func (s *Service) messagesPage(ctx context.Context, params json.RawMessage) (any, error) {
@@ -1078,7 +1196,11 @@ func (s *Service) messagesPage(ctx context.Context, params json.RawMessage) (any
 	for _, m := range msgs {
 		out = append(out, sl.messageOut(m))
 	}
-	res := map[string]any{"messages": out, "more": more, "fetched_older": fetched}
+	// start says this page ends at the Chat's first message: no stored part
+	// is older, and the Network has said it holds no older history. An empty
+	// page alone never says so, because history may still be on its way.
+	start := !more && sl.sess.ReachedStart(ctx, chat)
+	res := map[string]any{"messages": out, "more": more, "fetched_older": fetched, "start": start}
 	if more {
 		last := msgs[len(msgs)-1]
 		res["next"] = encodeCursor(store.MessageCursor{TS: last.TS, ID: last.ID, Part: last.Part})
@@ -1292,7 +1414,7 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 		if err := sl.sess.React(context.WithoutCancel(ctx), chat, *target, p.Emoji); err != nil {
 			return nil, err
 		}
-		sl.st.PutReaction(chat, target.ID, store.Reaction{Sender: sl.accountName(), Emoji: p.Emoji, FromMe: true, TS: time.Now().UnixMilli()}, true)
+		sl.st.PutReaction(chat, target.ID, store.Reaction{Sender: sl.accountName(), Emoji: p.Emoji, FromMe: true, TS: time.Now().UnixMilli(), Part: target.Part}, true)
 		sl.MessageChanged(chat, target.ID, target.Part)
 		return map[string]any{}, nil
 	})

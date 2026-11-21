@@ -7,8 +7,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 )
 
+// schema is the first layout of messages.db, as head 1ea3add made it. It
+// never changes: a later layout is a step in migrations, so a folder made by
+// any earlier version opens and keeps what it holds.
 const schema = `
 CREATE TABLE IF NOT EXISTS chats (
 	id TEXT PRIMARY KEY,
@@ -55,6 +59,69 @@ CREATE TABLE IF NOT EXISTS contacts (
 );
 `
 
+// migrations holds each change to the layout after the first one. Step n
+// runs once, in one transaction, on a database whose user_version is n, and
+// leaves it at n+1.
+var migrations = []string{
+	// 1: a Chat's members, and the part of a message a reaction is on. The
+	// reactions table is rebuilt because the part joins its primary key. A
+	// reaction from before has part '', which reads as "the Network did not
+	// say", and so shows on the message's first part.
+	`
+CREATE TABLE members (
+	chat TEXT NOT NULL,
+	member TEXT NOT NULL,
+	is_self INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (chat, member)
+);
+ALTER TABLE reactions RENAME TO reactions_before_parts;
+CREATE TABLE reactions (
+	chat TEXT NOT NULL,
+	message TEXT NOT NULL,
+	part TEXT NOT NULL DEFAULT '',
+	sender TEXT NOT NULL,
+	emoji TEXT NOT NULL,
+	ref TEXT NOT NULL DEFAULT '',
+	from_me INTEGER NOT NULL DEFAULT 0,
+	ts INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (chat, message, part, sender, emoji)
+);
+INSERT INTO reactions (chat, message, sender, emoji, ref, from_me, ts)
+	SELECT chat, message, sender, emoji, ref, from_me, ts FROM reactions_before_parts;
+DROP TABLE reactions_before_parts;
+CREATE INDEX reactions_ref ON reactions (ref);
+`,
+}
+
+// migrate brings a database made by any earlier version up to this one.
+func migrate(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version > len(migrations) {
+		return errors.New("messages.db was made by a newer version of the program")
+	}
+	for ; version < len(migrations); version++ {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(migrations[version]); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, version+1)); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Chat is one conversation. ID is the Network's own Chat ID.
 type Chat struct {
 	ID         string `json:"-"`
@@ -84,13 +151,23 @@ type fileRow struct {
 	URI string `json:"uri"`
 }
 
-// Reaction is one emoji on one message.
+// Reaction is one emoji on one message part. Part is the part the Network
+// named. A part that is not stored, which is what a reaction from before
+// parts were kept has, puts the reaction on the message's first part.
 type Reaction struct {
 	Sender string `json:"sender"`
 	Emoji  string `json:"emoji"`
 	FromMe bool   `json:"from_me"`
 	TS     int64  `json:"ts"`
 	Ref    string `json:"-"`
+	Part   string `json:"-"`
+}
+
+// Member is one person in a Chat. ID is the Network's own user ID. Self
+// marks the signed-in account, and a Chat holds at most one such member.
+type Member struct {
+	ID   string
+	Self bool
 }
 
 // Message is one message part. Ref is the bridge's handle for it, which
@@ -122,6 +199,10 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -173,7 +254,7 @@ func (s *Store) SetChatTag(id, tag string) error {
 
 // DeleteChat removes a Chat and everything in it.
 func (s *Store) DeleteChat(id string) error {
-	for _, q := range []string{`DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`, `DELETE FROM chats WHERE id = ?`} {
+	for _, q := range []string{`DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM chats WHERE id = ?`} {
 		if _, err := s.db.Exec(q, id); err != nil {
 			return err
 		}
@@ -303,11 +384,22 @@ func scanMessage(row interface{ Scan(...any) error }) (*Message, error) {
 	return &m, nil
 }
 
+// firstPart is the part of a message that carries the reactions whose own
+// part is not stored: the lowest part ID, which is the one bridgev2 picks
+// when the Network names none.
+const firstPart = `(SELECT MIN(part) FROM messages WHERE chat = ?1 AND id = ?2)`
+
+// withReactions adds the reactions that are on this part of the message. A
+// reaction whose part is not among the message's stored parts shows on the
+// first part only, so a split message never shows one reaction twice.
 func (s *Store) withReactions(m *Message) (*Message, error) {
 	if m == nil {
 		return nil, nil
 	}
-	rows, err := s.db.Query(`SELECT sender, emoji, from_me, ts, ref FROM reactions WHERE chat = ? AND message = ? ORDER BY ts`, m.Chat, m.ID)
+	rows, err := s.db.Query(`SELECT sender, emoji, from_me, ts, ref, part FROM reactions r WHERE chat = ?1 AND message = ?2
+		AND (part = ?3 OR (?3 = `+firstPart+` AND NOT EXISTS
+			(SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND part = r.part)))
+		ORDER BY ts`, m.Chat, m.ID, m.Part)
 	if err != nil {
 		return nil, err
 	}
@@ -315,13 +407,22 @@ func (s *Store) withReactions(m *Message) (*Message, error) {
 	for rows.Next() {
 		var r Reaction
 		var fromMe int
-		if err := rows.Scan(&r.Sender, &r.Emoji, &fromMe, &r.TS, &r.Ref); err != nil {
+		if err := rows.Scan(&r.Sender, &r.Emoji, &fromMe, &r.TS, &r.Ref, &r.Part); err != nil {
 			return nil, err
 		}
 		r.FromMe = fromMe != 0
 		m.Reactions = append(m.Reactions, r)
 	}
 	return m, rows.Err()
+}
+
+// ReactionPart returns the part of a message that shows a reaction said to
+// be on part: that part when it is stored, and the first part otherwise.
+func (s *Store) ReactionPart(chat, message, part string) string {
+	var out sql.NullString
+	s.db.QueryRow(`SELECT CASE WHEN EXISTS (SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND part = ?3)
+		THEN ?3 ELSE `+firstPart+` END`, chat, message, part).Scan(&out)
+	return out.String
 }
 
 // GetMessage returns one message part, or nil.
@@ -343,6 +444,13 @@ func (s *Store) MessageByRef(ref string) (*Message, error) {
 		return nil, err
 	}
 	return s.withReactions(m)
+}
+
+// NewestMessage returns the first part of a Chat's newest message, the one
+// Page lists first, or nil. A removed message still counts: it is the
+// newest thing that happened in the Chat.
+func (s *Store) NewestMessage(chat string) (*Message, error) {
+	return scanMessage(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE chat = ? ORDER BY ts DESC, id DESC, part LIMIT 1`, chat))
 }
 
 // LatestMessage returns a Chat's newest message, or nil.
@@ -418,34 +526,162 @@ func (s *Store) MarkGone(ref string) error {
 	return err
 }
 
-// PutReaction stores a reaction, replacing the sender's earlier ones on the
-// same message when single is set.
+// PutReaction stores a reaction on the part r.Part names, replacing the
+// sender's earlier ones on the same message when single is set.
 func (s *Store) PutReaction(chat, message string, r Reaction, single bool) error {
 	if single {
 		if _, err := s.db.Exec(`DELETE FROM reactions WHERE chat = ? AND message = ? AND sender = ?`, chat, message, r.Sender); err != nil {
 			return err
 		}
 	}
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO reactions (chat, message, sender, emoji, ref, from_me, ts) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		chat, message, r.Sender, r.Emoji, r.Ref, b2i(r.FromMe), r.TS)
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO reactions (chat, message, part, sender, emoji, ref, from_me, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		chat, message, r.Part, r.Sender, r.Emoji, r.Ref, b2i(r.FromMe), r.TS)
 	return err
 }
 
 // RemoveReactionByRef removes a reaction by its bridge handle and returns
-// the Chat and message it was on, or empty strings when there was none.
-func (s *Store) RemoveReactionByRef(ref string) (chat, message string, err error) {
+// the Chat, message and part it was on, or empty strings when there was none.
+func (s *Store) RemoveReactionByRef(ref string) (chat, message, part string, err error) {
 	if ref == "" {
-		return "", "", nil
+		return "", "", "", nil
 	}
-	err = s.db.QueryRow(`SELECT chat, message FROM reactions WHERE ref = ? LIMIT 1`, ref).Scan(&chat, &message)
+	err = s.db.QueryRow(`SELECT chat, message, part FROM reactions WHERE ref = ? LIMIT 1`, ref).Scan(&chat, &message, &part)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", nil
+		return "", "", "", nil
 	}
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	_, err = s.db.Exec(`DELETE FROM reactions WHERE ref = ?`, ref)
-	return chat, message, err
+	return chat, message, part, err
+}
+
+// ---------- members ----------
+
+// Members lists a Chat's members by ID, with the account itself last.
+func (s *Store) Members(chat string) ([]Member, error) {
+	rows, err := s.db.Query(`SELECT member, is_self FROM members WHERE chat = ? ORDER BY is_self, member`, chat)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Member
+	for rows.Next() {
+		var m Member
+		var self int
+		if err := rows.Scan(&m.ID, &self); err != nil {
+			return nil, err
+		}
+		m.Self = self != 0
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// MemberCount returns how many members a Chat has stored.
+func (s *Store) MemberCount(chat string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM members WHERE chat = ?`, chat).Scan(&n)
+	return n, err
+}
+
+func putMember(tx *sql.Tx, chat string, m Member) error {
+	if m.Self {
+		// One row for the account itself, whichever of its IDs came last.
+		if _, err := tx.Exec(`DELETE FROM members WHERE chat = ? AND is_self = 1 AND member != ?`, chat, m.ID); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`INSERT INTO members (chat, member, is_self) VALUES (?, ?, ?)
+		ON CONFLICT (chat, member) DO UPDATE SET is_self = excluded.is_self`, chat, m.ID, b2i(m.Self))
+	return err
+}
+
+func sameMembers(a, b []Member) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// changeMembers runs change in one transaction and reports whether the
+// Chat's member list is different afterwards.
+func (s *Store) changeMembers(chat string, change func(tx *sql.Tx) error) (bool, error) {
+	before, err := s.Members(chat)
+	if err != nil {
+		return false, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	if err := change(tx); err != nil {
+		tx.Rollback()
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	after, err := s.Members(chat)
+	return !sameMembers(before, after), err
+}
+
+// SetMembers replaces a Chat's member list and reports whether it changed.
+func (s *Store) SetMembers(chat string, members []Member) (bool, error) {
+	return s.changeMembers(chat, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM members WHERE chat = ?`, chat); err != nil {
+			return err
+		}
+		for _, m := range members {
+			if err := putMember(tx, chat, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// AddMember adds one member to a Chat and reports whether the list changed.
+func (s *Store) AddMember(chat string, m Member) (bool, error) {
+	return s.changeMembers(chat, func(tx *sql.Tx) error { return putMember(tx, chat, m) })
+}
+
+// RemoveMember takes one member out of a Chat and reports whether the list
+// changed. The account itself is found by its mark, not its ID, and another
+// person only by an ID that is not the account's.
+func (s *Store) RemoveMember(chat string, m Member) (bool, error) {
+	return s.changeMembers(chat, func(tx *sql.Tx) error {
+		var err error
+		if m.Self {
+			_, err = tx.Exec(`DELETE FROM members WHERE chat = ? AND is_self = 1`, chat)
+		} else {
+			_, err = tx.Exec(`DELETE FROM members WHERE chat = ? AND member = ? AND is_self = 0`, chat, m.ID)
+		}
+		return err
+	})
+}
+
+// ChatsWithoutMembers lists the Chats of one kind that have no member stored.
+func (s *Store) ChatsWithoutMembers(kind string) ([]Chat, error) {
+	rows, err := s.db.Query(`SELECT `+chatCols+` FROM chats WHERE kind = ? AND NOT EXISTS (SELECT 1 FROM members WHERE chat = chats.id)`, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Chat
+	for rows.Next() {
+		c, err := scanChat(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *c)
+	}
+	return out, rows.Err()
 }
 
 // SetContact records a person's name.
