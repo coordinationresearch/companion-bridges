@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mau.fi/mautrix-whatsapp/pkg/connector"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -130,6 +131,14 @@ func (m *matrix) SendBridgeStatus(ctx context.Context, state *status.BridgeState
 	return nil
 }
 
+// temporaryBanErrors holds the connectors' own error codes for a temporary
+// ban. A connector reports one as bad credentials, the same state as a
+// sign-in the Network ended. Each code here is a constant in a connector's
+// source, compared whole and never passed on.
+var temporaryBanErrors = map[status.BridgeStateErrorCode]bool{
+	connector.WATemporaryBan: true,
+}
+
 // accountState maps a bridge state to an account state and one of core's
 // fixed codes. The library's own error code and message are free text that
 // can hold a number or an ID, so neither is passed on. ok is false for a
@@ -143,6 +152,12 @@ func accountState(state *status.BridgeState) (mapped, code string, ok bool) {
 	case status.StateTransientDisconnect:
 		return core.StateReconnecting, core.StateCodeNetworkUnreachable, true
 	case status.StateBadCredentials:
+		if temporaryBanErrors[state.Error] {
+			// The sign-in is still good, so this must not read as signed
+			// out. bridgev2 retries only an unknown error, and the Network's
+			// library does not reconnect after a ban, so nothing retries.
+			return core.StateError, core.StateCodeTemporarilyBanned, true
+		}
 		return core.StateSignedOutByNetwork, core.StateCodeSignedOutByNetwork, true
 	case status.StateUnknownError:
 		if state.BlockAutoReconnect {

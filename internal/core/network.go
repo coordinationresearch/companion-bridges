@@ -79,6 +79,11 @@ const (
 	// a retry cannot fix, such as another client taking it over or a client
 	// that is out of date. It is not retried.
 	StateCodeStoppedByNetwork = "stopped_by_network"
+	// StateCodeTemporarilyBanned: the Network has banned the account for a
+	// time. The sign-in is still good, so a new sign-in is the wrong answer.
+	// It is not retried: the Owner waits out the ban and starts the program
+	// again.
+	StateCodeTemporarilyBanned = "temporarily_banned"
 	// StateCodeFolderDidNotOpen: the account's folder could not be opened at
 	// start. It is not retried until the program starts again.
 	StateCodeFolderDidNotOpen = "folder_did_not_open"
@@ -88,7 +93,7 @@ const (
 // StateCodeInternal for anything else.
 func FixedStateCode(code string) string {
 	switch code {
-	case StateCodeNone, StateCodeNetworkUnreachable, StateCodeSignedOutByNetwork, StateCodeInternal, StateCodeStoppedByNetwork, StateCodeFolderDidNotOpen:
+	case StateCodeNone, StateCodeNetworkUnreachable, StateCodeSignedOutByNetwork, StateCodeInternal, StateCodeStoppedByNetwork, StateCodeTemporarilyBanned, StateCodeFolderDidNotOpen:
 		return code
 	}
 	return StateCodeInternal

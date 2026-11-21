@@ -123,6 +123,7 @@ this list and never a library's own text:
 | `signed_out_by_network` | `signed_out_by_network` | nothing, until a new sign-in |
 | `error` | `internal` | the program reconnects by itself about every 2 minutes until it connects |
 | `error` | `stopped_by_network` | no retry: the Network refused in a way a retry cannot fix, such as another client taking the connection or a client that is out of date |
+| `error` | `temporarily_banned` | no retry: the Network has banned the account for a time. The sign-in is still good, so do not ask for a new one. The account stays in this state until the program starts again after the ban ends |
 | `error` | `folder_did_not_open` | no retry until the program starts again; the account answers `unknown_account` meanwhile |
 
 An account name comes from the Network. A sign-in fails, with the code

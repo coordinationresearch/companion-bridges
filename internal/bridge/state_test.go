@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/mautrix-whatsapp/pkg/connector"
 	"maunium.net/go/mautrix/bridgev2/status"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
@@ -22,6 +23,8 @@ func TestBridgeStatesMapToFixedCodes(t *testing.T) {
 		{status.BridgeState{StateEvent: status.StateBackfilling}, core.StateConnected, "", true},
 		{status.BridgeState{StateEvent: status.StateTransientDisconnect, Error: "fixture-keepalive-15555550123"}, core.StateReconnecting, core.StateCodeNetworkUnreachable, true},
 		{status.BridgeState{StateEvent: status.StateBadCredentials, Error: "fixture-logged-out", Message: "fixture text"}, core.StateSignedOutByNetwork, core.StateCodeSignedOutByNetwork, true},
+		// A temporary ban arrives as bad credentials, as the connector sends it.
+		{status.BridgeState{StateEvent: status.StateBadCredentials, Error: connector.WATemporaryBan, UserAction: status.UserActionRestart, Message: "fixture text"}, core.StateError, core.StateCodeTemporarilyBanned, true},
 		{status.BridgeState{StateEvent: status.StateUnknownError, Error: "fixture-connect-failure-405", Message: "15555550123@fixture"}, core.StateError, core.StateCodeInternal, true},
 		{status.BridgeState{StateEvent: status.StateUnknownError, Error: "fixture-stream-replaced", BlockAutoReconnect: true}, core.StateError, core.StateCodeStoppedByNetwork, true},
 		{status.BridgeState{StateEvent: status.StateLoggedOut}, core.StateSignedOut, "", true},
