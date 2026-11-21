@@ -113,6 +113,42 @@ func TestMarkReadUpTo(t *testing.T) {
 	}
 }
 
+// markRead with up_to passes the own-Chat gate before it looks up up_to, so a
+// Chat that is not the own Chat is refused the same way whatever it holds,
+// and a signed-out account answers not_signed_in.
+func TestMarkReadUpToPassesTheGateFirst(t *testing.T) {
+	h, st := ownChatWithSplitMessage(t)
+	must(t, st.EnsureChat(fakeOtherChat, "", "dm"))
+	_, err := st.InsertMessages([]store.Message{{Chat: fakeOtherChat, ID: "o1", Sender: fakeOther, TS: 1000, Kind: "text", Text: "fixture"}}, false)
+	must(t, err)
+	for _, upTo := range []string{"o1", "o9"} {
+		if _, code := h.call("markRead", map[string]any{"chat": otherChatID, "key": "M" + upTo, "up_to": upTo}); code != protocol.CodeNotOwnChat {
+			t.Errorf("up_to %s in a Chat that is not the own Chat: %q", upTo, code)
+		}
+	}
+	h.ok("logout", map[string]any{"account": accountKey})
+	if _, code := h.call("markRead", map[string]any{"chat": ownChatID, "key": "M4", "up_to": "m9"}); code != protocol.CodeNotSignedIn {
+		t.Errorf("markRead up_to for a signed-out account: %q", code)
+	}
+}
+
+// A mark through a message older than the Chat's read mark leaves the mark
+// where it is, and the unread count with it.
+func TestMarkReadUpToAnOlderMessageKeepsTheCount(t *testing.T) {
+	h, st := ownChatWithSplitMessage(t)
+	_, err := st.InsertMessages([]store.Message{
+		{Chat: fakeOwnChat, ID: "m4", Ref: "$4", Sender: fakeOther, TS: 4000, Kind: "text", Text: "fixture four"},
+		{Chat: fakeOwnChat, ID: "m5", Ref: "$5", Sender: fakeOther, TS: 5000, Kind: "text", Text: "fixture five"},
+	}, false)
+	must(t, err)
+	h.ok("markRead", map[string]any{"chat": ownChatID, "key": "M1"})
+	h.ok("markRead", map[string]any{"chat": ownChatID, "key": "M2", "up_to": "m2"})
+	row := listed(t, h, ownChatID)
+	if row["read_up_to"].(map[string]any)["id"] != "m5" || row["unread"] != float64(0) {
+		t.Errorf("after a mark through an older message: read_up_to %v, unread %v", row["read_up_to"], row["unread"])
+	}
+}
+
 // history.delete never runs beside a sign-in on the same Network, which
 // could be the same account joining the history being deleted.
 func TestHistoryDeleteWaitsForASignIn(t *testing.T) {

@@ -413,8 +413,11 @@ write names a part as such a string, not as a number.
 - `markRead` takes an optional `up_to`, a message ID in the Chat, and marks
   the Chat read through that message and no further: messages from others
   after it stay unread, and `read_up_to` names it. An `up_to` the Chat does
-  not hold answers `bad_request` before the key is used. With no `up_to` it
-  marks through the newest message, as before.
+  not hold answers `bad_request` before the key is used; the own-Chat gate
+  and the signed-out check come first, so another Chat answers
+  `not_own_chat` whatever it holds. A mark through a message older than
+  `read_up_to` leaves `read_up_to` where it is, and the unread count counts
+  from it. With no `up_to` it marks through the newest message, as before.
 
 A `send` that is `done` answers `result.message`. When the Network took the
 message and the program could not write its row to `messages.db`, the answer

@@ -1898,8 +1898,9 @@ func writeStatus(w *store.Write) map[string]any {
 
 // write runs one write under its request key. The key is stored as started
 // before the Network is called and its outcome before the answer, and a key
-// that was seen before is never run again.
-func (s *Service) write(method, chatParam, key string, run func(sl *slot, chat string) (any, error)) (any, error) {
+// that was seen before is never run again. check, when given, runs after the
+// gate and before the key is used, and its error refuses the write.
+func (s *Service) write(method, chatParam, key string, check func(sl *slot, chat string) error, run func(sl *slot, chat string) (any, error)) (any, error) {
 	sl, chat, err := s.slotForChat(chatParam)
 	if err != nil {
 		return nil, err
@@ -1917,6 +1918,11 @@ func (s *Service) write(method, chatParam, key string, run func(sl *slot, chat s
 	account := sl.accountName()
 	if account == "" {
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
+	}
+	if check != nil {
+		if err := check(sl, chat); err != nil {
+			return nil, err
+		}
 	}
 	w, started, err := s.writes.Begin(sl.network, account, key, method, chat)
 	if err != nil {
@@ -1961,7 +1967,7 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 	if p.Text == "" && p.File == nil {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	return s.write("send", p.Chat, p.Key, func(sl *slot, chat string) (any, error) {
+	return s.write("send", p.Chat, p.Key, nil, func(sl *slot, chat string) (any, error) {
 		out := Outgoing{Text: p.Text}
 		kind := "text"
 		var file *store.File
@@ -2044,7 +2050,7 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 	if p.Message == "" || p.Emoji == "" {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	return s.write("react", p.Chat, p.Key, func(sl *slot, chat string) (any, error) {
+	return s.write("react", p.Chat, p.Key, nil, func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))
@@ -2083,7 +2089,7 @@ func (s *Service) unreact(ctx context.Context, params json.RawMessage) (any, err
 	if network, account, _, ok := parseChatID(p.Chat); ok && p.Account != "" && p.Account != accountID(network, account) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	return s.write("unreact", p.Chat, p.Key, func(sl *slot, chat string) (any, error) {
+	return s.write("unreact", p.Chat, p.Key, nil, func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))
@@ -2105,20 +2111,22 @@ func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, er
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
-	if p.UpTo != "" {
-		// A mark through a message the Chat does not hold is refused before
-		// its key is used.
-		sl, chat, err := s.slotForChat(p.Chat)
+	// A mark through a message the Chat does not hold is refused before its
+	// key is used, and after the gate, so it tells nothing about another Chat.
+	check := func(sl *slot, chat string) error {
+		if p.UpTo == "" {
+			return nil
+		}
+		m, err := sl.st.FirstPart(chat, p.UpTo)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if m, err := sl.st.FirstPart(chat, p.UpTo); err != nil {
-			return nil, err
-		} else if m == nil {
-			return nil, protocol.Err(protocol.CodeBadRequest)
+		if m == nil {
+			return protocol.Err(protocol.CodeBadRequest)
 		}
+		return nil
 	}
-	return s.write("markRead", p.Chat, p.Key, func(sl *slot, chat string) (any, error) {
+	return s.write("markRead", p.Chat, p.Key, check, func(sl *slot, chat string) (any, error) {
 		latest, err := sl.st.LatestMessage(chat)
 		if p.UpTo != "" {
 			latest, err = sl.st.FirstPart(chat, p.UpTo)
@@ -2132,15 +2140,21 @@ func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, er
 		if err := sl.sess.MarkRead(context.WithoutCancel(ctx), chat, latest); err != nil {
 			return nil, err
 		}
-		unread := 0
-		if p.UpTo != "" {
-			// Messages from others after the one marked stay unread.
-			unread, _ = sl.st.UnreadAfter(chat, latest.TS)
-		}
-		sl.st.SetChatUnread(chat, unread)
 		if latest != nil {
 			sl.st.SetChatRead(chat, latest.ID, latest.TS)
 		}
+		unread := 0
+		if p.UpTo != "" {
+			// Messages from others after the read mark stay unread. The mark
+			// never moves back, so a mark through an older message counts
+			// from the mark that stays.
+			through := latest.TS
+			if c, err := sl.st.GetChat(chat); err == nil && c != nil && c.ReadTS > through {
+				through = c.ReadTS
+			}
+			unread, _ = sl.st.UnreadAfter(chat, through)
+		}
+		sl.st.SetChatUnread(chat, unread)
 		sl.ChatChanged(chat, "read")
 		return map[string]any{}, nil
 	})
