@@ -175,30 +175,61 @@ func serve(args []string) int {
 		}
 	})
 	done := make(chan struct{})
+	input := &endReader{r: os.Stdin, ended: make(chan struct{})}
 	safe.Go("the request loop", func() {
 		// Returns when stdin closes, a shutdown request is answered or a
-		// signal arrives. A panic ends it too, and the program then exits.
+		// signal arrives, and the requests still running are answered. A
+		// panic ends it too, and the program then exits.
 		defer close(done)
-		protocol.Serve(ctx, os.Stdin, out, svc)
+		protocol.Serve(ctx, input, out, svc)
 	})
-	select {
-	case <-done:
-	case <-ctx.Done():
-		// A signal: Serve takes no more requests and returns once those
-		// running are answered, so no store closes under a write. A request
-		// stuck on the Network does not hold the exit past the wait.
-		select {
-		case <-done:
-		case <-time.After(signalWait):
-			fmt.Fprintln(stderr, "companion-bridges: stopping with requests still running")
-		}
+	if !waitForRequests(done, stopWait, ctx.Done(), input.ended, svc.Stopped()) {
+		fmt.Fprintln(stderr, "companion-bridges: stopping with requests still running")
 	}
 	svc.Close()
 	return 0
 }
 
-// signalWait is how long a SIGINT or SIGTERM waits for running requests.
-const signalWait = 15 * time.Second
+// stopWait is how long the program waits for running requests once it has
+// a reason to stop: stdin closed, a shutdown request, SIGINT or SIGTERM.
+const stopWait = 15 * time.Second
+
+// waitForRequests returns true when the request loop ended with every
+// request answered, so no store closes under a write. Once any of the
+// reasons to stop has come, it waits at most limit and then returns false:
+// a request stuck on the Network does not hold the exit.
+func waitForRequests(done <-chan struct{}, limit time.Duration, signal, inputEnded, shutdown <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	case <-signal:
+	case <-inputEnded:
+	case <-shutdown:
+	}
+	select {
+	case <-done:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
+// endReader passes reads through and closes ended at the first read that
+// fails, which for stdin is its end. The request loop returns only after
+// its running requests, so this is the one sign that input is over.
+type endReader struct {
+	r     io.Reader
+	once  sync.Once
+	ended chan struct{}
+}
+
+func (e *endReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil {
+		e.once.Do(func() { close(e.ended) })
+	}
+	return n, err
+}
 
 // pairView reads the events the service writes and shows them to a person.
 type pairView struct {

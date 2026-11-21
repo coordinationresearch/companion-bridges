@@ -929,6 +929,56 @@ func TestHelloNamesTheWritesInstance(t *testing.T) {
 	}
 }
 
+// When a Network's own folder does not open, start still ends: accounts says
+// ready, the accounts.ready event goes out, and the Network is reported with
+// folder_did_not_open. Without that a caller waits on ready for the life of
+// the process.
+func TestStartEndsReadyWhenANetworkFolderDoesNotOpen(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A file where the Network's folder goes.
+	if err := os.WriteFile(filepath.Join(dir, "fake"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := &bytes.Buffer{}
+	svc, err := New(dir, Build{Version: "test"}, protocol.NewWriter(out), nil, newFake())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	if err := svc.Start(context.Background()); err != nil {
+		t.Errorf("Start: %v", err)
+	}
+	h := &harness{t: t, dir: dir, svc: svc, out: out}
+	accounts := h.ok("accounts", nil)
+	if networks, _ := accounts["failed_networks"].([]any); accounts["ready"] != true || len(networks) != 1 || networks[0] != "fake" || len(accounts["accounts"].([]any)) != 0 {
+		t.Errorf("accounts after a Network's folder failed: %v", accounts)
+	}
+	var sawState, sawReady bool
+	for _, e := range h.ok("events.since", map[string]any{"seq": 0})["events"].([]any) {
+		ev := e.(map[string]any)
+		data := ev["data"].(map[string]any)
+		switch ev["event"] {
+		case "account.state":
+			sawState = !sawReady && ev["network"] == "fake" && ev["account"] == "" && data["state"] == StateError && data["code"] == StateCodeFolderDidNotOpen
+		case "accounts.ready":
+			sawReady = data["failed_networks"] == float64(1) && data["accounts"] == float64(0)
+		}
+	}
+	if !sawState || !sawReady {
+		t.Errorf("want the Network's failure and then accounts.ready: state %v, ready %v: %s", sawState, sawReady, out.String())
+	}
+	// A Network whose folder opened is not listed as failed.
+	okDir, fake := signedIn(t)
+	h2 := start(t, okDir, fake)
+	defer h2.svc.Close()
+	if networks, _ := h2.ok("accounts", nil)["failed_networks"].([]any); len(networks) != 0 {
+		t.Errorf("a Network that opened is listed as failed: %v", networks)
+	}
+}
+
 // Two sign-ins asked for at the same moment must not both start.
 func TestTwoSignInsAtOnce(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")

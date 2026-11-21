@@ -6,8 +6,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
@@ -93,6 +95,55 @@ func TestCrashLogUnderTheLimitIsKept(t *testing.T) {
 	f.Close()
 	if got, _ := os.ReadFile(path); string(got) != "fixture older line\nfixture newer line\n" {
 		t.Errorf("crash.log holds %q", got)
+	}
+}
+
+// The request loop returns only once its running requests are answered. A
+// request stuck on the Network must not hold the exit after stdin ends, a
+// shutdown request or a signal: each waits the same limit and no longer.
+func TestEveryReasonToStopWaitsTheSameLimit(t *testing.T) {
+	never := make(chan struct{})
+	closed := make(chan struct{})
+	close(closed)
+	const limit = 100 * time.Millisecond
+	for name, reasons := range map[string][3]chan struct{}{
+		"a signal":           {closed, never, never},
+		"the end of stdin":   {never, closed, never},
+		"a shutdown request": {never, never, closed},
+	} {
+		began := time.Now()
+		answered := make(chan bool, 1)
+		go func() { answered <- waitForRequests(never, limit, reasons[0], reasons[1], reasons[2]) }()
+		select {
+		case clean := <-answered:
+			if waited := time.Since(began); clean || waited < limit {
+				t.Errorf("%s with a request still running: clean %v after %v", name, clean, waited)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: a request still running holds the exit", name)
+		}
+	}
+	// With every request answered there is nothing to wait for.
+	if !waitForRequests(closed, limit, never, never, never) || !waitForRequests(closed, limit, closed, closed, closed) {
+		t.Error("a request loop that ended was not reported as clean")
+	}
+	// The end of stdin is seen at the read that fails, not before.
+	input := &endReader{r: strings.NewReader("x"), ended: make(chan struct{})}
+	buf := make([]byte, 8)
+	if n, err := input.Read(buf); n != 1 || err != nil {
+		t.Fatalf("first read: %d %v", n, err)
+	}
+	select {
+	case <-input.ended:
+		t.Error("input was reported as ended while it still had bytes")
+	default:
+	}
+	input.Read(buf)
+	input.Read(buf) // a second failed read must not close the channel twice
+	select {
+	case <-input.ended:
+	default:
+		t.Error("the end of input was not reported")
 	}
 }
 

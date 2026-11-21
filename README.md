@@ -58,8 +58,10 @@ data folder does not open; 2 for bad arguments, and for a panic the program
 could not stop; 3 when another process holds the data folder.
 
 When stdin closes, or on SIGINT or SIGTERM, the program takes no more requests,
-answers the ones still running, and then closes its stores. After a signal it
-waits at most 15 seconds for them.
+answers the ones still running, and then closes its stores. It waits at most
+15 seconds for them, and the limit is the same after stdin closes, a `shutdown`
+request and a signal. When the limit passes it prints one fixed line to stderr
+and closes its stores with those requests still running.
 
 `writes.db` is written through to the drive on every commit (`fullfsync`), so a
 power cut cannot lose the record that a send had started.
@@ -124,6 +126,18 @@ A reader that sees it change holds seqs from a lost journal, not a quiet one.
 `accounts` answers `ready: false` until every folder has been tried, and an
 `accounts.ready` event follows the last one. Before that, an account missing
 from the list may only not have opened yet.
+
+An `account.state` event can come before `accounts` lists that account: the
+account connects while its folder opens and is listed once the folder has
+opened. A reader keeps such a state and does not drop it as unknown.
+
+When a Network's own folder cannot be made or listed, none of its accounts can
+be named. The program then sends one `account.state` event with that
+`network`, an empty `account`, state `error` and code `folder_did_not_open`,
+and opens the other Networks. `accounts` still turns `ready: true` and names
+the Network in `failed_networks`, a list that is empty when every Network's
+folder opened. The `accounts.ready` event carries `accounts`, `failed` and
+`failed_networks`, each a count.
 
 `account.state` and `accounts` carry a `state` and a `code`. The code is one of
 this list and never a library's own text:

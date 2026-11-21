@@ -57,8 +57,8 @@ type Service struct {
 	// failedNetworks names each Network whose own folder did not open at
 	// start, so none of its accounts could be listed.
 	failedNetworks []string
-	starting map[string]bool // Networks with a login.start between its check and its listing
-	bg        sync.WaitGroup
+	starting       map[string]bool // Networks with a login.start between its check and its listing
+	bg             sync.WaitGroup
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -141,34 +141,42 @@ func (s *Service) Start(ctx context.Context) error {
 	s.startDone = done
 	s.mu.Unlock()
 	defer close(done)
-	if err := s.openFolders(ctx); err != nil {
-		return err
-	}
+	s.openFolders(ctx)
 	s.mu.Lock()
 	cut := s.closed
 	s.ready = !cut
-	opened, failed := len(s.slots), len(s.failed)
+	opened, failed, networks := len(s.slots), len(s.failed), len(s.failedNetworks)
 	s.mu.Unlock()
 	if !cut {
 		// From here on an account that is not listed is not there, and one
-		// that is listed has either opened or says why it did not.
-		s.emit("", "", "accounts.ready", map[string]any{"accounts": opened, "failed": failed})
+		// that is listed has either opened or says why it did not. This holds
+		// when a Network's whole folder failed too: every folder has been
+		// tried, and a caller must not wait on ready for ever.
+		s.emit("", "", "accounts.ready", map[string]any{"accounts": opened, "failed": failed, "failed_networks": networks})
 	}
 	return nil
 }
 
-func (s *Service) openFolders(ctx context.Context) error {
+// networkFolder makes sure a Network's folder is there and lists it.
+func networkFolder(base string) ([]os.DirEntry, error) {
+	if err := store.EnsureDir(base); err != nil {
+		return nil, err
+	}
+	return os.ReadDir(base)
+}
+
+func (s *Service) openFolders(ctx context.Context) {
 	for _, name := range s.order {
 		base := filepath.Join(s.dataDir, name)
-		// A Network whose folder cannot be made or listed has no account to
-		// report. The others still open, and the ready signal still comes.
-		if err := store.EnsureDir(base); err != nil {
-			s.logf("a network folder did not open")
-			continue
-		}
-		entries, err := os.ReadDir(base)
+		entries, err := networkFolder(base)
 		if err != nil {
+			// The Network's accounts cannot be listed, so none is named. The
+			// other Networks still open, and Start still ends as ready.
 			s.logf("a network folder did not open")
+			s.mu.Lock()
+			s.failedNetworks = append(s.failedNetworks, name)
+			s.mu.Unlock()
+			s.emit(name, "", "account.state", map[string]any{"state": StateError, "code": StateCodeFolderDidNotOpen})
 			continue
 		}
 		for _, e := range entries {
@@ -176,7 +184,7 @@ func (s *Service) openFolders(ctx context.Context) error {
 				continue
 			}
 			if s.isClosed() {
-				return nil
+				return
 			}
 			folder := e.Name()
 			if strings.HasPrefix(folder, asidePrefix) {
@@ -671,7 +679,10 @@ func (s *Service) accounts() (any, error) {
 	}
 	// ready is false while folders are still opening at start. Until it is
 	// true, an account missing from the list may only not have opened yet.
-	return map[string]any{"accounts": out, "ready": ready}, nil
+	// failed_networks names each Network whose own folder did not open, so
+	// its accounts are missing because they could not be read, not because
+	// they are signed out.
+	return map[string]any{"accounts": out, "ready": ready, "failed_networks": failedNetworks}, nil
 }
 
 func randomID() string {
