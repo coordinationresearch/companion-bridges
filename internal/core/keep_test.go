@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
@@ -148,10 +149,16 @@ func TestSignInAgainLeavesAFolderThatDidNotOpen(t *testing.T) {
 	}
 	logouts := fake.called("logout")
 	signInAs(t, h, fakeAccount, nil)
+	// The event is sent just after the sign-in leaves the list, so the
+	// journal is read until it is there.
 	var refused bool
-	for _, ev := range sentEvents(t, h) {
-		if ev.Event == "login.step" && strings.Contains(string(ev.Data), `"code":"folder_did_not_open"`) && strings.Contains(string(ev.Data), `"type":"failed"`) {
-			refused = true
+	for deadline := time.Now().Add(5 * time.Second); !refused && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		for _, item := range h.ok("events.since", map[string]any{"seq": 0, "limit": 5000})["events"].([]any) {
+			ev := item.(map[string]any)
+			data := fmtJSON(ev["data"])
+			if ev["event"] == "login.step" && strings.Contains(data, `"code":"folder_did_not_open"`) && strings.Contains(data, `"type":"failed"`) {
+				refused = true
+			}
 		}
 	}
 	if !refused {
@@ -221,6 +228,94 @@ func TestHistoryDeleteRemovesTheAccountsEvents(t *testing.T) {
 func fmtJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// A logout and a sign-in to the same account that run at once take turns:
+// the sign-in waits for the sign-out to keep the history and then joins it.
+// Run together, the sign-in moved the folder away under the sign-out, which
+// then listed the account as a folder that did not open.
+func TestLogoutAndSignInToOneAccountTakeTurns(t *testing.T) {
+	dir, fake := signedIn(t)
+	seedThree(t, filepath.Join(dir, "fake", fakeAccount))
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	gate, entered := make(chan struct{}), make(chan struct{}, 1)
+	fake.mu.Lock()
+	fake.logoutGate, fake.logoutEntered = gate, entered
+	fake.mu.Unlock()
+	loggedOut := make(chan string, 1)
+	go func() {
+		_, code := h.call("logout", map[string]any{"account": accountKey})
+		loggedOut <- code
+	}()
+	<-entered
+	h.ok("login.start", map[string]any{"network": "fake", "flow": "qr"})
+	fake.steps <- &Step{Type: StepComplete, Account: fakeAccount}
+	time.Sleep(300 * time.Millisecond)
+	close(gate)
+	if code := <-loggedOut; code != "" {
+		t.Errorf("logout: %q", code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h.svc.mu.Lock()
+		n := len(h.svc.logins)
+		h.svc.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the sign-in did not complete")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if h.svc.failedAt("fake", fakeAccount) != nil {
+		t.Error("the account is listed as a folder that did not open")
+	}
+	if rows := accountRows(t, h); len(rows) != 1 || rows[0]["history"] != nil {
+		t.Errorf("accounts: %v", rows)
+	}
+	if got := pageTexts(t, h, otherChatID); len(got) != 3 {
+		t.Errorf("messages: %v", got)
+	}
+	if k := keptFolders(t, dir); len(k) != 0 {
+		t.Errorf("kept folders: %v", k)
+	}
+}
+
+// Two logouts of one account at once: the second waits for the first and is
+// refused, and the account is listed once, signed out with its history.
+func TestTwoLogoutsOfOneAccountTakeTurns(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	gate, entered := make(chan struct{}), make(chan struct{}, 1)
+	fake.mu.Lock()
+	fake.logoutGate, fake.logoutEntered = gate, entered
+	fake.mu.Unlock()
+	first := make(chan string, 1)
+	go func() {
+		_, code := h.call("logout", map[string]any{"account": accountKey})
+		first <- code
+	}()
+	<-entered
+	second := make(chan string, 1)
+	go func() {
+		_, code := h.call("logout", map[string]any{"account": accountKey})
+		second <- code
+	}()
+	time.Sleep(300 * time.Millisecond)
+	close(gate)
+	codes := []string{<-first, <-second}
+	if codes[0] != "" || codes[1] != protocol.CodeBadRequest {
+		t.Errorf("logout codes: %v", codes)
+	}
+	if h.svc.failedAt("fake", fakeAccount) != nil {
+		t.Error("the account is listed as a folder that did not open")
+	}
+	if rows := accountRows(t, h); len(rows) != 1 || rows[0]["history"] != true {
+		t.Errorf("accounts: %v", rows)
+	}
 }
 
 // A folder set aside by an earlier binary, which removed it without a join,

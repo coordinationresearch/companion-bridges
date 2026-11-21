@@ -45,6 +45,9 @@ type fakeNet struct {
 	// closeGate, when set, holds the Close of every Session in a folder that
 	// has a file named "hangs".
 	closeGate chan struct{}
+	// logoutGate, when set, holds the next Logout until it closes, after
+	// sending on logoutEntered.
+	logoutGate, logoutEntered chan struct{}
 }
 
 func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4), targets: map[string]string{}} }
@@ -168,7 +171,18 @@ func (s *fakeSess) LoginSubmit(ctx context.Context, fields map[string]string) (*
 	return nil, errors.New("no input steps")
 }
 func (s *fakeSess) LoginCancel()                     { s.net.note("cancel") }
-func (s *fakeSess) Logout(ctx context.Context) error { s.net.note("logout"); return nil }
+func (s *fakeSess) Logout(ctx context.Context) error {
+	s.net.note("logout")
+	s.net.mu.Lock()
+	gate, entered := s.net.logoutGate, s.net.logoutEntered
+	s.net.logoutGate = nil
+	s.net.mu.Unlock()
+	if gate != nil {
+		entered <- struct{}{}
+		<-gate
+	}
+	return nil
+}
 
 func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, error) {
 	s.net.note("send " + chat)

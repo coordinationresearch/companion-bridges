@@ -64,7 +64,11 @@ type Service struct {
 	failedNetworks []string
 	starting       map[string]bool // Networks with a login.start between its check and its listing
 	opening        map[string]bool // folders that openSlot is opening now
-	bg             sync.WaitGroup
+	// turns holds one lock per account ID. A sign-out, the join of a new
+	// sign-in and history.delete each hold their account's lock throughout,
+	// so none of them sees the folder half way through another.
+	turns map[string]*sync.Mutex
+	bg    sync.WaitGroup
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -112,7 +116,7 @@ func New(dataDir string, build Build, out *protocol.Writer, logw io.Writer, netw
 	}
 	s := &Service{
 		dataDir: dataDir, build: build, journal: journal, writes: writes, out: out, log: logw,
-		networks: map[string]Network{}, logins: map[string]*slot{}, starting: map[string]bool{}, opening: map[string]bool{}, stop: make(chan struct{}),
+		networks: map[string]Network{}, logins: map[string]*slot{}, starting: map[string]bool{}, opening: map[string]bool{}, turns: map[string]*sync.Mutex{}, stop: make(chan struct{}),
 	}
 	for _, n := range networks {
 		s.networks[n.Name()] = n
@@ -130,6 +134,20 @@ func (s *Service) logf(msg string) {
 }
 
 var errClosed = errors.New("the service is closed")
+
+// takeTurn waits for an account's lock and returns its release.
+func (s *Service) takeTurn(network, account string) func() {
+	id := accountID(network, account)
+	s.mu.Lock()
+	turn := s.turns[id]
+	if turn == nil {
+		turn = &sync.Mutex{}
+		s.turns[id] = turn
+	}
+	s.mu.Unlock()
+	turn.Lock()
+	return turn.Unlock
+}
 
 func (s *Service) isClosed() bool {
 	s.mu.Lock()
@@ -1268,6 +1286,9 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 		s.abandonLogin(sl)
 		return protocol.Err(protocol.CodeLoginFailed)
 	}
+	// From here to the end the account's folders do not change under a
+	// sign-out or a history.delete of the same account.
+	defer s.takeTurn(sl.network, step.Account)()
 	// A folder of this account that is not open, one that did not open at
 	// start among them, may hold history this binary cannot read. It is never
 	// joined, moved or removed: the sign-in is refused and its device signed
@@ -1495,6 +1516,13 @@ func (s *Service) logout(ctx context.Context, params json.RawMessage) (any, erro
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
+	if _, err := s.slotForAccountID(p.Account); err != nil {
+		return nil, err
+	}
+	// The account is found again once it is this request's turn: a sign-out
+	// or a sign-in that ran first may have changed its slot.
+	network, name, _ := strings.Cut(p.Account, ":")
+	defer s.takeTurn(network, name)()
 	sl, err := s.slotForAccountID(p.Account)
 	if err != nil {
 		return nil, err
@@ -1592,6 +1620,7 @@ func (s *Service) historyDelete(params json.RawMessage) (any, error) {
 	if !validAccount(account) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
+	defer s.takeTurn(p.Network, account)()
 	var dir string
 	sl := s.slotFor(p.Network, account)
 	if sl != nil {
