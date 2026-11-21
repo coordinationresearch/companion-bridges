@@ -213,6 +213,31 @@ start, before the folder opens. Then:
   `send.status` answers as before.
 - `logout` for the account answers `bad_request`.
 
+Signing in again to an account with kept history joins the two. The match is
+the Network's own account name, the one a complete sign-in step reports and
+the account's folder is named after: for WhatsApp, the account's phone number
+as the connector's login ID. Only a sign-in whose name equals the kept
+account's exactly joins it, and a sign-in to any other account is listed
+beside it and never reads it, so two accounts' history never mix. The join
+runs once the sign-in is marked complete and before the kept folder is
+removed: every Chat, message, reaction, member and name the new store lacks
+is copied in, a Chat or message the new sign-in already brought keeps its new
+row, and files fetched before are linked into the new folder. When the join
+fails the sign-in is undone, its device signed out and `login_failed`
+answered, and the kept history stays as it was. A stop between the two is
+finished at the next start, which joins the folders before it settles the
+new one. After the join `accounts` lists the account once, signed in and
+with no `history` field, and a reader reads `chats.list` afresh. bridgev2's
+own record starts new with the sign-in, so an edit, removal or reaction the
+Network sends later for a message from the kept history can be dropped when the
+bridge does not know that message.
+
+Write keys are kept by Network and account in `writes.db`, apart from every
+folder, so keeping, joining and deleting history leave them alone. A key used
+before the sign-out still answers `send.status` and never sends again after
+the account signs in again; as after any sign-out, its stored answer was
+removed.
+
 `history.delete` takes `network` and `account`, the account's name as the
 `account` field of an `accounts` row gives it, or its `id`. It removes a
 signed-out account's kept history and its folder, sends a `history.deleted`

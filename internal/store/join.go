@@ -1,0 +1,103 @@
+package store
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+)
+
+// joinSteps copy one account's kept history into its new store. Every step
+// keeps what the new store already holds, so a run of history the new
+// sign-in brought is never replaced by an older copy, and running them twice
+// adds nothing.
+var joinSteps = []string{
+	// A Chat in both keeps the new row and takes from the kept one only what
+	// the new row lacks.
+	`INSERT INTO main.chats (` + chatCols + `) SELECT ` + chatCols + ` FROM kept.chats WHERE true
+		ON CONFLICT (id) DO UPDATE SET
+			last_ts = MAX(last_ts, excluded.last_ts),
+			name = CASE WHEN name = '' THEN excluded.name ELSE name END,
+			kind = CASE WHEN kind = '' THEN excluded.kind ELSE kind END,
+			receiver = CASE WHEN receiver = '' THEN excluded.receiver ELSE receiver END`,
+	`INSERT INTO main.messages (` + msgCols + `) SELECT ` + msgCols + ` FROM kept.messages WHERE true
+		ON CONFLICT DO NOTHING`,
+	`INSERT INTO main.reactions (chat, message, part, sender, emoji, ref, from_me, ts)
+		SELECT chat, message, part, sender, emoji, ref, from_me, ts FROM kept.reactions WHERE true
+		ON CONFLICT DO NOTHING`,
+	// A Chat holds the account itself once, so the kept row for it is left out
+	// when the new store already has one under another of its IDs.
+	`INSERT INTO main.members (chat, member, is_self) SELECT k.chat, k.member, k.is_self FROM kept.members k
+		WHERE NOT (k.is_self = 1 AND EXISTS (SELECT 1 FROM main.members m WHERE m.chat = k.chat AND m.is_self = 1))
+		ON CONFLICT DO NOTHING`,
+	`INSERT INTO main.contacts (id, name) SELECT id, name FROM kept.contacts WHERE true
+		ON CONFLICT (id) DO UPDATE SET name = CASE WHEN name = '' THEN excluded.name ELSE name END`,
+}
+
+// JoinHistory copies the history in another messages.db into this one, in
+// one transaction. The caller must have made sure both are the same account's.
+func (s *Store) JoinHistory(path string) error {
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	// The kept file is brought to this layout first, so its columns match.
+	kept, err := Open(path)
+	if err != nil {
+		return err
+	}
+	if err := kept.Close(); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	// ATTACH holds for one connection only, so every step runs on this one.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS kept`, path); err != nil {
+		return err
+	}
+	defer conn.ExecContext(ctx, `DETACH DATABASE kept`)
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range joinSteps {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// JoinFiles links the files in one account folder's files/ into another's.
+// A file the new folder already holds stays as it is. The files are linked
+// and not moved, so a failure part way leaves the old folder whole; they
+// leave it when it is removed.
+func JoinFiles(from, to string) error {
+	entries, err := os.ReadDir(filepath.Join(from, "files"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	dest := filepath.Join(to, "files")
+	if err := EnsureDir(dest); err != nil {
+		return err
+	}
+	for _, e := range entries {
+		target := filepath.Join(dest, e.Name())
+		if _, err := os.Stat(target); err == nil {
+			continue
+		}
+		if !e.Type().IsRegular() {
+			continue
+		}
+		if err := os.Link(filepath.Join(from, "files", e.Name()), target); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
@@ -230,5 +231,167 @@ func TestHistoryDelete(t *testing.T) {
 		if st := h.ok("send.status", map[string]any{"account": accountKey, "key": "K"}); st["status"] != StatusDone {
 			t.Errorf("send.status after history.delete: %v", st)
 		}
+	}
+}
+
+// signInAs runs a whole sign-in for account. before runs on the new
+// sign-in's store while the sign-in waits, as history that reached it then.
+func signInAs(t *testing.T, h *harness, account string, before func(*store.Store)) {
+	t.Helper()
+	login := h.ok("login.start", map[string]any{"network": "fake", "flow": "qr"})["login"].(string)
+	sl, err := h.svc.loginSlot(login)
+	must(t, err)
+	if before != nil {
+		before(sl.st)
+	}
+	h.fake.steps <- &Step{Type: StepComplete, Account: account}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h.svc.mu.Lock()
+		n := len(h.svc.logins)
+		h.svc.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the sign-in did not complete")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func pageTexts(t *testing.T, h *harness, chat string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, item := range h.ok("messages.page", map[string]any{"chat": chat})["messages"].([]any) {
+		m := item.(map[string]any)
+		out[m["id"].(string)], _ = m["text"].(string)
+	}
+	return out
+}
+
+// keptFolders lists the folders under the fake Network that hold kept history.
+func keptFolders(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	entries, err := os.ReadDir(filepath.Join(dir, "fake"))
+	must(t, err)
+	for _, e := range entries {
+		if isKept(filepath.Join(dir, "fake", e.Name())) {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+// Signing in again to the account whose history was kept joins the two: the
+// account reads its old Chats and messages beside what the new sign-in
+// brought, which wins where both hold a message. The kept folder goes, and
+// a write key from before the sign-out still never sends twice.
+func TestSignInAgainJoinsKeptHistory(t *testing.T) {
+	h := keptHarness(t)
+	signInAs(t, h, fakeAccount, func(st *store.Store) {
+		must(t, st.EnsureChat(fakeOtherChat, "", "dm"))
+		_, err := st.InsertMessages([]store.Message{
+			{Chat: fakeOtherChat, ID: "m1", Sender: fakeOther, TS: 1000, Kind: "text", Text: "fixture one, as the new sign-in has it"},
+			{Chat: fakeOtherChat, ID: "m4", Sender: fakeOther, TS: 4000, Kind: "text", Text: "fixture four"},
+		}, false)
+		must(t, err)
+	})
+	check := func(h *harness) {
+		t.Helper()
+		rows := accountRows(t, h)
+		if len(rows) != 1 || rows[0]["id"] != accountKey || rows[0]["history"] != nil {
+			t.Fatalf("accounts: %v", rows)
+		}
+		want := map[string]string{"m1": "fixture one, as the new sign-in has it", "m2": "", "m3": "", "m4": "fixture four"}
+		if got := pageTexts(t, h, otherChatID); len(got) != len(want) || got["m1"] != want["m1"] || got["m4"] != want["m4"] {
+			t.Errorf("messages after the join: %v", got)
+		}
+		row := listed(t, h, otherChatID)
+		if row["name"] != "Fixture Person" || row["member_count"] != float64(2) || row["last_ts"] != float64(4000) {
+			t.Errorf("the joined Chat: %v", row)
+		}
+		if k := keptFolders(t, h.dir); len(k) != 0 {
+			t.Errorf("folders still marked kept: %v", k)
+		}
+		sl := h.svc.slotFor("fake", fakeAccount)
+		if _, err := os.Stat(filepath.Join(sl.dir, "files", "m2")); err != nil {
+			t.Errorf("a file fetched before the sign-out was lost: %v", err)
+		}
+		checkModes(t, h.dir)
+	}
+	check(h)
+	sends := h.fake.called("send")
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "K", "text": "fixture"}); st["status"] != StatusDone {
+		t.Errorf("a key from before the sign-out: %v", st)
+	}
+	if h.fake.called("send") != sends {
+		t.Error("a key from before the sign-out sent again")
+	}
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "K6", "text": "fixture"}); st["status"] != StatusDone || h.fake.called("send") != sends+1 {
+		t.Errorf("a new key after the join: %v", st)
+	}
+
+	h.svc.Close()
+	again := start(t, h.dir, newFake())
+	defer again.svc.Close()
+	check(again)
+}
+
+// A sign-in to another account never reads the kept history: both are
+// listed, each with its own Chats.
+func TestSignInToAnotherAccountKeepsHistoriesApart(t *testing.T) {
+	const second = "15555550111"
+	h := keptHarness(t)
+	signInAs(t, h, second, nil)
+	rows := accountRows(t, h)
+	if len(rows) != 2 {
+		t.Fatalf("accounts: %v", rows)
+	}
+	for _, row := range rows {
+		kept := row["id"] == accountKey
+		if (row["history"] == true) != kept {
+			t.Errorf("account row: %v", row)
+		}
+	}
+	if chats := h.ok("chats.list", map[string]any{"account": "fake:" + second})["chats"].([]any); len(chats) != 0 {
+		t.Errorf("the second account reads the first one's Chats: %v", chats)
+	}
+	if len(pageTexts(t, h, otherChatID)) != 3 {
+		t.Error("the kept history changed")
+	}
+	if k := keptFolders(t, h.dir); len(k) != 1 || k[0] != fakeAccount {
+		t.Errorf("kept folders: %v", k)
+	}
+}
+
+// A stop after a sign-in to the same account was marked complete and before
+// the join leaves both folders. The next start joins them.
+func TestStartJoinsKeptHistoryToAFinishedSignIn(t *testing.T) {
+	h := keptHarness(t)
+	h.svc.Close()
+	pending := markedPending(t, h.dir, "fixture")
+	st, err := store.Open(filepath.Join(pending, "messages.db"))
+	must(t, err)
+	must(t, st.EnsureChat(fakeOtherChat, "", "dm"))
+	_, err = st.InsertMessages([]store.Message{{Chat: fakeOtherChat, ID: "m4", Sender: fakeOther, TS: 4000, Kind: "text", Text: "fixture four"}}, false)
+	must(t, err)
+	must(t, st.Close())
+
+	again := start(t, h.dir, newFake())
+	defer again.svc.Close()
+	rows := accountRows(t, again)
+	if len(rows) != 1 || rows[0]["history"] != nil || rows[0]["state"] != StateConnected {
+		t.Fatalf("accounts: %v", rows)
+	}
+	if got := pageTexts(t, again, otherChatID); len(got) != 4 {
+		t.Errorf("messages after the join at start: %v", got)
+	}
+	if k := keptFolders(t, again.dir); len(k) != 0 {
+		t.Errorf("folders still marked kept: %v", k)
+	}
+	if _, err := os.Stat(filepath.Join(again.dir, "fake", fakeAccount, "files", "m2")); err != nil {
+		t.Errorf("a file fetched before the sign-out was lost: %v", err)
 	}
 }
