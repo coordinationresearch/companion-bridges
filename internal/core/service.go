@@ -1454,10 +1454,12 @@ func (s *Service) completeSignIn(sl *slot, step *Step) error {
 				s.logf("an undone sign-in could not be unmarked")
 			}
 			sl.sess.Logout(context.Background())
-			s.abandonLogin(sl)
+			// The old folders open again before the sign-in leaves the list,
+			// so a caller that sees it end finds the account listed.
 			for _, d := range dropped {
 				s.reopen(d)
 			}
+			s.abandonLogin(sl)
 			return protocol.Err(protocol.CodeLoginFailed)
 		}
 	}
