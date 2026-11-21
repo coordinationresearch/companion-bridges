@@ -180,12 +180,20 @@ this list and never a library's own text:
 | `error` | `internal` | the program reconnects by itself about every 2 minutes until it connects |
 | `error` | `stopped_by_network` | no retry: the Network refused in a way a retry cannot fix, such as another client taking the connection or a client that is out of date |
 | `error` | `temporarily_banned` | no retry: the Network has banned the account for a time. The sign-in is still good, so do not ask for a new one. The account stays in this state until the program starts again after the ban ends |
-| `error` | `folder_did_not_open` | no retry until the program starts again; the account answers `unknown_account` meanwhile |
+| `error` | `folder_did_not_open` | no retry until the program starts again; the account answers `unknown_account` meanwhile, and a sign-in to it is refused |
 
 An account name comes from the Network. A sign-in fails, with the code
 `login_failed` or a `login.step` of type `failed`, when the name is empty,
 starts with `.`, or holds `#`, `/`, a backslash or a control character. One sign-in runs per Network at a time, and a second
 `login.start` gets `login_running`.
+
+A sign-in to an account that has a folder that is not open, such as one in
+state `folder_did_not_open` or one from a newer layout, is refused: the
+program signs out the new device, and the answer is `folder_did_not_open`,
+or a `login.step` event of type `failed` carries `"code": "folder_did_not_open"`
+beside `step`. The folder is never joined, moved or removed, so a newer
+binary can still read it. Any other `login.step` of type `failed` that the
+program decided carries a `code` the same way, such as `login_failed`.
 
 ### Signing out
 

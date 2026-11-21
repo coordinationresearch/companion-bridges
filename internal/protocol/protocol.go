@@ -43,6 +43,9 @@ const (
 	CodeInternal        = "internal"
 	CodeShuttingDown    = "shutting_down"
 	CodeAccountConflict = "account_conflict"
+	// CodeFolderDidNotOpen refuses a sign-in to an account whose folder is
+	// not open, so that folder is never joined, moved or removed.
+	CodeFolderDidNotOpen = "folder_did_not_open"
 )
 
 // Error is a failure with one of the fixed codes.

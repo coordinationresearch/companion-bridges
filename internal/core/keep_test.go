@@ -108,6 +108,74 @@ func TestStartJoinsTheOlderOfTwoFinishedSignIns(t *testing.T) {
 	}
 }
 
+// newerFolder makes the fixture account's folder hold a messages.db from a
+// newer layout, with a table this binary does not know, and returns what
+// every file in the folder holds.
+func newerFolder(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	folder := filepath.Join(dir, "fake", fakeAccount)
+	seedThree(t, folder)
+	db, err := store.OpenDB(filepath.Join(folder, "messages.db"))
+	must(t, err)
+	_, err = db.Exec(`CREATE TABLE later (id TEXT); PRAGMA user_version = 99`)
+	must(t, err)
+	must(t, db.Close())
+	return folderBytes(t, folder)
+}
+
+func folderBytes(t *testing.T, folder string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, name := range folderNames(t, folder) {
+		b, err := os.ReadFile(filepath.Join(folder, name))
+		must(t, err)
+		out[name] = string(b)
+	}
+	return out
+}
+
+// A folder that did not open is never removed or changed by a sign-in. The
+// sign-in for that account is refused with folder_did_not_open, its new
+// device is signed out, and the folder stays as it was.
+func TestSignInAgainLeavesAFolderThatDidNotOpen(t *testing.T) {
+	dir, fake := signedIn(t)
+	before := newerFolder(t, dir)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	if rows := accountRows(t, h); len(rows) != 1 || rows[0]["code"] != StateCodeFolderDidNotOpen {
+		t.Fatalf("accounts: %v", rows)
+	}
+	logouts := fake.called("logout")
+	signInAs(t, h, fakeAccount, nil)
+	var refused bool
+	for _, ev := range sentEvents(t, h) {
+		if ev.Event == "login.step" && strings.Contains(string(ev.Data), `"code":"folder_did_not_open"`) && strings.Contains(string(ev.Data), `"type":"failed"`) {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Error("no login.step says the sign-in was refused with folder_did_not_open")
+	}
+	if fake.called("logout") != logouts+1 {
+		t.Error("the refused sign-in's device was not signed out")
+	}
+	after := folderBytes(t, filepath.Join(dir, "fake", fakeAccount))
+	if len(after) != len(before) {
+		t.Errorf("the folder changed: %d files, was %d", len(after), len(before))
+	}
+	for name, b := range before {
+		if after[name] != b {
+			t.Errorf("%s changed", name)
+		}
+	}
+	if names := folderNames(t, filepath.Join(dir, "fake")); len(names) != 1 {
+		t.Errorf("folders: %v", names)
+	}
+	if rows := accountRows(t, h); len(rows) != 1 || rows[0]["code"] != StateCodeFolderDidNotOpen {
+		t.Errorf("accounts after the refusal: %v", rows)
+	}
+}
+
 // A folder set aside by an earlier binary, which removed it without a join,
 // is joined to the account at the next start and then goes.
 func TestStartJoinsAFolderSetAside(t *testing.T) {

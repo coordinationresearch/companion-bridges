@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -160,37 +159,30 @@ func TestTheNewestOfTwoFinishedSignInsWins(t *testing.T) {
 }
 
 // An old folder that did not open at start has no slot. Signing in again
-// removes it all the same, and a failed move leaves one account, not two.
-func TestSignInAgainRemovesAnOldFolderThatDidNotOpen(t *testing.T) {
-	for _, moves := range []bool{true, false} {
-		dir, fake := signedIn(t)
-		old := filepath.Join(dir, "fake", fakeAccount)
-		if err := os.WriteFile(filepath.Join(old, "broken"), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		h := start(t, dir, fake)
-		if !moves {
-			renameDir = func(from, to string) error { return errors.New("the folder does not move") }
-		}
-		h.signInAgain()
-		_, err := os.Stat(old)
-		if moves && err == nil {
-			t.Errorf("the old folder that did not open is still there")
-		}
-		if dirs := slotDirs(h.svc); len(dirs) != 1 || !strings.HasPrefix(filepath.Base(dirs[0]), pendingPrefix) {
-			t.Errorf("moves=%v: slots: %v", moves, dirs)
-		}
-		h.svc.Close()
-		opened := fake.called("open")
-		h2 := start(t, dir, fake)
-		renameDir = os.Rename
-		if n := fake.called("open") - opened; n != 1 {
-			t.Errorf("moves=%v: the next start opened %d folders, want 1", moves, n)
-		}
-		accounts := h2.ok("accounts", nil)["accounts"].([]any)
-		if len(accounts) != 1 || accounts[0].(map[string]any)["state"] != StateConnected {
-			t.Errorf("moves=%v: accounts after a restart: %v", moves, accounts)
-		}
-		h2.svc.Close()
+// leaves it in place, opens nothing in its stead, and leaves no folder
+// behind, now and after a restart.
+func TestSignInAgainLeavesAnOldFolderThatDidNotOpen(t *testing.T) {
+	dir, fake := signedIn(t)
+	old := filepath.Join(dir, "fake", fakeAccount)
+	if err := os.WriteFile(filepath.Join(old, "broken"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := start(t, dir, fake)
+	h.signInAgain()
+	if _, err := os.Stat(filepath.Join(old, "bridge.db")); err != nil {
+		t.Errorf("the old folder that did not open was touched: %v", err)
+	}
+	if dirs := slotDirs(h.svc); len(dirs) != 0 {
+		t.Errorf("slots: %v", dirs)
+	}
+	h.svc.Close()
+	if names := folderNames(t, filepath.Join(dir, "fake")); len(names) != 1 || names[0] != fakeAccount {
+		t.Errorf("folders: %v", names)
+	}
+	h2 := start(t, dir, fake)
+	defer h2.svc.Close()
+	accounts := h2.ok("accounts", nil)["accounts"].([]any)
+	if len(accounts) != 1 || accounts[0].(map[string]any)["code"] != StateCodeFolderDidNotOpen {
+		t.Errorf("accounts after a restart: %v", accounts)
 	}
 }

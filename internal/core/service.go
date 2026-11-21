@@ -1263,6 +1263,16 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 		s.abandonLogin(sl)
 		return protocol.Err(protocol.CodeLoginFailed)
 	}
+	// A folder of this account that is not open, one that did not open at
+	// start among them, may hold history this binary cannot read. It is never
+	// joined, moved or removed: the sign-in is refused and its device signed
+	// out before anything is marked, and the folder stays as it was.
+	if s.folderNotOpen(sl, step.Account) {
+		s.logf("a sign-in was refused because the account's folder is not open")
+		sl.sess.Logout(context.Background())
+		s.abandonLogin(sl)
+		return protocol.Err(protocol.CodeFolderDidNotOpen)
+	}
 	// The marker comes first. Start removes a pending folder with no marker
 	// and every folder set aside, so an old folder moved aside before a
 	// marker write that then failed would take both sign-ins with it. With
@@ -1331,6 +1341,23 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 	return nil
 }
 
+// folderNotOpen reports whether account has a folder on sl's Network that
+// is not open as a slot: one listed as did not open, or the folder named
+// after the account with no slot.
+func (s *Service) folderNotOpen(sl *slot, account string) bool {
+	if s.failedAt(sl.network, account) != nil {
+		return true
+	}
+	named := filepath.Join(filepath.Dir(sl.dir), account)
+	if named == sl.dir {
+		return false
+	}
+	if _, err := os.Stat(named); err != nil {
+		return false
+	}
+	return s.slotAt(named) == nil
+}
+
 // joinInto copies the history in an account folder whose store is not open
 // into a new sign-in's store, and links its files.
 func joinInto(sl *slot, dir string) error {
@@ -1381,7 +1408,9 @@ func (s *Service) waitLogin(ctx context.Context, sl *slot) {
 			return
 		}
 		if err := s.afterStep(sl, step); err != nil {
-			sl.svc.emit(sl.network, "", "login.step", map[string]any{"login": sl.loginID, "step": Step{Type: StepFailed}})
+			// code says why the program refused a sign-in the Network had
+			// completed. It is one of the fixed answer codes.
+			sl.svc.emit(sl.network, "", "login.step", map[string]any{"login": sl.loginID, "step": Step{Type: StepFailed}, "code": protocol.CodeOf(err)})
 			return
 		}
 		sl.emit("login.step", map[string]any{"login": sl.loginID, "step": s.stepOut(sl, step)})

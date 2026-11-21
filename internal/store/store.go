@@ -102,6 +102,8 @@ ALTER TABLE chats ADD COLUMN read_ts INTEGER NOT NULL DEFAULT 0;
 `,
 }
 
+var errNewer = errors.New("messages.db was made by a newer version of the program")
+
 // migrate brings a database made by any earlier version up to this one.
 func migrate(db *sql.DB) error {
 	var version int
@@ -109,7 +111,7 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	if version > len(migrations) {
-		return errors.New("messages.db was made by a newer version of the program")
+		return errNewer
 	}
 	for ; version < len(migrations); version++ {
 		tx, err := db.Begin()
@@ -212,6 +214,15 @@ type Store struct{ db *sql.DB }
 func Open(path string) (*Store, error) {
 	db, err := OpenDB(path)
 	if err != nil {
+		return nil, err
+	}
+	// A file from a newer layout is refused before anything is written to it.
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version > len(migrations) {
+		db.Close()
+		if err == nil {
+			err = errNewer
+		}
 		return nil, err
 	}
 	if _, err := db.Exec(schema); err != nil {
