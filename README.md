@@ -44,6 +44,7 @@ mode 600, so only the Mac account that ran the program can read them:
     <dir>/lock                               held by the one process using <dir>
     <dir>/events.db                          events sent, for replay
     <dir>/writes.db                          write keys, by Network and account
+    <dir>/crash.log                          what other code wrote to stderr
     <dir>/<network>/<account>/bridge.db      the connector's sign-in and state
     <dir>/<network>/<account>/messages.db    Chats and messages
     <dir>/<network>/<account>/files/         files fetched on request
@@ -53,8 +54,8 @@ lock on `<dir>/lock` before they open anything. A second process prints one
 line to stderr, answers nothing, and exits with code 3.
 
 Exit codes: 0 after stdin closes, a `shutdown` request or a signal; 1 when the
-data folder does not open; 2 for bad arguments; 3 when another process holds
-the data folder.
+data folder does not open; 2 for bad arguments, and for a panic the program
+could not stop; 3 when another process holds the data folder.
 
 When stdin closes, or on SIGINT or SIGTERM, the program takes no more requests,
 answers the ones still running, and then closes its stores. After a signal it
@@ -69,7 +70,18 @@ the account's folder. The account's write keys stay in `writes.db`, without
 the answers they gave.
 
 stderr carries a few fixed lines and never a name, number, message text or ID.
-A panic prints one line with its type, not its value or stack.
+A panic the program stops prints one line with its type, not its value or stack.
+
+A panic on a goroutine that a library started cannot be stopped, and Go prints
+its value and stack, which can hold IDs. So once `serve` or `pair` holds the
+data folder, it points file descriptor 2 at `<dir>/crash.log`, mode 600, and
+writes its own fixed lines to a saved copy of the old descriptor. Anything
+else that writes to stderr, the Go runtime and the libraries included, lands
+in that file and not on the stream Companion reads. The file is emptied at
+start when it is over 1 MB. It can hold IDs, so keep it out of reports. Such a
+panic ends the program with exit code 2 and nothing on stderr, and the report
+is at the end of `crash.log`.
+
 `serve --debug-log <file>` writes the libraries' full logs to a mode 600 file;
 that file does hold IDs, so keep it out of reports.
 

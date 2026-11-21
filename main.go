@@ -70,7 +70,7 @@ func main() {
 		}
 	}()
 	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
+		fmt.Fprint(stderr, usage)
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -85,7 +85,7 @@ func main() {
 	case "pair":
 		os.Exit(pair(os.Args[2:]))
 	default:
-		fmt.Fprint(os.Stderr, usage)
+		fmt.Fprint(stderr, usage)
 		os.Exit(2)
 	}
 }
@@ -98,11 +98,11 @@ type options struct {
 func parse(name string, args []string) (options, bool) {
 	var o options
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(stderr)
 	fs.StringVar(&o.data, "data", "", "folder that holds sign-ins and history, outside any repository")
 	fs.StringVar(&o.debugLog, "debug-log", "", "file for the libraries' full logs, which hold IDs")
 	if err := fs.Parse(args); err != nil || o.data == "" {
-		fmt.Fprint(os.Stderr, usage)
+		fmt.Fprint(stderr, usage)
 		return o, false
 	}
 	return o, true
@@ -111,7 +111,7 @@ func parse(name string, args []string) (options, bool) {
 // networks lists every Network this build carries. A new one is added here.
 func networks(debug io.Writer) []core.Network {
 	return []core.Network{
-		&bridge.Network{Adapter: bridge.WhatsApp{Device: bridge.DeviceName(bridge.MacName())}, DebugLog: debug, CallLog: os.Stderr},
+		&bridge.Network{Adapter: bridge.WhatsApp{Device: bridge.DeviceName(bridge.MacName())}, DebugLog: debug, CallLog: stderr},
 	}
 }
 
@@ -121,7 +121,7 @@ func openDebugLog(path string) (io.Writer, func()) {
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "companion-bridges: the debug log did not open")
+		fmt.Fprintln(stderr, "companion-bridges: the debug log did not open")
 		return nil, func() {}
 	}
 	store.EnsureFile(path)
@@ -139,10 +139,10 @@ func lockData(dir string) (*store.DirLock, int) {
 	case err == nil:
 		return lock, 0
 	case errors.Is(err, store.ErrLocked):
-		fmt.Fprintln(os.Stderr, "companion-bridges: another companion-bridges is using this data folder")
+		fmt.Fprintln(stderr, "companion-bridges: another companion-bridges is using this data folder")
 		return nil, exitInUse
 	default:
-		fmt.Fprintln(os.Stderr, "companion-bridges: the data folder did not open")
+		fmt.Fprintln(stderr, "companion-bridges: the data folder did not open")
 		return nil, 1
 	}
 }
@@ -157,12 +157,13 @@ func serve(args []string) int {
 		return code
 	}
 	defer lock.Release()
+	useCrashLog(o.data)
 	debugLog, closeLog := openDebugLog(o.debugLog)
 	defer closeLog()
 	out := protocol.NewWriter(os.Stdout)
-	svc, err := core.New(o.data, buildInfo(), out, os.Stderr, networks(debugLog)...)
+	svc, err := core.New(o.data, buildInfo(), out, stderr, networks(debugLog)...)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "companion-bridges: the data folder did not open")
+		fmt.Fprintln(stderr, "companion-bridges: the data folder did not open")
 		return 1
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -170,7 +171,7 @@ func serve(args []string) int {
 	// Accounts connect in the background, so hello answers at once.
 	safe.Go("the start of accounts", func() {
 		if err := svc.Start(ctx); err != nil {
-			fmt.Fprintln(os.Stderr, "companion-bridges: accounts did not start")
+			fmt.Fprintln(stderr, "companion-bridges: accounts did not start")
 		}
 	})
 	done := make(chan struct{})
@@ -189,7 +190,7 @@ func serve(args []string) int {
 		select {
 		case <-done:
 		case <-time.After(signalWait):
-			fmt.Fprintln(os.Stderr, "companion-bridges: stopping with requests still running")
+			fmt.Fprintln(stderr, "companion-bridges: stopping with requests still running")
 		}
 	}
 	svc.Close()
@@ -286,19 +287,20 @@ func pair(args []string) int {
 		return code
 	}
 	defer lock.Release()
+	useCrashLog(o.data)
 	debugLog, closeLog := openDebugLog(o.debugLog)
 	defer closeLog()
 	view := &pairView{complete: make(chan string, 1), failed: make(chan struct{}, 1)}
-	svc, err := core.New(o.data, buildInfo(), protocol.NewWriter(view), os.Stderr, networks(debugLog)...)
+	svc, err := core.New(o.data, buildInfo(), protocol.NewWriter(view), stderr, networks(debugLog)...)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "companion-bridges: the data folder did not open")
+		fmt.Fprintln(stderr, "companion-bridges: the data folder did not open")
 		return 1
 	}
 	defer svc.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if err := svc.Start(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, "companion-bridges: accounts did not start")
+		fmt.Fprintln(stderr, "companion-bridges: accounts did not start")
 		return 1
 	}
 	res, _ := svc.Handle(ctx, "accounts", nil)
@@ -309,7 +311,7 @@ func pair(args []string) int {
 	}
 	started, err := svc.Handle(ctx, "login.start", json.RawMessage(`{"network":"whatsapp","flow":"qr"}`))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "companion-bridges: sign-in did not start ("+protocol.CodeOf(err)+")")
+		fmt.Fprintln(stderr, "companion-bridges: sign-in did not start ("+protocol.CodeOf(err)+")")
 		return 1
 	}
 	// The first code comes back in the answer, later ones as events.
