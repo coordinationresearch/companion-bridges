@@ -29,7 +29,7 @@ type Writes struct{ db *sql.DB }
 
 // OpenWrites opens or creates writes.db at path with mode 600.
 func OpenWrites(path string) (*Writes, error) {
-	db, err := OpenDB(path)
+	db, err := OpenDurableDB(path)
 	if err != nil {
 		return nil, err
 	}

@@ -33,10 +33,23 @@ func EnsureFile(path string) error {
 // OpenDB opens a SQLite file that only the owner can read. SQLite gives its
 // WAL and shared-memory files the mode of the main file.
 func OpenDB(path string) (*sql.DB, error) {
+	return openDB(path, "")
+}
+
+// OpenDurableDB opens a SQLite file whose commits survive a power cut. On
+// macOS a plain fsync leaves data in the drive's own cache, so every commit
+// and every checkpoint here asks the drive to write it out (F_FULLFSYNC).
+// It costs a few milliseconds a commit, so it is for the small store whose
+// rows must not be lost: a write key recorded as started before its send.
+func OpenDurableDB(path string) (*sql.DB, error) {
+	return openDB(path, "&_pragma=synchronous(FULL)&_pragma=fullfsync(1)&_pragma=checkpoint_fullfsync(1)")
+}
+
+func openDB(path, pragmas string) (*sql.DB, error) {
 	if err := EnsureFile(path); err != nil {
 		return nil, err
 	}
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)"}
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)" + pragmas}
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, err
