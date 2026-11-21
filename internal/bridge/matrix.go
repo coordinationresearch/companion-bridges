@@ -759,7 +759,7 @@ func (a *api) SendMessage(ctx context.Context, roomID id.RoomID, eventType event
 }
 
 func (a *api) SendState(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, content *event.Content, ts time.Time) (*mautrix.RespSendEvent, error) {
-	// A Chat's name and its members are kept. Avatars, topics and the rest are counted and dropped.
+	// A Chat's name, avatar and members are kept. Topics and the rest are counted and dropped.
 	a.m.calls.hit("SendState " + eventType.Type)
 	key, ok := portalKeyFor(roomID)
 	switch {
@@ -773,6 +773,17 @@ func (a *api) SendState(ctx context.Context, roomID id.RoomID, eventType event.T
 				a.m.sink.ChatChanged(string(key.ID), "name")
 			} else if err == nil {
 				a.m.calls.hit("name dropped: Chat not stored")
+			}
+		}
+	case eventType == event.StateRoomAvatar:
+		// The avatar is kept as the content URI the connector made, which
+		// file.get fetches. Like a name, it never makes a Chat.
+		parse(eventType, content)
+		if avatar, ok := content.Parsed.(*event.RoomAvatarEventContent); ok {
+			if stored, err := a.m.st.SetChatAvatar(string(key.ID), string(avatar.URL)); err == nil && stored {
+				a.m.sink.ChatChanged(string(key.ID), "avatar")
+			} else if err == nil {
+				a.m.calls.hit("avatar dropped: Chat not stored")
 			}
 		}
 	case eventType == event.StateMember:
@@ -809,13 +820,20 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 		kind = "dm"
 	}
 	a.m.calls.hit("CreateRoom " + kind)
-	name := req.Name
+	name, avatar := req.Name, ""
 	for _, st := range req.InitialState {
-		if st == nil || st.Type != event.StateRoomName {
+		if st == nil {
 			continue
 		}
-		if parsed, ok := st.Content.Parsed.(*event.RoomNameEventContent); ok && parsed.Name != "" {
-			name = parsed.Name
+		switch parsed := st.Content.Parsed.(type) {
+		case *event.RoomNameEventContent:
+			if st.Type == event.StateRoomName && parsed.Name != "" {
+				name = parsed.Name
+			}
+		case *event.RoomAvatarEventContent:
+			if st.Type == event.StateRoomAvatar {
+				avatar = string(parsed.URL)
+			}
 		}
 	}
 	chat := string(key.ID)
@@ -824,6 +842,9 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 	}
 	if name != "" {
 		a.m.st.SetChatName(chat, name)
+	}
+	if avatar != "" {
+		a.m.st.SetChatAvatar(chat, avatar)
 	}
 	// bridgev2 hands over a new Chat's whole member list with the room.
 	initial := req.BeeperInitialMembers
@@ -869,6 +890,8 @@ func (a *api) MarkRead(ctx context.Context, roomID id.RoomID, eventID id.EventID
 	unread := 0
 	if target, _ := a.m.st.MessageByRef(string(eventID)); target != nil && target.Chat == chat {
 		unread, _ = a.m.st.UnreadAfter(chat, target.TS)
+		// How far the account has read, from this device or another of its own.
+		a.m.st.SetChatRead(chat, target.ID, target.TS)
 	}
 	a.m.st.SetChatUnread(chat, unread)
 	a.m.sink.ChatChanged(chat, "read")

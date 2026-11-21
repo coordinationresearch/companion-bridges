@@ -281,6 +281,23 @@ These fields are all optional additions to protocol 2.
 
 - `member_count`, on `chats.list` and `chats.get`, counts the Chat's stored
   members.
+- `member_names`, on both, is up to 4 display names of members other than the
+  account, so a group row reads without `chats.get`. The account itself is
+  left out, and so is a member the Network gave no name: a name is never made
+  from an ID. Members come in the order `members` lists them, by ID. Absent
+  when no other member has a name.
+- `avatar`, on both, names the Chat's picture when the Network gave one. It
+  is opaque and changes when the picture does. `file.get` with `chat` and
+  `avatar` fetches it from the Network to a local file and answers `path`,
+  `mime` (read from the file's first bytes) and `size`; an `avatar` the Chat
+  no longer has answers `no_file`. The Network's own link never leaves the
+  program. For WhatsApp a one-to-one Chat's picture is the other person's.
+  A new picture sends `chat.changed` with the reason `avatar`.
+- `read_up_to`, on both, is the newest message the account has read in the
+  Chat, as `{"id": ..., "ts": ...}`: the message's ID and its time. It moves
+  when the account reads on another of its devices, which bridgev2 reports
+  as the Owner's own read receipt, and on `markRead`. It never moves back to
+  an older message. Absent until a read is known.
 - `members`, on `chats.get` only, lists them. Each has `id` (the Network's user
   ID), `name` when the Network gave one, `is_self` and `handle`. The account is
   one member, whichever of its IDs the Network used. A member change sends
@@ -296,8 +313,8 @@ These fields are all optional additions to protocol 2.
   other member's display name. `none`: nothing names the Chat, and `name` is
   empty. The program never makes a name from an ID.
 
-Members are stored only for a Chat the program holds. A member change or a
-new Chat name the Network reports for a Chat that was deleted, or never made,
+Members are stored only for a Chat the program holds. A member change, a
+new Chat name or a new picture the Network reports for a Chat that was deleted, or never made,
 is dropped: it makes no Chat and sends no event. Deleting a Chat deletes its
 members.
 
@@ -375,5 +392,11 @@ The tests run on a fake Network and never touch the internet.
 a newer layout. Binaries from before commit c4fa4f7 have no such check and
 open any folder. So a change to the layout must either keep those old
 binaries' writes working on the new layout, or add a refusal that they obey.
+
+Layout 2 adds three columns to `chats`: `avatar`, `read_id` and `read_ts`,
+each with a default. A folder from 74985f1 or 1ea3add (layout 0) or 44f9be3
+(layout 1) opens and keeps everything. Binaries from before c4fa4f7 name
+every column they write, so their writes still work on layout 2; binaries
+from c4fa4f7 on, 44f9be3 among them, refuse a layout 2 file.
 
 `go.mod` pins the connector and mautrix-go to exact commits.

@@ -3,12 +3,14 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -745,11 +747,31 @@ type chatOut struct {
 	OwnChat bool `json:"own_chat"`
 	// NameSource says where name came from, so an empty name is never
 	// mistaken for a name that has not loaded.
-	NameSource  string   `json:"name_source"`
-	MemberCount int      `json:"member_count"`
-	Last        *lastOut `json:"last,omitempty"`
+	NameSource  string `json:"name_source"`
+	MemberCount int    `json:"member_count"`
+	// MemberNames is up to four names of members other than the account, so
+	// a group row reads without chats.get.
+	MemberNames []string `json:"member_names,omitempty"`
+	// Avatar names the Chat's picture for file.get. It changes when the
+	// picture does.
+	Avatar   string   `json:"avatar,omitempty"`
+	ReadUpTo *readOut `json:"read_up_to,omitempty"`
+	Last     *lastOut `json:"last,omitempty"`
 	// Members is set by chats.get only.
 	Members []memberOut `json:"members,omitempty"`
+}
+
+// readOut is the newest message the account has read in a Chat, on any of
+// its devices, and that message's time.
+type readOut struct {
+	ID string `json:"id"`
+	TS int64  `json:"ts"`
+}
+
+// avatarName is the opaque name chats.list gives a Chat's avatar URI.
+func avatarName(uri string) string {
+	sum := sha256.Sum256([]byte(uri))
+	return "a" + hex.EncodeToString(sum[:16])
 }
 
 // lastOut is a Chat's newest stored message, as a Chat row shows it.
@@ -813,6 +835,13 @@ func (sl *slot) chatOut(c store.Chat) chatOut {
 	account := sl.accountName()
 	out := chatOut{ID: chatID(sl.network, account, c.ID), Account: accountID(sl.network, account), Chat: c, OwnChat: sl.sess != nil && sl.sess.IsOwnChat(c.ID)}
 	out.MemberCount, _ = sl.st.MemberCount(c.ID)
+	out.MemberNames, _ = sl.st.MemberNames(c.ID, 4)
+	if c.Avatar != "" {
+		out.Avatar = avatarName(c.Avatar)
+	}
+	if c.ReadID != "" {
+		out.ReadUpTo = &readOut{ID: c.ReadID, TS: c.ReadTS}
+	}
 	out.Name, out.NameSource = sl.chatName(c)
 	// The newest message is read when the answer is made, so it is right
 	// after an edit, a removal and a run of history without any bookkeeping.
@@ -1853,19 +1882,25 @@ func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, er
 			return nil, err
 		}
 		sl.st.SetChatUnread(chat, 0)
+		if latest != nil {
+			sl.st.SetChatRead(chat, latest.ID, latest.TS)
+		}
 		sl.ChatChanged(chat, "read")
 		return map[string]any{}, nil
 	})
 }
 
 func (s *Service) fileGet(ctx context.Context, params json.RawMessage) (any, error) {
-	var p struct{ Chat, ID, Part string }
+	var p struct{ Chat, ID, Part, Avatar string }
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
 	sl, chat, err := s.slotForChat(p.Chat)
 	if err != nil {
 		return nil, err
+	}
+	if p.Avatar != "" {
+		return s.avatarGet(ctx, sl, chat, p.Avatar)
 	}
 	m, err := sl.st.GetMessage(chat, p.ID, p.Part)
 	if err != nil {
@@ -1894,6 +1929,45 @@ func (s *Service) fileGet(ctx context.Context, params json.RawMessage) (any, err
 		return nil, err
 	}
 	return map[string]any{"path": path, "name": m.File.Name, "mime": m.File.Mime, "size": info.Size()}, nil
+}
+
+// avatarGet fetches a Chat's avatar to a local file. name is the avatar
+// chats.list gave, and a name the Chat no longer has answers no_file, so a
+// caller never shows a picture the Chat has replaced.
+func (s *Service) avatarGet(ctx context.Context, sl *slot, chat, name string) (any, error) {
+	c, err := sl.st.GetChat(chat)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil {
+		return nil, protocol.Err(protocol.CodeUnknownChat)
+	}
+	if c.Avatar == "" || avatarName(c.Avatar) != name {
+		return nil, protocol.Err(protocol.CodeNoFile)
+	}
+	dir := filepath.Join(sl.dir, "files")
+	if err := store.EnsureDir(dir); err != nil {
+		return nil, err
+	}
+	path, err := sl.sess.File(ctx, store.Message{Chat: chat, File: &store.File{URI: c.Avatar}}, dir)
+	if errors.Is(err, ErrSignedOut) {
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
+	}
+	if err != nil {
+		return nil, protocol.Err(protocol.CodeNetworkError)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(f, head)
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"path": path, "mime": http.DetectContentType(head[:n]), "size": info.Size()}, nil
 }
 
 func (s *Service) eventsSince(params json.RawMessage) (any, error) {

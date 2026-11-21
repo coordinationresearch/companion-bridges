@@ -18,7 +18,10 @@ var joinSteps = []string{
 			last_ts = MAX(last_ts, excluded.last_ts),
 			name = CASE WHEN name = '' THEN excluded.name ELSE name END,
 			kind = CASE WHEN kind = '' THEN excluded.kind ELSE kind END,
-			receiver = CASE WHEN receiver = '' THEN excluded.receiver ELSE receiver END`,
+			receiver = CASE WHEN receiver = '' THEN excluded.receiver ELSE receiver END,
+			avatar = CASE WHEN avatar = '' THEN excluded.avatar ELSE avatar END,
+			read_id = CASE WHEN excluded.read_ts > read_ts THEN excluded.read_id ELSE read_id END,
+			read_ts = MAX(read_ts, excluded.read_ts)`,
 	`INSERT INTO main.messages (` + msgCols + `) SELECT ` + msgCols + ` FROM kept.messages WHERE true
 		ON CONFLICT DO NOTHING`,
 	`INSERT INTO main.reactions (chat, message, part, sender, emoji, ref, from_me, ts)

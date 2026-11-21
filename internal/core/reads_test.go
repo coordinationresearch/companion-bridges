@@ -2,8 +2,10 @@ package core
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
@@ -268,5 +270,56 @@ func TestStartIsOnlyWhatTheNetworkSaid(t *testing.T) {
 	}
 	if res := page(map[string]any{}); res["start"] != true {
 		t.Errorf("the whole Chat in one page: start %v", res["start"])
+	}
+}
+
+// A Chat row reads up to four other members' names, an avatar file.get
+// fetches, and how far the account has read.
+func TestChatRowNamesAvatarAndReadMark(t *testing.T) {
+	h, st := readsHarness(t)
+	must(t, st.EnsureChat(fakeGroup, "", "group"))
+	_, err := st.SetMembers(fakeGroup, []store.Member{{ID: fakeOther}, {ID: fakeHidden}, {ID: fakeThird}, {ID: fakeAccount, Self: true}})
+	must(t, err)
+	must(t, st.SetContact(fakeOther, "Fixture Person"))
+	must(t, st.SetContact(fakeThird, "Fixture Third"))
+	must(t, st.SetContact(fakeAccount, "Fixture Self"))
+
+	row := listed(t, h, groupID)
+	if names, _ := json.Marshal(row["member_names"]); string(names) != `["Fixture Person","Fixture Third"]` {
+		t.Errorf("member_names: %s", names)
+	}
+	if row["avatar"] != nil || row["read_up_to"] != nil {
+		t.Errorf("a Chat with no avatar and no read mark: %v", row)
+	}
+	if _, code := h.call("file.get", map[string]any{"chat": groupID, "avatar": "a00"}); code != protocol.CodeNoFile {
+		t.Errorf("file.get of an avatar the Chat does not have: %q", code)
+	}
+
+	_, err = st.SetChatAvatar(fakeGroup, "fixture:avatar-1")
+	must(t, err)
+	name, _ := listed(t, h, groupID)["avatar"].(string)
+	if name == "" || strings.Contains(name, "fixture") {
+		t.Fatalf("avatar: %q", name)
+	}
+	f := h.ok("file.get", map[string]any{"chat": groupID, "avatar": name})
+	if f["mime"] != "image/png" || f["size"] != float64(len("\x89PNG\r\n\x1a\nfixture")) {
+		t.Errorf("file.get of the avatar: %v", f)
+	}
+	_, err = st.SetChatAvatar(fakeGroup, "fixture:avatar-2")
+	must(t, err)
+	if again := listed(t, h, groupID)["avatar"]; again == name {
+		t.Error("a new avatar kept the old name")
+	}
+	if _, code := h.call("file.get", map[string]any{"chat": groupID, "avatar": name}); code != protocol.CodeNoFile {
+		t.Errorf("file.get of a replaced avatar: %q", code)
+	}
+
+	// markRead in the own Chat moves the mark to the newest message.
+	must(t, st.EnsureChat(fakeOwnChat, "", "dm"))
+	_, err = st.InsertMessages([]store.Message{{Chat: fakeOwnChat, ID: "m1", Sender: fakeAccount, FromMe: true, TS: 1000, Kind: "text", Text: "fixture", Ref: "$1"}}, false)
+	must(t, err)
+	h.ok("markRead", map[string]any{"chat": ownChatID, "key": "R1"})
+	if mark, _ := json.Marshal(listed(t, h, ownChatID)["read_up_to"]); string(mark) != `{"id":"m1","ts":1000}` {
+		t.Errorf("read_up_to: %s", mark)
 	}
 }

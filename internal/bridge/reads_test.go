@@ -434,6 +434,61 @@ func TestRoomNameNeverMakesAChat(t *testing.T) {
 	late() // a Chat that was deleted
 }
 
+// A Chat keeps the avatar bridgev2 gives with the room and later, never for
+// a Chat that is not stored, and how far the Owner read on any device.
+func TestStandInKeepsAvatarAndReadMark(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	key := networkid.PortalKey{ID: fixtureGroup}
+	room := m.GenerateDeterministicRoomID(key)
+	bot := m.BotIntent()
+	first, second := m.FormatGhostMXID(fixtureOther), id.ContentURIString("mxc://"+serverName+"/00bb")
+	avatar := func(uri id.ContentURIString) {
+		t.Helper()
+		if _, err := bot.SendState(ctx, room, event.StateRoomAvatar, "", &event.Content{Parsed: &event.RoomAvatarEventContent{URL: uri}}, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	avatar(second)
+	if c, _ := m.st.GetChat(fixtureGroup); c != nil || sink.count("chat avatar") != 0 {
+		t.Fatalf("an avatar made a Chat: %+v", c)
+	}
+	if _, err := bot.CreateRoom(ctx, &mautrix.ReqCreateRoom{
+		BeeperLocalRoomID: room,
+		InitialState: []*event.Event{{Type: event.StateRoomAvatar, Content: event.Content{
+			Parsed: &event.RoomAvatarEventContent{URL: "mxc://" + serverName + "/00aa"},
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := m.st.GetChat(fixtureGroup); c == nil || c.Avatar != "mxc://"+serverName+"/00aa" {
+		t.Fatalf("the avatar with the room: %+v", c)
+	}
+	avatar(second)
+	if c, _ := m.st.GetChat(fixtureGroup); c.Avatar != string(second) || sink.count("chat avatar") != 1 {
+		t.Fatalf("the new avatar: %+v, %d events", c, sink.count("chat avatar"))
+	}
+
+	evt, extra := textEvent(m, first, "m1", "fixture", 1000)
+	if _, err := m.GhostIntent(fixtureOther).SendMessage(ctx, room, evt.Type, &evt.Content, extra); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := m.st.GetMessage(fixtureGroup, "m1", "")
+	owner, _, _ := m.NewUserIntent(ctx, ownerMXID, "")
+	if err := m.GhostIntent(fixtureOther).MarkRead(ctx, room, id.EventID(stored.Ref), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := m.st.GetChat(fixtureGroup); c.ReadID != "" {
+		t.Fatalf("someone else's receipt moved the read mark: %+v", c)
+	}
+	if err := owner.MarkRead(ctx, room, id.EventID(stored.Ref), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := m.st.GetChat(fixtureGroup); c.ReadID != "m1" || c.ReadTS != 1000 {
+		t.Fatalf("the Owner's read mark: %+v", c)
+	}
+}
+
 // saidAdapter answers what the Network said about a Chat's history.
 type saidAdapter struct {
 	Adapter

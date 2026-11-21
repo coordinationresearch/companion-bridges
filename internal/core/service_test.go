@@ -189,8 +189,17 @@ func (s *fakeSess) Handle(user string) Handle {
 	}
 	return Handle{Kind: HandlePhone, Value: "+" + user}
 }
+
+// The fake Network holds a file for every URI that starts "fixture:".
 func (s *fakeSess) File(ctx context.Context, m store.Message, dir string) (string, error) {
-	return "", errors.New("no files")
+	if m.File == nil || !strings.HasPrefix(m.File.URI, "fixture:") {
+		return "", errors.New("no files")
+	}
+	path := filepath.Join(dir, "fetched")
+	if err := os.WriteFile(path, []byte("\x89PNG\r\n\x1a\nfixture"), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 func (s *fakeSess) Close() {
 	s.net.note("close")

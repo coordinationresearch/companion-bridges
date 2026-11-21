@@ -91,6 +91,15 @@ INSERT INTO reactions (chat, message, sender, emoji, ref, from_me, ts)
 DROP TABLE reactions_before_parts;
 CREATE INDEX reactions_ref ON reactions (ref);
 `,
+	// 2: a Chat's avatar, as the content URI the Network gave, and how far the
+	// account has read it, from any of its devices. Added columns with
+	// defaults keep the writes of binaries from before c4fa4f7 working, since
+	// they name every column they write, and later binaries refuse the file.
+	`
+ALTER TABLE chats ADD COLUMN avatar TEXT NOT NULL DEFAULT '';
+ALTER TABLE chats ADD COLUMN read_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE chats ADD COLUMN read_ts INTEGER NOT NULL DEFAULT 0;
+`,
 }
 
 // migrate brings a database made by any earlier version up to this one.
@@ -132,6 +141,13 @@ type Chat struct {
 	LastTS     int64  `json:"last_ts"`
 	MutedUntil int64  `json:"muted_until,omitempty"`
 	Tag        string `json:"tag,omitempty"`
+	// Avatar is the Chat's picture as the Network's content URI. It never
+	// leaves the program: file.get fetches it.
+	Avatar string `json:"-"`
+	// ReadID and ReadTS are the newest message the account has read, on any
+	// of its devices, and that message's time.
+	ReadID string `json:"-"`
+	ReadTS int64  `json:"-"`
 }
 
 // File describes a message's attachment. URI is the program's own pointer
@@ -247,6 +263,20 @@ func (s *Store) RenameChat(id, name string) (bool, error) {
 	return changed(s.db.Exec(`UPDATE chats SET name = ? WHERE id = ?`, name, id))
 }
 
+// SetChatAvatar records a stored Chat's picture and reports whether the
+// Chat is stored. It never makes a Chat.
+func (s *Store) SetChatAvatar(id, uri string) (bool, error) {
+	return changed(s.db.Exec(`UPDATE chats SET avatar = ? WHERE id = ?`, uri, id))
+}
+
+// SetChatRead records that the account has read a Chat up to a message. A
+// mark older than the one stored is ignored, so a late receipt never moves
+// it back. It reports whether the mark moved.
+func (s *Store) SetChatRead(id, message string, ts int64) (bool, error) {
+	return changed(s.db.Exec(`UPDATE chats SET read_id = ?, read_ts = ? WHERE id = ? AND read_ts <= ? AND NOT (read_id = ? AND read_ts = ?)`,
+		message, ts, id, ts, message, ts))
+}
+
 // SetChatUnread sets a Chat's unread count.
 func (s *Store) SetChatUnread(id string, unread int) error {
 	_, err := s.db.Exec(`UPDATE chats SET unread = ? WHERE id = ?`, unread, id)
@@ -282,11 +312,11 @@ func (s *Store) DeleteChat(id string) error {
 	return tx.Commit()
 }
 
-const chatCols = `id, receiver, name, kind, unread, last_ts, muted_until, tag`
+const chatCols = `id, receiver, name, kind, unread, last_ts, muted_until, tag, avatar, read_id, read_ts`
 
 func scanChat(row interface{ Scan(...any) error }) (*Chat, error) {
 	var c Chat
-	err := row.Scan(&c.ID, &c.Receiver, &c.Name, &c.Kind, &c.Unread, &c.LastTS, &c.MutedUntil, &c.Tag)
+	err := row.Scan(&c.ID, &c.Receiver, &c.Name, &c.Kind, &c.Unread, &c.LastTS, &c.MutedUntil, &c.Tag, &c.Avatar, &c.ReadID, &c.ReadTS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -594,6 +624,27 @@ func (s *Store) Members(chat string) ([]Member, error) {
 		}
 		m.Self = self != 0
 		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// MemberNames returns up to limit names of a Chat's members other than the
+// account itself, in the order Members lists them. A member with no name is
+// left out: a name is never made from an ID.
+func (s *Store) MemberNames(chat string, limit int) ([]string, error) {
+	rows, err := s.db.Query(`SELECT c.name FROM members m JOIN contacts c ON c.id = m.member
+		WHERE m.chat = ? AND m.is_self = 0 AND c.name != '' ORDER BY m.member LIMIT ?`, chat, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
 	}
 	return out, rows.Err()
 }
