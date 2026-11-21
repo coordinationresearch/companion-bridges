@@ -44,9 +44,12 @@ type Service struct {
 	out      *protocol.Writer
 	log      io.Writer
 
-	mu     sync.Mutex
-	slots  []*slot
-	logins map[string]*slot
+	mu        sync.Mutex
+	slots     []*slot
+	logins    map[string]*slot
+	closed    bool
+	startDone chan struct{} // closes when Start returns; nil before Start
+	bg        sync.WaitGroup
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -103,8 +106,31 @@ func (s *Service) logf(msg string) {
 	}
 }
 
-// Start opens every account folder under the data folder.
+var errClosed = errors.New("the service is closed")
+
+func (s *Service) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// Start opens every account folder under the data folder. It may run in
+// the background: Close waits for it, and it opens no more folders once
+// Close has begun.
 func (s *Service) Start(ctx context.Context) error {
+	s.mu.Lock()
+	if s.closed || s.startDone != nil {
+		s.mu.Unlock()
+		return errClosed
+	}
+	done := make(chan struct{})
+	s.startDone = done
+	s.mu.Unlock()
+	defer close(done)
+	return s.openFolders(ctx)
+}
+
+func (s *Service) openFolders(ctx context.Context) error {
 	for _, name := range s.order {
 		base := filepath.Join(s.dataDir, name)
 		if err := store.EnsureDir(base); err != nil {
@@ -117,6 +143,9 @@ func (s *Service) Start(ctx context.Context) error {
 		for _, e := range entries {
 			if !e.IsDir() {
 				continue
+			}
+			if s.isClosed() {
+				return nil
 			}
 			folder := e.Name()
 			if strings.HasPrefix(folder, asidePrefix) {
@@ -210,6 +239,12 @@ func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, err
 	}
 	sl.mu.Unlock()
 	s.mu.Lock()
+	if s.closed {
+		// Close has taken its list of slots, so this one closes here.
+		s.mu.Unlock()
+		sl.close()
+		return nil, errClosed
+	}
 	s.slots = append(s.slots, sl)
 	s.mu.Unlock()
 	return sl, nil
@@ -248,8 +283,17 @@ func (s *Service) dropSlot(sl *slot) {
 	sl.close()
 }
 
-// Close stops every Session.
+// Close stops every Session. It first waits for a Start that is still
+// opening folders, so no Session opens after its store has closed, and it
+// ends only when the sign-ins it was waiting on have let go.
 func (s *Service) Close() {
+	s.mu.Lock()
+	s.closed = true
+	started := s.startDone
+	s.mu.Unlock()
+	if started != nil {
+		<-started
+	}
 	s.mu.Lock()
 	slots := append([]*slot(nil), s.slots...)
 	s.slots = nil
@@ -257,8 +301,18 @@ func (s *Service) Close() {
 	for _, sl := range slots {
 		sl.close()
 	}
+	s.bg.Wait()
 	s.writes.Close()
 	s.journal.Close()
+}
+
+// background runs fn on its own goroutine, which Close waits for.
+func (s *Service) background(fn func()) {
+	s.bg.Add(1)
+	go func() {
+		defer s.bg.Done()
+		fn()
+	}()
 }
 
 // Stopped closes when shutdown was asked for.
@@ -589,7 +643,7 @@ func (s *Service) loginStart(ctx context.Context, params json.RawMessage) (any, 
 		return nil, err
 	}
 	if step.Waits {
-		go s.waitLogin(loginCtx, sl)
+		s.background(func() { s.waitLogin(loginCtx, sl) })
 	}
 	return map[string]any{"login": loginID, "step": s.stepOut(sl, step)}, nil
 }
@@ -708,7 +762,7 @@ func (s *Service) loginSubmit(ctx context.Context, params json.RawMessage) (any,
 		loginCtx, cancel := context.WithCancel(context.Background())
 		sl.loginCancel = cancel
 		sl.mu.Unlock()
-		go s.waitLogin(loginCtx, sl)
+		s.background(func() { s.waitLogin(loginCtx, sl) })
 	}
 	return map[string]any{"login": p.Login, "step": s.stepOut(sl, step)}, nil
 }

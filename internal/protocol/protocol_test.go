@@ -7,9 +7,14 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
-type echo struct{ stop chan struct{} }
+type echo struct {
+	stop    chan struct{}
+	entered chan struct{}
+	release chan struct{}
+}
 
 func (e *echo) Stopped() <-chan struct{} { return e.stop }
 
@@ -19,6 +24,10 @@ func (e *echo) Handle(ctx context.Context, method string, params json.RawMessage
 		return map[string]any{"params": params}, nil
 	case "nothing":
 		return nil, nil
+	case "slow":
+		close(e.entered)
+		<-e.release
+		return map[string]any{"finished": true}, nil
 	case "boom":
 		panic("boom")
 	case "stop":
@@ -110,5 +119,38 @@ func TestServeEndsWhenInputClosesOrHandlerStops(t *testing.T) {
 	pw.Write([]byte(`{"id":1,"method":"stop"}` + "\n"))
 	if err := <-done; err != nil {
 		t.Fatalf("serve: %v", err)
+	}
+}
+
+// A signal ends ctx. Serve then takes no more requests, and returns only
+// after the request that was running has been answered.
+func TestServeWaitsForRunningRequestsWhenContextEnds(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := &echo{stop: make(chan struct{}), entered: make(chan struct{}), release: make(chan struct{})}
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, pr, NewWriter(&out), h) }()
+	pw.Write([]byte(`{"id":1,"method":"slow"}` + "\n"))
+	<-h.entered
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("Serve returned while a request was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(h.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve never returned after ctx ended")
+	}
+	if !strings.Contains(out.String(), `"finished":true`) {
+		t.Errorf("the running request was not answered: %q", out.String())
 	}
 }

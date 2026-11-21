@@ -175,10 +175,21 @@ func serve(args []string) int {
 	select {
 	case <-done:
 	case <-ctx.Done():
+		// A signal: Serve takes no more requests and returns once those
+		// running are answered, so no store closes under a write. A request
+		// stuck on the Network does not hold the exit past the wait.
+		select {
+		case <-done:
+		case <-time.After(signalWait):
+			fmt.Fprintln(os.Stderr, "companion-bridges: stopping with requests still running")
+		}
 	}
 	svc.Close()
 	return 0
 }
+
+// signalWait is how long a SIGINT or SIGTERM waits for running requests.
+const signalWait = 15 * time.Second
 
 // pairView reads the events the service writes and shows them to a person.
 type pairView struct {

@@ -81,6 +81,9 @@ type Session struct {
 
 const callLogEvery = 30 * time.Second
 
+// stopTimeout is how long Close waits for the Network to disconnect.
+const stopTimeout = 10 * time.Second
+
 // logCalls writes the stand-in's counts while the Session runs, and once
 // more when it closes.
 func (s *Session) logCalls() {
@@ -385,7 +388,8 @@ func (s *Session) Close() {
 	}
 	s.closed = true
 	s.mu.Unlock()
-	s.br.Stop()
+	// A disconnect that hangs must not hold the program's exit.
+	s.br.StopWithTimeout(stopTimeout)
 	if s.stopLog != nil {
 		close(s.stopLog)
 		<-s.logEnded

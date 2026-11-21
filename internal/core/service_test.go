@@ -31,6 +31,8 @@ type fakeNet struct {
 	sendErr  error
 	panicNow bool
 	steps    chan *Step
+	// openGate, when set, holds every Open until it closes.
+	openGate chan struct{}
 }
 
 func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4)} }
@@ -66,6 +68,10 @@ type fakeSess struct {
 
 // The fake keeps its sign-in in one file, as a real Network keeps bridge.db.
 func (f *fakeNet) Open(ctx context.Context, dir string, st *store.Store, sink Sink) (Session, error) {
+	f.note("open")
+	if f.openGate != nil {
+		<-f.openGate
+	}
 	s := &fakeSess{net: f, dir: dir, st: st, sink: sink}
 	if b, err := os.ReadFile(filepath.Join(dir, "bridge.db")); err == nil {
 		s.account = strings.TrimSpace(string(b))
@@ -134,7 +140,7 @@ func (s *fakeSess) FetchOlder(ctx context.Context, chat string) error { return n
 func (s *fakeSess) File(ctx context.Context, m store.Message, dir string) (string, error) {
 	return "", errors.New("no files")
 }
-func (s *fakeSess) Close() {}
+func (s *fakeSess) Close() { s.net.note("close") }
 
 // ---------- helpers ----------
 
@@ -244,7 +250,7 @@ func TestWritesGoOnlyToTheOwnChat(t *testing.T) {
 	if _, code := h.call("send", map[string]any{"chat": otherChatID, "key": "k4", "file": map[string]any{"path": "/dev/null"}}); code != protocol.CodeNotOwnChat {
 		t.Errorf("file to another Chat: got %q", code)
 	}
-	if n := len(fake.calls); n != 0 {
+	if n := fake.called("send") + fake.called("react") + fake.called("read"); n != 0 {
 		t.Fatalf("the Network was called %d times for refused writes: %v", n, fake.calls)
 	}
 	for _, key := range []string{"k1", "k2", "k3", "k4"} {
@@ -332,7 +338,7 @@ func TestWriteKeySurvivesACrash(t *testing.T) {
 	if st := h2.ok("send", map[string]any{"chat": ownChatID, "key": "crash", "text": "did this go?"}); st["status"] != StatusUnsure {
 		t.Fatalf("retry after the crash: %v", st)
 	}
-	if n := len(fake2.calls); n != 0 {
+	if n := fake2.called("send"); n != 0 {
 		t.Fatalf("the retry reached the Network: %v", fake2.calls)
 	}
 	// A finished key reads as done after a restart too.
@@ -628,6 +634,52 @@ func TestStartRemovesFoldersSetAside(t *testing.T) {
 	}
 	if accounts := h.ok("accounts", nil)["accounts"].([]any); len(accounts) != 1 {
 		t.Errorf("accounts: %v", accounts)
+	}
+}
+
+// serve starts accounts in the background. A Close that comes while a
+// folder is still opening waits for it, then closes the Session it opened.
+func TestCloseWaitsForTheBackgroundStart(t *testing.T) {
+	dir, fake := signedIn(t)
+	fake.openGate = make(chan struct{})
+	svc, err := New(dir, Build{}, nil, nil, fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 1)
+	go func() { started <- svc.Start(context.Background()) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for fake.called("open") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("Start never opened the folder")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	closed := make(chan struct{})
+	go func() { svc.Close(); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a folder was still opening")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(fake.openGate)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close never returned")
+	}
+	if err := <-started; err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if opened, shut := fake.called("open"), fake.called("close"); opened != 1 || shut != 1 {
+		t.Errorf("opened %d Sessions and closed %d", opened, shut)
+	}
+	// A sign-in asked for after Close opens nothing.
+	if _, err := svc.Handle(context.Background(), "login.start", json.RawMessage(`{"network":"fake"}`)); err == nil {
+		t.Error("a sign-in started on a closed service")
+	}
+	if opened, shut := fake.called("open"), fake.called("close"); opened != shut {
+		t.Errorf("after Close: opened %d Sessions and closed %d", opened, shut)
 	}
 }
 

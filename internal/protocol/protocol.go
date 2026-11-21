@@ -122,11 +122,12 @@ func validID(id json.RawMessage) bool {
 
 var null = json.RawMessage("null")
 
-// Serve reads requests from in until it closes or the handler stops, and
-// writes one answer per request. Requests run side by side, so answers can
-// come back out of order; the id pairs them.
-func Serve(ctx context.Context, in io.Reader, out *Writer, h Handler) error {
-	ctx, cancel := context.WithCancel(ctx)
+// Serve reads requests from in until it closes, the handler stops or ctx
+// ends, and writes one answer per request. Requests run side by side, so
+// answers can come back out of order; the id pairs them. However it ends,
+// Serve returns only after every request it started has been answered.
+func Serve(parent context.Context, in io.Reader, out *Writer, h Handler) error {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	lines := make(chan []byte)
 	readErr := make(chan error, 1)
@@ -155,6 +156,8 @@ func Serve(ctx context.Context, in io.Reader, out *Writer, h Handler) error {
 	for {
 		select {
 		case <-h.Stopped():
+			return nil
+		case <-parent.Done():
 			return nil
 		case err := <-readErr:
 			return err
