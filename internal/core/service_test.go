@@ -137,6 +137,9 @@ func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, 
 	if s.net.sendErr != nil {
 		return nil, s.net.sendErr
 	}
+	if s.net.failStore {
+		s.st.Close() // every later call to the store fails
+	}
 	return &Sent{ID: chat + ":" + fakeAccount + ":3EB0FAKE", Ref: "$ref-1", Sender: fakeAccount, TS: time.Now().UnixMilli()}, nil
 }
 
@@ -302,6 +305,30 @@ func TestOneKeySendsOnce(t *testing.T) {
 	page := h.ok("messages.page", map[string]any{"chat": ownChatID})["messages"].([]any)
 	if len(page) != 1 || page[0].(map[string]any)["text"] != "once" || page[0].(map[string]any)["from_me"] != true {
 		t.Errorf("own send was not stored once: %v", page)
+	}
+}
+
+// A send the Network took is done even when its row could not be written.
+// The answer says so with stored: false, on the first call and on every
+// later call with the same key, and the key still never sends again.
+func TestSendThatCouldNotBeStoredSaysSo(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	stored := h.ok("send", map[string]any{"chat": ownChatID, "key": "kept", "text": "x"})
+	if _, has := stored["result"].(map[string]any)["stored"]; stored["status"] != StatusDone || has {
+		t.Fatalf("a send that was stored: %v", stored)
+	}
+	fake.failStore = true
+	params := map[string]any{"chat": ownChatID, "key": "lost", "text": "x"}
+	for i, st := range []map[string]any{h.ok("send", params), h.ok("send", params), h.ok("send.status", map[string]any{"account": accountKey, "key": "lost"})} {
+		result, _ := st["result"].(map[string]any)
+		if st["status"] != StatusDone || result == nil || result["stored"] != false || result["message"] == nil {
+			t.Errorf("answer %d for a send that was not stored: %v", i, st)
+		}
+	}
+	if n := fake.called("send"); n != 2 {
+		t.Errorf("two keys reached the Network %d times", n)
 	}
 }
 

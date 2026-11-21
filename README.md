@@ -167,6 +167,13 @@ a sender and a time and no text, so the Chat shows that something arrived.
 `send`, `react` and `markRead` take `chat` and `key`. `send.status` takes
 `account` and `key`, and answers for an account that has signed out too.
 
+A `send` that is `done` answers `result.message`. When the Network took the
+message and the program could not write its row to `messages.db`, the answer
+is still `done`, because the send happened, and `result.stored` is `false`.
+The field is absent when the row was written. A caller that sees
+`stored: false` keeps `result.message` as its only copy: `messages.page` will
+not show that send, and the message must not be sent again under a new key.
+
 IDs:
 
 - account: `<network>:<account>`, such as `whatsapp:15555550100`

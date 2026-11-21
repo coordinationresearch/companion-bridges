@@ -1214,12 +1214,20 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 		}
 		// The sending device gets no echo of its own message, so record it here.
 		m := store.Message{Chat: chat, ID: sent.ID, Part: sent.Part, Ref: sent.Ref, Sender: sent.Sender, FromMe: true, TS: sent.TS, Kind: kind, Text: p.Text, ReplyTo: p.ReplyTo, File: file}
-		sl.st.EnsureChat(chat, "", "")
-		if _, err := sl.st.InsertMessages([]store.Message{m}, false); err != nil {
-			s.logf("a sent message was not stored")
+		err = sl.st.EnsureChat(chat, "", "")
+		if err == nil {
+			_, err = sl.st.InsertMessages([]store.Message{m}, false)
 		}
 		sl.MessageNew(m)
-		return map[string]any{"message": sl.messageOut(m)}, nil
+		result := map[string]any{"message": sl.messageOut(m)}
+		if err != nil {
+			// The Network has the message, so the answer is still done and
+			// the key never sends again. The answer says the row is missing,
+			// so the caller does not trust messages.page to show this send.
+			s.logf("a sent message was not stored")
+			result["stored"] = false
+		}
+		return result, nil
 	})
 }
 
