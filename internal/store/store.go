@@ -361,6 +361,14 @@ func (s *Store) LatestMessage(chat string) (*Message, error) {
 	return scanMessage(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE chat = ? ORDER BY ts DESC, id DESC LIMIT 1`, chat))
 }
 
+// UnreadAfter counts a Chat's messages from other people that are newer
+// than ts and not removed.
+func (s *Store) UnreadAfter(chat string, ts int64) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(DISTINCT id) FROM messages WHERE chat = ? AND ts > ? AND from_me = 0 AND gone = 0`, chat, ts).Scan(&n)
+	return n, err
+}
+
 // Page returns up to limit messages of a Chat older than (beforeTS,
 // beforeID), newest first. A zero beforeTS starts at the newest.
 func (s *Store) Page(chat string, beforeTS int64, beforeID string, limit int) ([]Message, error) {

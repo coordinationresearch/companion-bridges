@@ -103,7 +103,7 @@ func parse(name string, args []string) (options, bool) {
 // networks lists every Network this build carries. A new one is added here.
 func networks(debug io.Writer) []core.Network {
 	return []core.Network{
-		&bridge.Network{Adapter: bridge.WhatsApp{Device: bridge.DeviceName(bridge.MacName())}, DebugLog: debug},
+		&bridge.Network{Adapter: bridge.WhatsApp{Device: bridge.DeviceName(bridge.MacName())}, DebugLog: debug, CallLog: os.Stderr},
 	}
 }
 

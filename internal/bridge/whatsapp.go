@@ -60,7 +60,10 @@ func (w WhatsApp) Connector() (bridgev2.NetworkConnector, error) {
 	conn := &connector.WhatsAppConnector{}
 	// The example config sets the connector's defaults, including a name
 	// template it cannot run without.
-	if err := yaml.Unmarshal([]byte(connector.ExampleConfig), &conn.Config); err != nil {
+	// Its template ends every person's name, and so every one-to-one
+	// Chat's name, with " (WA)". Companion shows the name alone.
+	config := strings.Replace(connector.ExampleConfig, ` (WA)'`, `'`, 1)
+	if err := yaml.Unmarshal([]byte(config), &conn.Config); err != nil {
 		return nil, err
 	}
 	device := w.Device

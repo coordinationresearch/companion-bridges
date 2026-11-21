@@ -49,6 +49,10 @@ type Network struct {
 	Adapter Adapter
 	// DebugLog receives the libraries' full logs, which hold IDs. Nil drops them.
 	DebugLog io.Writer
+	// CallLog receives one line of counts, by call and event type, each time
+	// they change and at most twice a minute. It holds no names, numbers,
+	// text or IDs, so it may be stderr. Nil drops the counts.
+	CallLog io.Writer
 }
 
 func (n *Network) Name() string       { return n.Adapter.Name() }
@@ -69,6 +73,35 @@ type Session struct {
 	codes    int
 	watched  map[*bridgev2.UserLogin]bool
 	closed   bool
+
+	callLog  io.Writer
+	stopLog  chan struct{}
+	logEnded chan struct{}
+}
+
+const callLogEvery = 30 * time.Second
+
+// logCalls writes the stand-in's counts while the Session runs, and once
+// more when it closes.
+func (s *Session) logCalls() {
+	defer close(s.logEnded)
+	tick := time.NewTicker(callLogEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tick.C:
+			s.writeCalls()
+		case <-s.stopLog:
+			s.writeCalls()
+			return
+		}
+	}
+}
+
+func (s *Session) writeCalls() {
+	if line, changed := s.mx.calls.line(); changed {
+		fmt.Fprintln(s.callLog, "companion-bridges: "+s.ad.Name()+" bridge calls: "+line)
+	}
 }
 
 // Open starts the bridge in dir. It connects any account already signed in there.
@@ -127,6 +160,10 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 	}
 	if login := s.login(); login != nil {
 		s.watch(login)
+	}
+	if n.CallLog != nil {
+		s.callLog, s.stopLog, s.logEnded = n.CallLog, make(chan struct{}), make(chan struct{})
+		go s.logCalls()
 	}
 	return s, nil
 }
@@ -349,6 +386,10 @@ func (s *Session) Close() {
 	s.closed = true
 	s.mu.Unlock()
 	s.br.Stop()
+	if s.stopLog != nil {
+		close(s.stopLog)
+		<-s.logEnded
+	}
 }
 
 // ---------- writes ----------
@@ -359,6 +400,11 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 	key := networkid.PortalKey{ID: networkid.PortalID(chat), Receiver: login.ID}
 	if c, _ := s.st.GetChat(chat); c != nil {
 		key.Receiver = networkid.UserLoginID(c.Receiver)
+	} else if !s.ad.IsOwnChat(login, key.ID) {
+		// GetPortalByKey makes a portal for any key it is given. Only the
+		// own Chat may be made this way; every other Chat comes from the
+		// Network first, which also settles whether it is keyed per account.
+		return nil, errors.New("the Network has not sent this Chat")
 	}
 	portal, err := s.br.GetPortalByKey(ctx, key)
 	if err != nil {
@@ -377,7 +423,14 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 
 // deliver hands one event to bridgev2 as if the Owner had sent it from a
 // Matrix client, and reads back what the Network did with it.
-func (s *Session) deliver(ctx context.Context, evt *event.Event) error {
+//
+// It is the only call that hands bridgev2 something to send, so it repeats
+// the gate in core: an event for any room but the account's own Chat is
+// refused here, whatever the caller checked.
+func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
+	if key, ok := portalKeyFor(evt.RoomID); !ok || !s.ad.IsOwnChat(login, key.ID) {
+		return core.NotSent(errNotOwnChat)
+	}
 	res := s.br.QueueMatrixEvent(ctx, evt)
 	if res.Error != nil {
 		var ms bridgev2.MessageStatus
@@ -402,6 +455,8 @@ func (s *Session) ready() (*bridgev2.UserLogin, error) {
 	}
 	return login, nil
 }
+
+var errNotOwnChat = errors.New("not the account's own Chat")
 
 // commandPrefix starts with a control character, which no typed message does.
 const commandPrefix = "\x01companion-bridges-no-commands\x01"
@@ -443,7 +498,7 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		Type: event.EventMessage, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
 		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
 	}
-	if err := s.deliver(ctx, evt); err != nil {
+	if err := s.deliver(ctx, login, evt); err != nil {
 		return nil, err
 	}
 	sent := &core.Sent{Ref: string(evt.ID), TS: evt.Timestamp, Sender: string(login.ID)}
@@ -491,7 +546,7 @@ func (s *Session) React(ctx context.Context, chat string, target store.Message, 
 			RelatesTo: event.RelatesTo{Type: event.RelAnnotation, EventID: id.EventID(target.Ref), Key: emoji},
 		}},
 	}
-	return s.deliver(ctx, evt)
+	return s.deliver(ctx, login, evt)
 }
 
 // MarkRead implements core.Session.
@@ -514,7 +569,7 @@ func (s *Session) MarkRead(ctx context.Context, chat string, upTo *store.Message
 		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: &receipts},
 	}
 	evt.Mautrix.EventSource = event.SourceEphemeral
-	return s.deliver(ctx, evt)
+	return s.deliver(ctx, login, evt)
 }
 
 // FetchOlder implements core.Session. It runs one page of backwards

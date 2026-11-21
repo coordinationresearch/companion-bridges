@@ -78,6 +78,7 @@ type matrix struct {
 	outgoing sync.Map // file ID to local path, for files the Owner sends
 	isOwn    func(networkid.UserID) bool
 	percent  atomic.Int64
+	calls    tally
 }
 
 var _ bridgev2.MatrixConnector = (*matrix)(nil)
@@ -122,6 +123,7 @@ func (m *matrix) NewUserIntent(ctx context.Context, userID id.UserID, accessToke
 func (m *matrix) BotIntent() bridgev2.MatrixAPI { return &api{m: m, mxid: botMXID} }
 
 func (m *matrix) SendBridgeStatus(ctx context.Context, state *status.BridgeState) error {
+	m.calls.hit("SendBridgeStatus " + string(state.StateEvent))
 	var mapped string
 	switch state.StateEvent {
 	case status.StateConnecting:
@@ -147,6 +149,7 @@ func (m *matrix) SendBridgeStatus(ctx context.Context, state *status.BridgeState
 // SendMessageStatus is not needed: sends are handled in line, so the
 // caller already holds the result.
 func (m *matrix) SendMessageStatus(ctx context.Context, st *bridgev2.MessageStatus, evt *bridgev2.MessageStatusEventInfo) {
+	m.calls.hit("SendMessageStatus (not used)")
 }
 
 // A content URI's file ID is hex for media the Network still holds, "u"
@@ -165,14 +168,17 @@ func (m *matrix) ParseContentURI(ctx context.Context, contentURI id.ContentURISt
 }
 
 func (m *matrix) GetPowerLevels(ctx context.Context, roomID id.RoomID) (*event.PowerLevelsEventContent, error) {
+	m.calls.hit("GetPowerLevels (empty)")
 	return &event.PowerLevelsEventContent{}, nil
 }
 
 func (m *matrix) GetMembers(ctx context.Context, roomID id.RoomID) (map[id.UserID]*event.MemberEventContent, error) {
+	m.calls.hit("GetMembers (empty)")
 	return map[id.UserID]*event.MemberEventContent{}, nil
 }
 
 func (m *matrix) GetMemberInfo(ctx context.Context, roomID id.RoomID, userID id.UserID) (*event.MemberEventContent, error) {
+	m.calls.hit("GetMemberInfo (empty)")
 	return nil, nil
 }
 
@@ -203,7 +209,13 @@ func (m *matrix) BatchSend(ctx context.Context, roomID id.RoomID, req *mautrix.R
 			ids[i] = m.newEventID()
 		}
 	}
+	m.calls.hit("BatchSend")
+	if req.Forward {
+		m.calls.hit("BatchSend forward")
+	}
+	m.calls.add("BatchSend events", len(req.Events))
 	if !ok {
+		m.calls.hit("BatchSend for a room with no Chat")
 		return &mautrix.RespBeeperBatchSend{EventIDs: ids}, nil
 	}
 	chat := string(key.ID)
@@ -222,9 +234,16 @@ func (m *matrix) BatchSend(ctx context.Context, roomID id.RoomID, req *mautrix.R
 		}
 	}
 	m.st.EnsureChat(chat, string(key.Receiver), "")
-	if _, err := m.st.InsertMessages(batch, false); err != nil {
+	// A forward run that bridgev2 does not mark read holds the Chat's newest
+	// messages, some of them unread. They all count here, and the MarkRead
+	// that bridgev2 sends next brings the count down to what the phone said.
+	// Older history never counts.
+	unread := req.Forward && req.MarkReadBy == ""
+	added, err := m.st.InsertMessages(batch, unread)
+	if err != nil {
 		return nil, err
 	}
+	m.calls.add("BatchSend messages stored", added)
 	for i, evt := range req.Events {
 		if evt.Type == event.EventReaction {
 			in.owner = evt.Sender == ownerMXID
@@ -271,8 +290,10 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			_, text, _ := convert(evtType, edited)
 			target, _ := m.st.MessageByRef(string(replaces))
 			if target == nil {
+				m.calls.hit("edit dropped: message not stored")
 				return
 			}
+			m.calls.hit("edit applied")
 			m.st.EditMessage(string(replaces), text, ts.UnixMilli())
 			if !in.quiet {
 				m.sink.MessageChanged(target.Chat, target.ID, target.Part)
@@ -280,7 +301,9 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			return
 		}
 		if extra == nil || extra.MessageMeta == nil {
-			return // a notice from the bridge itself, not a message from the Network
+			// A notice from the bridge itself, not a message from the Network.
+			m.calls.hit("message dropped: no message ID from the connector")
+			return
 		}
 		meta := extra.MessageMeta
 		kind, text, file := convert(evtType, parsed)
@@ -298,8 +321,17 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			return
 		}
 		m.st.EnsureChat(in.chat, "", "")
-		if added, err := m.st.InsertMessages([]store.Message{msg}, true); err == nil && added > 0 && !in.quiet {
-			m.sink.MessageNew(msg)
+		added, err := m.st.InsertMessages([]store.Message{msg}, true)
+		switch {
+		case err != nil:
+			m.calls.hit("message dropped: store error")
+		case added == 0:
+			m.calls.hit("message already stored")
+		default:
+			m.calls.hit("message stored")
+			if !in.quiet {
+				m.sink.MessageNew(msg)
+			}
 		}
 	case *event.ReactionEventContent:
 		target, _ := m.st.MessageByRef(string(parsed.RelatesTo.EventID))
@@ -318,8 +350,10 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			}
 		}
 		if messageID == "" {
+			m.calls.hit("reaction dropped: message not stored")
 			return
 		}
+		m.calls.hit("reaction stored")
 		m.st.PutReaction(in.chat, messageID, r, false)
 		if !in.quiet {
 			part := ""
@@ -331,13 +365,19 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 	case *event.RedactionEventContent:
 		ref := string(parsed.Redacts)
 		if target, _ := m.st.MessageByRef(ref); target != nil {
+			m.calls.hit("message removed")
 			m.st.MarkGone(ref)
 			m.sink.MessageGone(target.Chat, target.ID, target.Part)
 			return
 		}
 		if chat, message, _ := m.st.RemoveReactionByRef(ref); message != "" {
+			m.calls.hit("reaction removed")
 			m.sink.MessageChanged(chat, message, "")
+			return
 		}
+		m.calls.hit("removal dropped: target not stored")
+	default:
+		m.calls.hit("event dropped: content of a kind the stand-in does not read")
 	}
 }
 
@@ -402,6 +442,7 @@ func (a *api) IsDoublePuppet() bool { return a.owner }
 
 func (a *api) SendMessage(ctx context.Context, roomID id.RoomID, eventType event.Type, content *event.Content, extra *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
 	ref := a.m.newEventID()
+	a.m.calls.hit("SendMessage " + eventType.Type)
 	if key, ok := portalKeyFor(roomID); ok {
 		ts := time.Now()
 		if extra != nil && !extra.Timestamp.IsZero() {
@@ -414,6 +455,8 @@ func (a *api) SendMessage(ctx context.Context, roomID id.RoomID, eventType event
 }
 
 func (a *api) SendState(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, content *event.Content, ts time.Time) (*mautrix.RespSendEvent, error) {
+	// Only a Chat's name is kept. Members, avatars, topics and the rest are counted and dropped.
+	a.m.calls.hit("SendState " + eventType.Type)
 	if key, ok := portalKeyFor(roomID); ok && eventType == event.StateRoomName {
 		if name, ok := content.Parsed.(*event.RoomNameEventContent); ok {
 			a.m.st.EnsureChat(string(key.ID), string(key.Receiver), "")
@@ -429,12 +472,14 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 	key, ok := portalKeyFor(room)
 	if !ok {
 		// A room with no Chat behind it, such as the bridge's own space.
+		a.m.calls.hit("CreateRoom with no Chat")
 		return id.RoomID("!x" + hashID(req.Name, fmt.Sprint(time.Now().UnixNano())) + ":" + serverName), nil
 	}
 	kind := "group"
 	if req.IsDirect {
 		kind = "dm"
 	}
+	a.m.calls.hit("CreateRoom " + kind)
 	name := req.Name
 	for _, st := range req.InitialState {
 		if st == nil || st.Type != event.StateRoomName {
@@ -457,6 +502,7 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 }
 
 func (a *api) DeleteRoom(ctx context.Context, roomID id.RoomID, puppetsOnly bool) error {
+	a.m.calls.hit("DeleteRoom")
 	if key, ok := portalKeyFor(roomID); ok && !puppetsOnly {
 		a.m.st.DeleteChat(string(key.ID))
 		a.m.sink.ChatGone(string(key.ID))
@@ -464,15 +510,28 @@ func (a *api) DeleteRoom(ctx context.Context, roomID id.RoomID, puppetsOnly bool
 	return nil
 }
 
+// MarkRead records how far the Owner has read. Someone else's read receipt
+// is counted and dropped: the program keeps no record of who read what.
 func (a *api) MarkRead(ctx context.Context, roomID id.RoomID, eventID id.EventID, ts time.Time) error {
-	if key, ok := portalKeyFor(roomID); ok && a.owner {
-		a.m.st.SetChatUnread(string(key.ID), 0)
-		a.m.sink.ChatChanged(string(key.ID), "read")
+	key, ok := portalKeyFor(roomID)
+	if !ok || !a.owner {
+		a.m.calls.hit("MarkRead by someone else (dropped)")
+		return nil
 	}
+	a.m.calls.hit("MarkRead by the Owner")
+	chat := string(key.ID)
+	// Messages from others that came after the one read stay unread.
+	unread := 0
+	if target, _ := a.m.st.MessageByRef(string(eventID)); target != nil && target.Chat == chat {
+		unread, _ = a.m.st.UnreadAfter(chat, target.TS)
+	}
+	a.m.st.SetChatUnread(chat, unread)
+	a.m.sink.ChatChanged(chat, "read")
 	return nil
 }
 
 func (a *api) MarkUnread(ctx context.Context, roomID id.RoomID, unread bool) error {
+	a.m.calls.hit("MarkUnread")
 	if key, ok := portalKeyFor(roomID); ok {
 		n := 0
 		if unread {
@@ -485,10 +544,12 @@ func (a *api) MarkUnread(ctx context.Context, roomID id.RoomID, unread bool) err
 }
 
 func (a *api) MarkTyping(ctx context.Context, roomID id.RoomID, typingType bridgev2.TypingType, timeout time.Duration) error {
+	a.m.calls.hit("MarkTyping (dropped)")
 	return nil
 }
 
 func (a *api) TagRoom(ctx context.Context, roomID id.RoomID, tag event.RoomTag, isTagged bool) error {
+	a.m.calls.hit("TagRoom")
 	if key, ok := portalKeyFor(roomID); ok {
 		value := ""
 		if isTagged {
@@ -501,6 +562,7 @@ func (a *api) TagRoom(ctx context.Context, roomID id.RoomID, tag event.RoomTag, 
 }
 
 func (a *api) MuteRoom(ctx context.Context, roomID id.RoomID, until time.Time) error {
+	a.m.calls.hit("MuteRoom")
 	if key, ok := portalKeyFor(roomID); ok {
 		ms := int64(0)
 		if !until.IsZero() {
@@ -513,25 +575,43 @@ func (a *api) MuteRoom(ctx context.Context, roomID id.RoomID, until time.Time) e
 }
 
 func (a *api) SetDisplayName(ctx context.Context, name string) error {
+	a.m.calls.hit("SetDisplayName")
 	if a.user != "" {
 		return a.m.st.SetContact(string(a.user), name)
 	}
 	return nil
 }
 
-func (a *api) SetAvatarURL(ctx context.Context, avatarURL id.ContentURIString) error { return nil }
-func (a *api) SetExtraProfileMeta(ctx context.Context, data any) error                { return nil }
-func (a *api) SetProfile(ctx context.Context, data any) error                         { return nil }
+func (a *api) SetAvatarURL(ctx context.Context, avatarURL id.ContentURIString) error {
+	a.m.calls.hit("SetAvatarURL (dropped)")
+	return nil
+}
+
+func (a *api) SetExtraProfileMeta(ctx context.Context, data any) error {
+	a.m.calls.hit("SetExtraProfileMeta (dropped)")
+	return nil
+}
+
+func (a *api) SetProfile(ctx context.Context, data any) error {
+	a.m.calls.hit("SetProfile (dropped)")
+	return nil
+}
 
 func (a *api) EnsureJoined(ctx context.Context, roomID id.RoomID, params ...bridgev2.EnsureJoinedParams) error {
+	a.m.calls.hit("EnsureJoined (dropped)")
 	return nil
 }
 
 func (a *api) EnsureInvited(ctx context.Context, roomID id.RoomID, userID id.UserID) error {
+	a.m.calls.hit("EnsureInvited (dropped)")
 	return nil
 }
 
+// GetEvent has nothing to read: the stand-in keeps no Matrix events. The
+// connector asks for one when a reply needs its quoted text and when a
+// caption is edited, and carries on without it.
 func (a *api) GetEvent(ctx context.Context, roomID id.RoomID, eventID id.EventID) (*event.Event, error) {
+	a.m.calls.hit("GetEvent (refused)")
 	return nil, errors.New("no event store")
 }
 
@@ -569,6 +649,7 @@ func (m *matrix) offer(path string) (id.ContentURIString, func()) {
 }
 
 func (a *api) DownloadMedia(ctx context.Context, uri id.ContentURIString, file *event.EncryptedFileInfo) ([]byte, error) {
+	a.m.calls.hit("DownloadMedia")
 	path := a.m.localPath(uri)
 	if path == "" {
 		return nil, errors.New("file is not stored here")
@@ -577,6 +658,7 @@ func (a *api) DownloadMedia(ctx context.Context, uri id.ContentURIString, file *
 }
 
 func (a *api) DownloadMediaToFile(ctx context.Context, uri id.ContentURIString, file *event.EncryptedFileInfo, writable bool, callback func(*os.File) error) error {
+	a.m.calls.hit("DownloadMediaToFile")
 	path := a.m.localPath(uri)
 	if path == "" {
 		return errors.New("file is not stored here")
@@ -609,6 +691,7 @@ func (a *api) DownloadMediaToFile(ctx context.Context, uri id.ContentURIString, 
 }
 
 func (a *api) UploadMedia(ctx context.Context, roomID id.RoomID, data []byte, fileName, mimeType string) (id.ContentURIString, *event.EncryptedFileInfo, error) {
+	a.m.calls.hit("UploadMedia")
 	dir, err := a.m.filesDir()
 	if err != nil {
 		return "", nil, err
@@ -622,6 +705,7 @@ func (a *api) UploadMedia(ctx context.Context, roomID id.RoomID, data []byte, fi
 }
 
 func (a *api) UploadMediaStream(ctx context.Context, roomID id.RoomID, size int64, requireFile bool, cb bridgev2.FileStreamCallback) (id.ContentURIString, *event.EncryptedFileInfo, error) {
+	a.m.calls.hit("UploadMediaStream")
 	dir, err := a.m.filesDir()
 	if err != nil {
 		return "", nil, err
