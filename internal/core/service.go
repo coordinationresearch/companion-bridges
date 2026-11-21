@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
+	"github.com/coordinationresearch/companion-bridges/internal/safe"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
@@ -311,6 +312,7 @@ func (s *Service) background(fn func()) {
 	s.bg.Add(1)
 	go func() {
 		defer s.bg.Done()
+		defer safe.Catch("a background task")
 		fn()
 	}()
 }
@@ -426,6 +428,7 @@ func (sl *slot) messageOut(m store.Message) messageOut {
 
 // State implements Sink.
 func (sl *slot) State(state, code string) {
+	defer safe.Catch("an event from the Network")
 	sl.mu.Lock()
 	same := sl.state == state && sl.code == code
 	sl.state, sl.code = state, code
@@ -437,6 +440,7 @@ func (sl *slot) State(state, code string) {
 
 // ChatChanged implements Sink.
 func (sl *slot) ChatChanged(chat, reason string) {
+	defer safe.Catch("an event from the Network")
 	c, err := sl.st.GetChat(chat)
 	if err != nil || c == nil {
 		return
@@ -446,16 +450,19 @@ func (sl *slot) ChatChanged(chat, reason string) {
 
 // ChatGone implements Sink.
 func (sl *slot) ChatGone(chat string) {
+	defer safe.Catch("an event from the Network")
 	sl.emit("chat.changed", map[string]any{"chat": map[string]any{"id": chatID(sl.network, sl.accountName(), chat)}, "reason": "gone"})
 }
 
 // MessageNew implements Sink.
 func (sl *slot) MessageNew(m store.Message) {
+	defer safe.Catch("an event from the Network")
 	sl.emit("message.new", map[string]any{"message": sl.messageOut(m)})
 }
 
 // MessageChanged implements Sink.
 func (sl *slot) MessageChanged(chat, id, part string) {
+	defer safe.Catch("an event from the Network")
 	m, err := sl.st.GetMessage(chat, id, part)
 	if err != nil || m == nil {
 		return
@@ -465,11 +472,13 @@ func (sl *slot) MessageChanged(chat, id, part string) {
 
 // MessageGone implements Sink.
 func (sl *slot) MessageGone(chat, id, part string) {
+	defer safe.Catch("an event from the Network")
 	sl.emit("message.gone", map[string]any{"chat": chatID(sl.network, sl.accountName(), chat), "id": id, "part": part})
 }
 
 // Progress implements Sink. It sends at most one line a second.
 func (sl *slot) Progress(p Progress) {
+	defer safe.Catch("an event from the Network")
 	sl.mu.Lock()
 	if time.Since(sl.progressAt) < time.Second {
 		sl.mu.Unlock()
@@ -707,6 +716,16 @@ func (s *Service) abandonLogin(sl *slot) {
 }
 
 func (s *Service) waitLogin(ctx context.Context, sl *slot) {
+	defer func() {
+		if v := recover(); v != nil {
+			// Without this the sign-in would stay listed as running and
+			// refuse every later one on the Network.
+			safe.Report("a sign-in", v)
+			defer safe.Catch("the end of a sign-in")
+			sl.svc.emit(sl.network, "", "login.step", map[string]any{"login": sl.loginID, "step": Step{Type: StepFailed}})
+			s.abandonLogin(sl)
+		}
+	}()
 	for {
 		step, err := sl.sess.LoginWait(ctx)
 		if err != nil {

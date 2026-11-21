@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coordinationresearch/companion-bridges/internal/safe"
 )
 
 type echo struct {
@@ -152,5 +154,18 @@ func TestServeWaitsForRunningRequestsWhenContextEnds(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"finished":true`) {
 		t.Errorf("the running request was not answered: %q", out.String())
+	}
+}
+
+// A panic in a request answers internal and prints one fixed line with the
+// panic's type. Its value and stack, which can hold IDs, are not printed.
+func TestAPanicInARequestPrintsOnlyItsType(t *testing.T) {
+	var stderr bytes.Buffer
+	defer safe.SetOutput(&stderr)()
+	if r := run(t, `{"id":8,"method":"boom"}`+"\n")["8"]; r.OK || r.Code != CodeInternal {
+		t.Errorf("a panic must answer internal: %+v", r)
+	}
+	if got, want := stderr.String(), "companion-bridges: a panic of type string was stopped in a request\n"; got != want {
+		t.Errorf("stderr: %q, want %q", got, want)
 	}
 }

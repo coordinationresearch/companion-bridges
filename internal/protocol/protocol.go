@@ -10,6 +10,8 @@ import (
 	"errors"
 	"io"
 	"sync"
+
+	"github.com/coordinationresearch/companion-bridges/internal/safe"
 )
 
 // Version is the protocol version hello reports.
@@ -132,6 +134,12 @@ func Serve(parent context.Context, in io.Reader, out *Writer, h Handler) error {
 	lines := make(chan []byte)
 	readErr := make(chan error, 1)
 	go func() {
+		defer func() {
+			if v := recover(); v != nil {
+				safe.Report("the request reader", v)
+				readErr <- errors.New("the request reader stopped")
+			}
+		}()
 		r := bufio.NewReaderSize(in, 64<<10)
 		for {
 			line, err := readLine(r)
@@ -194,7 +202,8 @@ func Serve(parent context.Context, in io.Reader, out *Writer, h Handler) error {
 func answer(ctx context.Context, h Handler, req Request) (resp Response) {
 	resp.ID = req.ID
 	defer func() {
-		if recover() != nil {
+		if v := recover(); v != nil {
+			safe.Report("a request", v)
 			resp = Response{ID: req.ID, Code: CodeInternal}
 		}
 	}()

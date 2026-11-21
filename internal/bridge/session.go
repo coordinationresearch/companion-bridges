@@ -24,6 +24,7 @@ import (
 	"maunium.net/go/mautrix/mediaproxy"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/safe"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
@@ -88,6 +89,7 @@ const stopTimeout = 10 * time.Second
 // more when it closes.
 func (s *Session) logCalls() {
 	defer close(s.logEnded)
+	defer safe.Catch("the call counts")
 	tick := time.NewTicker(callLogEvery)
 	defer tick.Stop()
 	for {
@@ -188,6 +190,7 @@ func (s *Session) watch(login *bridgev2.UserLogin) {
 		return
 	}
 	s.ad.Watch(login, func(percent int) {
+		defer safe.Catch("a history progress notice")
 		s.mx.percent.Store(int64(percent))
 		s.mx.progress()
 	})

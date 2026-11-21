@@ -22,6 +22,7 @@ import (
 	"github.com/coordinationresearch/companion-bridges/internal/bridge"
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
+	"github.com/coordinationresearch/companion-bridges/internal/safe"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
@@ -62,6 +63,12 @@ companion-bridges --source             print where the source is and the commit 
 `
 
 func main() {
+	defer func() {
+		if v := recover(); v != nil {
+			safe.Report("the program", v)
+			os.Exit(1)
+		}
+	}()
 	if len(os.Args) < 2 {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -161,17 +168,18 @@ func serve(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	// Accounts connect in the background, so hello answers at once.
-	go func() {
+	safe.Go("the start of accounts", func() {
 		if err := svc.Start(ctx); err != nil {
 			fmt.Fprintln(os.Stderr, "companion-bridges: accounts did not start")
 		}
-	}()
+	})
 	done := make(chan struct{})
-	go func() {
-		// Returns when stdin closes or a shutdown request is answered.
+	safe.Go("the request loop", func() {
+		// Returns when stdin closes, a shutdown request is answered or a
+		// signal arrives. A panic ends it too, and the program then exits.
+		defer close(done)
 		protocol.Serve(ctx, os.Stdin, out, svc)
-		close(done)
-	}()
+	})
 	select {
 	case <-done:
 	case <-ctx.Done():
