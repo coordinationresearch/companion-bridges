@@ -281,7 +281,7 @@ func TestDeliverRefusesEveryRoomButTheOwnChat(t *testing.T) {
 		"",
 	}
 	for _, room := range rooms {
-		for _, evtType := range []event.Type{event.EventMessage, event.EventReaction, event.EphemeralEventReceipt} {
+		for _, evtType := range []event.Type{event.EventMessage, event.EventReaction, event.EventRedaction, event.EphemeralEventReceipt} {
 			err := s.deliver(context.Background(), nil, &event.Event{Type: evtType, RoomID: room, Sender: ownerMXID})
 			if !core.IsNotSent(err) {
 				t.Errorf("%s to room %q: want a sure refusal, got %v", evtType.Type, room, err)

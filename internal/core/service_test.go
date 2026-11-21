@@ -38,6 +38,8 @@ type fakeNet struct {
 	// reachedStart is what the Network says about every Chat's history.
 	reachedStart bool
 	steps        chan *Step
+	// targets holds the message and part each kind of write last named.
+	targets map[string]string
 	// openGate, when set, holds every Open until it closes.
 	openGate chan struct{}
 	// closeGate, when set, holds the Close of every Session in a folder that
@@ -45,7 +47,24 @@ type fakeNet struct {
 	closeGate chan struct{}
 }
 
-func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4)} }
+func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4), targets: map[string]string{}} }
+
+// target records which message and part a write named at the Network.
+func (f *fakeNet) target(call string, m *store.Message) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m == nil {
+		f.targets[call] = ""
+		return
+	}
+	f.targets[call] = m.ID + "/" + m.Part
+}
+
+func (f *fakeNet) targeted(call string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.targets[call]
+}
 
 func (f *fakeNet) Name() string  { return "fake" }
 func (f *fakeNet) Flows() []Flow { return []Flow{{ID: "qr", Name: "QR"}} }
@@ -153,6 +172,7 @@ func (s *fakeSess) Logout(ctx context.Context) error { s.net.note("logout"); ret
 
 func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, error) {
 	s.net.note("send " + chat)
+	s.net.target("reply", out.ReplyTo)
 	if s.net.panicNow {
 		panic("the process died here")
 	}
@@ -167,10 +187,17 @@ func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, 
 
 func (s *fakeSess) React(ctx context.Context, chat string, target store.Message, emoji string) error {
 	s.net.note("react " + chat)
+	s.net.target("react", &target)
+	return nil
+}
+func (s *fakeSess) Unreact(ctx context.Context, chat string, target store.Message) error {
+	s.net.note("unreact " + chat)
+	s.net.target("unreact", &target)
 	return nil
 }
 func (s *fakeSess) MarkRead(ctx context.Context, chat string, upTo *store.Message) error {
 	s.net.note("read " + chat)
+	s.net.target("read", upTo)
 	return nil
 }
 func (s *fakeSess) FetchOlder(ctx context.Context, chat string) error { return nil }

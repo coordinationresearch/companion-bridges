@@ -685,6 +685,44 @@ func (s *Session) React(ctx context.Context, chat string, target store.Message, 
 	return s.deliver(ctx, login, evt)
 }
 
+// Unreact implements core.Session. bridgev2 takes a reaction back when the
+// Owner redacts its event, so this finds the account's own reaction on the
+// part in bridgev2's record and hands over a redaction of it.
+func (s *Session) Unreact(ctx context.Context, chat string, target store.Message) error {
+	login, err := s.ready()
+	if err != nil {
+		return err
+	}
+	portal, err := s.portal(ctx, login, chat)
+	if err != nil {
+		return core.NotSent(err)
+	}
+	reactions, err := s.br.DB.Reaction.GetAllToMessage(ctx, portal.Receiver, networkid.MessageID(target.ID))
+	if err != nil {
+		return core.NotSent(err)
+	}
+	var own *database.Reaction
+	for _, r := range reactions {
+		if r.MXID == "" || !login.Client.IsThisUser(ctx, r.SenderID) {
+			continue
+		}
+		// The reaction on the part named wins; WhatsApp keeps one reaction
+		// per person per message, so one on another part is the same one.
+		if own == nil || string(r.MessagePartID) == target.Part {
+			own = r
+		}
+	}
+	if own == nil {
+		return core.NotSent(errors.New("the account has no reaction on this message"))
+	}
+	evt := &event.Event{
+		Type: event.EventRedaction, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
+		Timestamp: time.Now().UnixMilli(), Redacts: own.MXID,
+		Content: event.Content{Parsed: &event.RedactionEventContent{Redacts: own.MXID}},
+	}
+	return s.deliver(ctx, login, evt)
+}
+
 // MarkRead implements core.Session.
 func (s *Session) MarkRead(ctx context.Context, chat string, upTo *store.Message) error {
 	login, err := s.ready()

@@ -484,6 +484,22 @@ func (s *Store) GetMessage(chat, id, part string) (*Message, error) {
 	return s.withReactions(m)
 }
 
+// FirstPart returns the first part of a message, the one with the lowest
+// part ID, or nil.
+func (s *Store) FirstPart(chat, id string) (*Message, error) {
+	m, err := scanMessage(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE chat = ? AND id = ? ORDER BY part LIMIT 1`, chat, id))
+	if err != nil {
+		return nil, err
+	}
+	return s.withReactions(m)
+}
+
+// RemoveOwnReactions removes the account's own reactions on a message.
+func (s *Store) RemoveOwnReactions(chat, message string) error {
+	_, err := s.db.Exec(`DELETE FROM reactions WHERE chat = ? AND message = ? AND from_me = 1`, chat, message)
+	return err
+}
+
 // MessageByRef returns the message with a bridge handle, or nil.
 func (s *Store) MessageByRef(ref string) (*Message, error) {
 	if ref == "" {

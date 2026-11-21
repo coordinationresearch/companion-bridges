@@ -999,6 +999,8 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 		return s.sendStatus(params)
 	case "react":
 		return s.react(ctx, params)
+	case "unreact":
+		return s.unreact(ctx, params)
 	case "markRead":
 		return s.markRead(ctx, params)
 	case "file.get":
@@ -1437,6 +1439,26 @@ func (s *Service) historyDelete(params json.RawMessage) (any, error) {
 	if _, known := s.networks[p.Network]; !known {
 		return nil, protocol.Err(protocol.CodeUnknownNetwork)
 	}
+	// A sign-in on the Network could be the same account, joining the
+	// history about to go. The account is not known until the sign-in
+	// completes, so any sign-in that is running refuses the delete, and the
+	// delete holds the Network's sign-in claim so none starts meanwhile.
+	s.mu.Lock()
+	busy := s.starting[p.Network]
+	for _, other := range s.logins {
+		busy = busy || other.network == p.Network
+	}
+	if busy {
+		s.mu.Unlock()
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	s.starting[p.Network] = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.starting, p.Network)
+		s.mu.Unlock()
+	}()
 	account := p.Account
 	if s.slotFor(p.Network, account) == nil && s.failedAt(p.Network, account) == nil {
 		account = strings.TrimPrefix(account, p.Network+":")
@@ -1765,7 +1787,8 @@ func (s *Service) write(method, chatParam, key string, run func(sl *slot, chat s
 func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		Chat, Key, Text string
-		ReplyTo         string `json:"reply_to"`
+		ReplyTo         string  `json:"reply_to"`
+		ReplyToPart     *string `json:"reply_to_part"`
 		File            *struct{ Path, Name, Mime string }
 	}
 	if err := decode(params, &p); err != nil {
@@ -1791,7 +1814,7 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 			file = &store.File{Name: out.FileName, Mime: out.Mime, Size: info.Size()}
 		}
 		if p.ReplyTo != "" {
-			target, err := sl.st.GetMessage(chat, p.ReplyTo, "")
+			target, err := sl.part(chat, p.ReplyTo, p.ReplyToPart)
 			if err != nil || target == nil {
 				return nil, NotSent(errors.New("reply target unknown"))
 			}
@@ -1847,7 +1870,10 @@ func (s *Service) sendStatus(params json.RawMessage) (any, error) {
 }
 
 func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error) {
-	var p struct{ Chat, Key, Message, Emoji string }
+	var p struct {
+		Chat, Key, Message, Emoji string
+		Part                      *string
+	}
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
@@ -1855,7 +1881,7 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
 	return s.write("react", p.Chat, p.Key, func(sl *slot, chat string) (any, error) {
-		target, err := sl.st.GetMessage(chat, p.Message, "")
+		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))
 		}
@@ -1868,20 +1894,86 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 	})
 }
 
-func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, error) {
-	var p struct{ Chat, Key string }
+// part returns one part of a message: the part named, or the first part
+// when part is nil.
+func (sl *slot) part(chat, id string, part *string) (*store.Message, error) {
+	if part != nil {
+		return sl.st.GetMessage(chat, id, *part)
+	}
+	return sl.st.FirstPart(chat, id)
+}
+
+// unreact takes back the account's own reaction on a message, under the
+// rules of every write. account, when given, must be the Chat's account.
+func (s *Service) unreact(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		Account, Chat, Key, Message string
+		Part                        *string
+	}
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
+	if p.Message == "" {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	if network, account, _, ok := parseChatID(p.Chat); ok && p.Account != "" && p.Account != accountID(network, account) {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	return s.write("unreact", p.Chat, p.Key, func(sl *slot, chat string) (any, error) {
+		target, err := sl.part(chat, p.Message, p.Part)
+		if err != nil || target == nil {
+			return nil, NotSent(errors.New("message unknown"))
+		}
+		if err := sl.sess.Unreact(context.WithoutCancel(ctx), chat, *target); err != nil {
+			return nil, err
+		}
+		sl.st.RemoveOwnReactions(chat, target.ID)
+		sl.MessageChanged(chat, target.ID, target.Part)
+		return map[string]any{}, nil
+	})
+}
+
+func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		Chat, Key string
+		UpTo      string `json:"up_to"`
+	}
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	if p.UpTo != "" {
+		// A mark through a message the Chat does not hold is refused before
+		// its key is used.
+		sl, chat, err := s.slotForChat(p.Chat)
+		if err != nil {
+			return nil, err
+		}
+		if m, err := sl.st.FirstPart(chat, p.UpTo); err != nil {
+			return nil, err
+		} else if m == nil {
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+	}
 	return s.write("markRead", p.Chat, p.Key, func(sl *slot, chat string) (any, error) {
 		latest, err := sl.st.LatestMessage(chat)
+		if p.UpTo != "" {
+			latest, err = sl.st.FirstPart(chat, p.UpTo)
+			if err == nil && latest == nil {
+				err = errors.New("message unknown")
+			}
+		}
 		if err != nil {
 			return nil, NotSent(err)
 		}
 		if err := sl.sess.MarkRead(context.WithoutCancel(ctx), chat, latest); err != nil {
 			return nil, err
 		}
-		sl.st.SetChatUnread(chat, 0)
+		unread := 0
+		if p.UpTo != "" {
+			// Messages from others after the one marked stay unread.
+			unread, _ = sl.st.UnreadAfter(chat, latest.TS)
+		}
+		sl.st.SetChatUnread(chat, unread)
 		if latest != nil {
 			sl.st.SetChatRead(chat, latest.ID, latest.TS)
 		}

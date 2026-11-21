@@ -123,7 +123,7 @@ Each line is one JSON object.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
-`send.status`, `react`, `markRead`, `file.get`, `events.since`, `shutdown`.
+`send.status`, `react`, `unreact`, `markRead`, `file.get`, `events.since`, `shutdown`.
 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
@@ -244,7 +244,12 @@ signed-out account's kept history and its folder, sends a `history.deleted`
 event with that `network` and `account` and empty data, and answers `{}`.
 `accounts` then no longer lists the account. Its write keys stay in
 `writes.db`. For an account that is signed in, or that has no kept history,
-it answers `bad_request`, and for an unknown Network `unknown_network`.
+it answers `bad_request`, and for an unknown Network `unknown_network`. It
+also answers `bad_request`, and removes nothing, while a sign-in on the same
+Network is running: that sign-in could be the same account and join the
+history, and its account is not known until it completes. A caller cancels
+or finishes the sign-in and asks again. While a delete runs, `login.start` on
+that Network answers `login_running`.
 
 ### Paging
 
@@ -354,8 +359,29 @@ a sender and a time and no text, so the Chat shows that something arrived.
 
 ### Writes
 
-`send`, `react` and `markRead` take `chat` and `key`. `send.status` takes
-`account` and `key`, and answers for an account that has signed out too.
+`send`, `react`, `unreact` and `markRead` take `chat` and `key`. `send.status`
+takes `account` and `key`, and answers for an account that has signed out
+too.
+
+A message split into parts is one message with several `part` values, the
+same strings `messages.page` gives (`""` for a message with one part). A
+write names a part as such a string, not as a number.
+
+- `react` takes `message`, `emoji` and an optional `part`, and reacts to that
+  part at the Network. With no `part` it reacts to the message's first part.
+  A part that is not stored answers `not_done` and reaches nothing.
+- `send` takes an optional `reply_to` and `reply_to_part`, with the same rule.
+- `unreact` takes `message`, an optional `part` and an optional `account`,
+  which must be the Chat's account or the answer is `bad_request`. It takes
+  back the account's own reaction on the message: bridgev2 finds it in its
+  record of reactions, the one on that part first, and the program hands it
+  a removal. It answers like `react`, and `not_done` when the account has no
+  reaction there that the bridge knows of.
+- `markRead` takes an optional `up_to`, a message ID in the Chat, and marks
+  the Chat read through that message and no further: messages from others
+  after it stay unread, and `read_up_to` names it. An `up_to` the Chat does
+  not hold answers `bad_request` before the key is used. With no `up_to` it
+  marks through the newest message, as before.
 
 A `send` that is `done` answers `result.message`. When the Network took the
 message and the program could not write its row to `messages.db`, the answer

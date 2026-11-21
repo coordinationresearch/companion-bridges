@@ -220,6 +220,9 @@ func (k *KeptSession) Send(context.Context, string, Outgoing) (*Sent, error) {
 func (k *KeptSession) React(context.Context, string, store.Message, string) error {
 	return NotSent(ErrSignedOut)
 }
+func (k *KeptSession) Unreact(context.Context, string, store.Message) error {
+	return NotSent(ErrSignedOut)
+}
 func (k *KeptSession) MarkRead(context.Context, string, *store.Message) error {
 	return NotSent(ErrSignedOut)
 }
@@ -263,6 +266,8 @@ type Session interface {
 
 	Send(ctx context.Context, chat string, out Outgoing) (*Sent, error)
 	React(ctx context.Context, chat string, target store.Message, emoji string) error
+	// Unreact takes back the account's own reaction on one part of a message.
+	Unreact(ctx context.Context, chat string, target store.Message) error
 	MarkRead(ctx context.Context, chat string, upTo *store.Message) error
 	// FetchOlder asks the Network for messages older than the stored ones.
 	FetchOlder(ctx context.Context, chat string) error
