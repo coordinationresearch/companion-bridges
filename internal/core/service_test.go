@@ -526,6 +526,111 @@ func TestUnknownThingsGetFixedCodes(t *testing.T) {
 	}
 }
 
+// signInAgain runs a whole sign-in for the fixture account and waits for it.
+func (h *harness) signInAgain() {
+	h.t.Helper()
+	h.ok("login.start", map[string]any{"network": "fake", "flow": "qr"})
+	h.fake.steps <- &Step{Type: StepComplete, Account: fakeAccount}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h.svc.mu.Lock()
+		n := len(h.svc.logins)
+		h.svc.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatal("the sign-in did not complete")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A key whose send may have gone out stays unsure after the account signs
+// in again, which replaces the account's folder, and the retry never
+// reaches the Network.
+func TestWriteKeySurvivesSigningInAgain(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	fake.sendErr = errors.New("timed out")
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "K", "text": "x"}); st["status"] != StatusUnsure {
+		t.Fatalf("first: %v", st)
+	}
+	fake.sendErr = nil
+	h.signInAgain()
+	if st := h.ok("send.status", map[string]any{"account": accountKey, "key": "K"}); st["status"] != StatusUnsure {
+		t.Errorf("send.status after signing in again: %v", st)
+	}
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "K", "text": "x"}); st["status"] != StatusUnsure {
+		t.Errorf("retry with the same key: %v", st)
+	}
+	if n := fake.called("send"); n != 1 {
+		t.Errorf("one key reached the Network %d times", n)
+	}
+	// The folder that was replaced held the old device's keys. It is gone.
+	entries, err := os.ReadDir(filepath.Join(dir, "fake"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), asidePrefix) {
+			t.Errorf("a replaced account folder was left behind")
+		}
+	}
+	checkModes(t, dir)
+}
+
+// Signing out removes the account's folder. Its keys stay, without the
+// message text their answers held.
+func TestWriteKeySurvivesLogout(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "done", "text": "kept private"}); st["status"] != StatusDone {
+		t.Fatalf("send: %v", st)
+	}
+	fake.sendErr = errors.New("timed out")
+	h.ok("send", map[string]any{"chat": ownChatID, "key": "K", "text": "x"})
+	fake.sendErr = nil
+	h.ok("logout", map[string]any{"account": accountKey})
+	if st := h.ok("send.status", map[string]any{"account": accountKey, "key": "K"}); st["status"] != StatusUnsure {
+		t.Errorf("send.status after logout: %v", st)
+	}
+	st := h.ok("send.status", map[string]any{"account": accountKey, "key": "done"})
+	if st["status"] != StatusDone || st["result"] != nil {
+		t.Errorf("a done key after logout must keep its state and lose its answer: %v", st)
+	}
+	h.signInAgain()
+	for _, key := range []string{"K", "done"} {
+		h.ok("send", map[string]any{"chat": ownChatID, "key": key, "text": "x"})
+	}
+	if n := fake.called("send"); n != 2 {
+		t.Errorf("two keys reached the Network %d times in all", n)
+	}
+}
+
+// A folder set aside by a sign-in that the program did not live to finish
+// is removed at the next start.
+func TestStartRemovesFoldersSetAside(t *testing.T) {
+	dir, fake := signedIn(t)
+	aside := filepath.Join(dir, "fake", asidePrefix+fakeAccount+"-1700000000")
+	if err := os.MkdirAll(aside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aside, "bridge.db"), []byte(fakeAccount), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	if _, err := os.Stat(aside); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the folder set aside is still there: %v", err)
+	}
+	if accounts := h.ok("accounts", nil)["accounts"].([]any); len(accounts) != 1 {
+		t.Errorf("accounts: %v", accounts)
+	}
+}
+
 // Paging follows the answer's next cursor. No cursor means the start, and
 // more is true only when another page holds something.
 func TestPagingByCursor(t *testing.T) {

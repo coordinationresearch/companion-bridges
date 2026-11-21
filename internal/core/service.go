@@ -40,6 +40,7 @@ type Service struct {
 	networks map[string]Network
 	order    []string
 	journal  *store.Journal
+	writes   *store.Writes
 	out      *protocol.Writer
 	log      io.Writer
 
@@ -78,8 +79,13 @@ func New(dataDir string, build Build, out *protocol.Writer, logw io.Writer, netw
 	if err != nil {
 		return nil, err
 	}
+	writes, err := store.OpenWrites(filepath.Join(dataDir, "writes.db"))
+	if err != nil {
+		journal.Close()
+		return nil, err
+	}
 	s := &Service{
-		dataDir: dataDir, build: build, journal: journal, out: out, log: logw,
+		dataDir: dataDir, build: build, journal: journal, writes: writes, out: out, log: logw,
 		networks: map[string]Network{}, logins: map[string]*slot{}, stop: make(chan struct{}),
 	}
 	for _, n := range networks {
@@ -114,6 +120,9 @@ func (s *Service) Start(ctx context.Context) error {
 			}
 			folder := e.Name()
 			if strings.HasPrefix(folder, asidePrefix) {
+				// A folder moved aside by a newer sign-in holds the old
+				// device's keys, and the stop came before it was removed.
+				s.removeAside(filepath.Join(base, folder))
 				continue
 			}
 			if strings.HasPrefix(folder, pendingPrefix) {
@@ -144,8 +153,9 @@ func (s *Service) settlePending(base, folder string) string {
 		return ""
 	}
 	target := filepath.Join(base, account)
+	aside := ""
 	if _, err := os.Stat(target); err == nil {
-		aside := filepath.Join(base, fmt.Sprintf("%s%s-%d", asidePrefix, account, time.Now().Unix()))
+		aside = filepath.Join(base, fmt.Sprintf("%s%s-%d", asidePrefix, account, time.Now().Unix()))
 		if os.Rename(target, aside) != nil {
 			return folder
 		}
@@ -153,7 +163,21 @@ func (s *Service) settlePending(base, folder string) string {
 	if os.Rename(dir, target) != nil {
 		return folder
 	}
+	if aside != "" {
+		s.removeAside(aside)
+	}
 	return account
+}
+
+// removeAside deletes an account folder that a newer sign-in replaced. It
+// holds the old linked device's keys, so it does not outlive the sign-in.
+func (s *Service) removeAside(dir string) {
+	if !strings.HasPrefix(filepath.Base(dir), asidePrefix) {
+		return
+	}
+	if os.RemoveAll(dir) != nil {
+		s.logf("an older account folder could not be removed")
+	}
 }
 
 func validAccount(a string) bool {
@@ -233,6 +257,7 @@ func (s *Service) Close() {
 	for _, sl := range slots {
 		sl.close()
 	}
+	s.writes.Close()
 	s.journal.Close()
 }
 
@@ -589,11 +614,13 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 		s.abandonLogin(sl)
 		return protocol.Err(protocol.CodeLoginFailed)
 	}
+	aside := ""
 	if old := s.slotFor(sl.network, step.Account); old != nil && old != sl {
 		s.dropSlot(old)
-		aside := filepath.Join(filepath.Dir(old.dir), fmt.Sprintf("%s%s-%d", asidePrefix, step.Account, time.Now().Unix()))
+		aside = filepath.Join(filepath.Dir(old.dir), fmt.Sprintf("%s%s-%d", asidePrefix, step.Account, time.Now().Unix()))
 		if os.Rename(old.dir, aside) != nil {
 			s.logf("an older account folder could not be moved aside")
+			aside = ""
 		}
 	}
 	marker := filepath.Join(sl.dir, markerFile)
@@ -601,6 +628,11 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 		return err
 	}
 	os.Chmod(marker, 0o600)
+	// The new sign-in is complete and marked, so the old device's keys go.
+	// The write keys are in writes.db and stay.
+	if aside != "" {
+		s.removeAside(aside)
+	}
 	sl.mu.Lock()
 	sl.account = step.Account
 	sl.loginCancel = nil
@@ -712,7 +744,12 @@ func (s *Service) logout(ctx context.Context, params json.RawMessage) (any, erro
 	logoutErr := sl.sess.Logout(context.WithoutCancel(ctx))
 	sl.State(StateSignedOut, "")
 	s.dropSlot(sl)
-	// The folder holds the sign-in and the account's history. Both go.
+	// The folder holds the sign-in and the account's history. Both go. The
+	// account's write keys stay in writes.db without what they answered, so
+	// a key from before still never runs twice if the account comes back.
+	if err := s.writes.ForgetResults(sl.network, sl.accountName()); err != nil {
+		s.logf("the answers of old writes were not removed")
+	}
 	base := filepath.Join(s.dataDir, sl.network)
 	if filepath.Dir(sl.dir) == base && filepath.Base(sl.dir) != "" {
 		os.RemoveAll(sl.dir)
@@ -945,7 +982,11 @@ func (s *Service) write(method, chatParam, key string, run func(sl *slot, chat s
 	if key == "" {
 		return nil, protocol.Err(protocol.CodeKeyRequired)
 	}
-	w, started, err := sl.st.BeginWrite(key, method, chat)
+	account := sl.accountName()
+	if account == "" {
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
+	}
+	w, started, err := s.writes.Begin(sl.network, account, key, method, chat)
 	if err != nil {
 		return nil, err
 	}
@@ -958,17 +999,17 @@ func (s *Service) write(method, chatParam, key string, run func(sl *slot, chat s
 	result, runErr := run(sl, chat)
 	switch {
 	case runErr == nil:
-		if err := sl.st.FinishWrite(key, store.WriteDone, result); err != nil {
+		if err := s.writes.Finish(sl.network, account, key, store.WriteDone, result); err != nil {
 			return nil, err
 		}
 	case IsNotSent(runErr):
-		if err := sl.st.FinishWrite(key, store.WriteNotDone, nil); err != nil {
+		if err := s.writes.Finish(sl.network, account, key, store.WriteNotDone, nil); err != nil {
 			return nil, err
 		}
 	default:
 		// Outcome unknown: the key stays started, which reads as unsure.
 	}
-	w, err = sl.st.GetWrite(key)
+	w, err = s.writes.Get(sl.network, account, key)
 	if err != nil {
 		return nil, err
 	}
@@ -1035,11 +1076,16 @@ func (s *Service) sendStatus(params json.RawMessage) (any, error) {
 	if p.Key == "" {
 		return nil, protocol.Err(protocol.CodeKeyRequired)
 	}
-	sl, err := s.slotForAccountID(p.Account)
-	if err != nil {
-		return nil, err
+	// A key outlives its account's folder, so this answers for an account
+	// that has signed out or is signing in again, too.
+	network, account, ok := strings.Cut(p.Account, ":")
+	if !ok || account == "" {
+		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	w, err := sl.st.GetWrite(p.Key)
+	if _, known := s.networks[network]; !known {
+		return nil, protocol.Err(protocol.CodeUnknownNetwork)
+	}
+	w, err := s.writes.Get(network, account, p.Key)
 	if err != nil {
 		return nil, err
 	}

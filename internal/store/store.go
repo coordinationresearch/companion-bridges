@@ -1,12 +1,12 @@
 // Package store is the program's own record of one account's Chats and
-// messages (messages.db) and of the events it has sent (events.db).
+// messages (messages.db), of the events it has sent (events.db) and of the
+// write keys it has seen (writes.db).
 package store
 
 import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"time"
 )
 
 const schema = `
@@ -52,15 +52,6 @@ CREATE INDEX IF NOT EXISTS reactions_ref ON reactions (ref);
 CREATE TABLE IF NOT EXISTS contacts (
 	id TEXT PRIMARY KEY,
 	name TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS writes (
-	key TEXT PRIMARY KEY,
-	method TEXT NOT NULL,
-	chat TEXT NOT NULL,
-	state TEXT NOT NULL,
-	result TEXT NOT NULL DEFAULT '',
-	started_ts INTEGER NOT NULL,
-	finished_ts INTEGER NOT NULL DEFAULT 0
 );
 `
 
@@ -119,20 +110,6 @@ type Message struct {
 	EditedTS  int64      `json:"edited_ts,omitempty"`
 	Gone      bool       `json:"gone,omitempty"`
 	Reactions []Reaction `json:"reactions,omitempty"`
-}
-
-// Write states.
-const (
-	WriteStarted = "started"
-	WriteDone    = "done"
-	WriteNotDone = "not_done"
-)
-
-// Write is the record of one write request key.
-type Write struct {
-	Key, Method, Chat, State string
-	Result                   json.RawMessage
-	StartedTS, FinishedTS    int64
 }
 
 // Store is one account's messages.db.
@@ -491,66 +468,4 @@ func (s *Store) Counts() (chats, messages int, err error) {
 	}
 	err = s.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&messages)
 	return
-}
-
-func scanWrite(row interface{ Scan(...any) error }) (*Write, error) {
-	var w Write
-	var result string
-	err := row.Scan(&w.Key, &w.Method, &w.Chat, &w.State, &result, &w.StartedTS, &w.FinishedTS)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if result != "" {
-		w.Result = json.RawMessage(result)
-	}
-	return &w, nil
-}
-
-// GetWrite returns the record of a request key, or nil when the key never started.
-func (s *Store) GetWrite(key string) (*Write, error) {
-	return scanWrite(s.db.QueryRow(`SELECT key, method, chat, state, result, started_ts, finished_ts FROM writes WHERE key = ?`, key))
-}
-
-// BeginWrite records a key as started. started is false when the key was
-// already there, and the earlier record comes back.
-func (s *Store) BeginWrite(key, method, chat string) (w *Write, started bool, err error) {
-	now := time.Now().UnixMilli()
-	res, err := s.db.Exec(`INSERT INTO writes (key, method, chat, state, started_ts) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
-		key, method, chat, WriteStarted, now)
-	if err != nil {
-		return nil, false, err
-	}
-	n, _ := res.RowsAffected()
-	w, err = s.GetWrite(key)
-	if err != nil {
-		return nil, false, err
-	}
-	if w == nil {
-		return nil, false, errors.New("write record missing after insert")
-	}
-	return w, n == 1, nil
-}
-
-// FinishWrite records a started key's outcome.
-func (s *Store) FinishWrite(key, state string, result any) error {
-	var encoded string
-	if result != nil {
-		b, err := json.Marshal(result)
-		if err != nil {
-			return err
-		}
-		encoded = string(b)
-	}
-	res, err := s.db.Exec(`UPDATE writes SET state = ?, result = ?, finished_ts = ? WHERE key = ? AND state = ?`,
-		state, encoded, time.Now().UnixMilli(), key, WriteStarted)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return errors.New("write was not in the started state")
-	}
-	return nil
 }

@@ -1,0 +1,124 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+// Write states.
+const (
+	WriteStarted = "started"
+	WriteDone    = "done"
+	WriteNotDone = "not_done"
+)
+
+// Write is the record of one write request key.
+type Write struct {
+	Key, Method, Chat, State string
+	Result                   json.RawMessage
+	StartedTS, FinishedTS    int64
+}
+
+// Writes is writes.db: every write key the program has seen, by Network and
+// account. It sits in the data folder and not in an account's folder, because
+// signing in again replaces that folder and signing out removes it, and a key
+// that was started must never read as new after either.
+type Writes struct{ db *sql.DB }
+
+// OpenWrites opens or creates writes.db at path with mode 600.
+func OpenWrites(path string) (*Writes, error) {
+	db, err := OpenDB(path)
+	if err != nil {
+		return nil, err
+	}
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS writes (
+		network TEXT NOT NULL,
+		account TEXT NOT NULL,
+		key TEXT NOT NULL,
+		method TEXT NOT NULL,
+		chat TEXT NOT NULL,
+		state TEXT NOT NULL,
+		result TEXT NOT NULL DEFAULT '',
+		started_ts INTEGER NOT NULL,
+		finished_ts INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (network, account, key)
+	)`)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Writes{db: db}, nil
+}
+
+// Close closes the database.
+func (w *Writes) Close() error { return w.db.Close() }
+
+// Get returns the record of a request key, or nil when the key never started.
+func (w *Writes) Get(network, account, key string) (*Write, error) {
+	var out Write
+	var result string
+	err := w.db.QueryRow(`SELECT key, method, chat, state, result, started_ts, finished_ts FROM writes
+		WHERE network = ? AND account = ? AND key = ?`, network, account, key).
+		Scan(&out.Key, &out.Method, &out.Chat, &out.State, &result, &out.StartedTS, &out.FinishedTS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if result != "" {
+		out.Result = json.RawMessage(result)
+	}
+	return &out, nil
+}
+
+// Begin records a key as started. started is false when the key was already
+// there, and the earlier record comes back.
+func (w *Writes) Begin(network, account, key, method, chat string) (rec *Write, started bool, err error) {
+	res, err := w.db.Exec(`INSERT INTO writes (network, account, key, method, chat, state, started_ts)
+		VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+		network, account, key, method, chat, WriteStarted, time.Now().UnixMilli())
+	if err != nil {
+		return nil, false, err
+	}
+	n, _ := res.RowsAffected()
+	rec, err = w.Get(network, account, key)
+	if err != nil {
+		return nil, false, err
+	}
+	if rec == nil {
+		return nil, false, errors.New("write record missing after insert")
+	}
+	return rec, n == 1, nil
+}
+
+// Finish records a started key's outcome.
+func (w *Writes) Finish(network, account, key, state string, result any) error {
+	var encoded string
+	if result != nil {
+		b, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		encoded = string(b)
+	}
+	res, err := w.db.Exec(`UPDATE writes SET state = ?, result = ?, finished_ts = ?
+		WHERE network = ? AND account = ? AND key = ? AND state = ?`,
+		state, encoded, time.Now().UnixMilli(), network, account, key, WriteStarted)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return errors.New("write was not in the started state")
+	}
+	return nil
+}
+
+// ForgetResults drops what an account's writes answered, which can hold
+// message text, and keeps each key with its state. Signing out calls it.
+func (w *Writes) ForgetResults(network, account string) error {
+	_, err := w.db.Exec(`UPDATE writes SET result = '' WHERE network = ? AND account = ?`, network, account)
+	return err
+}
