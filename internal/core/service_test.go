@@ -30,7 +30,12 @@ type fakeNet struct {
 	calls    []string
 	sendErr  error
 	panicNow bool
-	steps    chan *Step
+	// blockMarker makes the write of a finished sign-in's marker file fail.
+	blockMarker bool
+	// failStore closes the account's store just after the Network takes a
+	// send, so the message cannot be recorded.
+	failStore bool
+	steps     chan *Step
 	// openGate, when set, holds every Open until it closes.
 	openGate chan struct{}
 }
@@ -106,6 +111,10 @@ func (s *fakeSess) LoginWait(ctx context.Context) (*Step, error) {
 			s.account = step.Account
 			if err := os.WriteFile(filepath.Join(s.dir, "bridge.db"), []byte(step.Account), 0o600); err != nil {
 				return nil, err
+			}
+			if s.net.blockMarker {
+				// A folder where the marker file goes makes its write fail.
+				os.Mkdir(filepath.Join(s.dir, markerFile), 0o700)
 			}
 		}
 		return step, nil
@@ -619,6 +628,38 @@ func TestWriteKeySurvivesLogout(t *testing.T) {
 	}
 	if n := fake.called("send"); n != 2 {
 		t.Errorf("two keys reached the Network %d times in all", n)
+	}
+}
+
+// When a second sign-in for an account cannot be marked complete, the first
+// one's folder must not have been moved aside yet: the next start removes
+// every folder set aside and every pending folder with no marker, which
+// would leave the account with no sign-in at all.
+func TestSignInAgainThatCannotBeMarkedKeepsTheOldFolder(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	fake.blockMarker = true
+	h.signInAgain() // returns when the sign-in is no longer listed
+	if n := fake.called("cancel"); n != 1 {
+		t.Errorf("the sign-in that could not be marked was cancelled %d times, want 1", n)
+	}
+	old := filepath.Join(dir, "fake", fakeAccount, "bridge.db")
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("the old account folder was touched: %v", err)
+	}
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "after", "text": "x"}); st["status"] != StatusDone {
+		t.Errorf("the account that stayed signed in cannot send: %v", st)
+	}
+	h.svc.Close()
+	h2 := start(t, dir, newFake())
+	defer h2.svc.Close()
+	accounts := h2.ok("accounts", nil)["accounts"].([]any)
+	if len(accounts) != 1 || accounts[0].(map[string]any)["state"] != StateConnected {
+		t.Fatalf("after a restart the account is gone: %v", accounts)
+	}
+	entries, _ := os.ReadDir(filepath.Join(dir, "fake"))
+	if len(entries) != 1 || entries[0].Name() != fakeAccount {
+		t.Errorf("the Network's folder holds more than the account: %v", entries)
 	}
 }
 

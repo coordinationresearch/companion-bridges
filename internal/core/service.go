@@ -745,7 +745,7 @@ func (s *Service) stepOut(sl *slot, step *Step) map[string]any {
 }
 
 // afterStep settles a complete step: the folder is marked with its account,
-// and an older folder for the same account steps aside.
+// and then an older folder for the same account is moved aside and removed.
 func (s *Service) afterStep(sl *slot, step *Step) error {
 	if step.Type != StepComplete {
 		return nil
@@ -754,24 +754,29 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 		s.abandonLogin(sl)
 		return protocol.Err(protocol.CodeLoginFailed)
 	}
-	aside := ""
-	if old := s.slotFor(sl.network, step.Account); old != nil && old != sl {
-		s.dropSlot(old)
-		aside = filepath.Join(filepath.Dir(old.dir), fmt.Sprintf("%s%s-%d", asidePrefix, step.Account, time.Now().Unix()))
-		if os.Rename(old.dir, aside) != nil {
-			s.logf("an older account folder could not be moved aside")
-			aside = ""
-		}
-	}
+	// The marker comes first. Start removes a pending folder with no marker
+	// and every folder set aside, so an old folder moved aside before a
+	// marker write that then failed would take both sign-ins with it. With
+	// the marker written, a stop at any later point leaves a start that
+	// settles the new folder; with the write failed, the old folder has not
+	// been touched and the account stays signed in.
 	marker := filepath.Join(sl.dir, markerFile)
 	if err := os.WriteFile(marker, []byte(step.Account+"\n"), 0o600); err != nil {
-		return err
+		s.logf("a sign-in could not be marked complete")
+		s.abandonLogin(sl)
+		return protocol.Err(protocol.CodeLoginFailed)
 	}
 	os.Chmod(marker, 0o600)
 	// The new sign-in is complete and marked, so the old device's keys go.
 	// The write keys are in writes.db and stay.
-	if aside != "" {
-		s.removeAside(aside)
+	if old := s.slotFor(sl.network, step.Account); old != nil && old != sl {
+		s.dropSlot(old)
+		aside := filepath.Join(filepath.Dir(old.dir), fmt.Sprintf("%s%s-%d", asidePrefix, step.Account, time.Now().Unix()))
+		if os.Rename(old.dir, aside) != nil {
+			s.logf("an older account folder could not be moved aside")
+		} else {
+			s.removeAside(aside)
+		}
 	}
 	sl.mu.Lock()
 	sl.account = step.Account
