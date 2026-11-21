@@ -889,6 +889,46 @@ func TestHelloNamesTheJournalInstance(t *testing.T) {
 	}
 }
 
+// A writes.db that was lost and made new answers never_started for a key
+// that was sent. Only its instance ID in hello tells a caller so.
+func TestHelloNamesTheWritesInstance(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	first := h.ok("hello", nil)
+	id, _ := first["writes_instance"].(string)
+	if len(id) < 16 || id == first["instance"] {
+		t.Fatalf("hello has no ID for writes.db of its own: %v", first)
+	}
+	if st := h.ok("send", map[string]any{"chat": ownChatID, "key": "sent", "text": "x"}); st["status"] != StatusDone {
+		t.Fatalf("send: %v", st)
+	}
+	h.svc.Close()
+
+	h2 := start(t, dir, newFake())
+	if again := h2.ok("hello", nil); again["writes_instance"] != id {
+		t.Error("the ID of writes.db changed across a restart")
+	}
+	h2.svc.Close()
+
+	for _, name := range []string{"writes.db", "writes.db-wal", "writes.db-shm"} {
+		os.Remove(filepath.Join(dir, name))
+	}
+	h3 := start(t, dir, newFake())
+	defer h3.svc.Close()
+	remade := h3.ok("hello", nil)
+	if remade["writes_instance"] == id || remade["writes_instance"] == "" {
+		t.Errorf("a new writes.db kept the old ID: %v", remade["writes_instance"])
+	}
+	if remade["instance"] != first["instance"] {
+		t.Error("a new writes.db changed the journal's ID")
+	}
+	// This answer is why the ID matters: the key was sent, and the new file
+	// cannot know it.
+	if st := h3.ok("send.status", map[string]any{"account": accountKey, "key": "sent"}); st["status"] != StatusNeverStarted {
+		t.Errorf("a key from the lost file: %v", st)
+	}
+}
+
 // Two sign-ins asked for at the same moment must not both start.
 func TestTwoSignInsAtOnce(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")

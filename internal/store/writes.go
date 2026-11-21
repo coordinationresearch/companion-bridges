@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"time"
@@ -25,7 +27,10 @@ type Write struct {
 // account. It sits in the data folder and not in an account's folder, because
 // signing in again replaces that folder and signing out removes it, and a key
 // that was started must never read as new after either.
-type Writes struct{ db *sql.DB }
+type Writes struct {
+	db       *sql.DB
+	instance string
+}
 
 // OpenWrites opens or creates writes.db at path with mode 600.
 func OpenWrites(path string) (*Writes, error) {
@@ -49,8 +54,33 @@ func OpenWrites(path string) (*Writes, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Writes{db: db}, nil
+	// The instance ID is made once, with the file. A file that was lost and
+	// made new answers never_started for every old key, and only a changed
+	// ID tells a caller that this is a lost record and not a key that never
+	// ran.
+	fresh := make([]byte, 16)
+	if _, err := rand.Read(fresh); err != nil {
+		db.Close()
+		return nil, err
+	}
+	var instance string
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS writes_file (id INTEGER PRIMARY KEY CHECK (id = 1), instance TEXT NOT NULL)`)
+	if err == nil {
+		_, err = db.Exec(`INSERT INTO writes_file (id, instance) VALUES (1, ?) ON CONFLICT DO NOTHING`, hex.EncodeToString(fresh))
+	}
+	if err == nil {
+		err = db.QueryRow(`SELECT instance FROM writes_file WHERE id = 1`).Scan(&instance)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Writes{db: db, instance: instance}, nil
 }
+
+// Instance names this writes.db. It stays the same across restarts and
+// changes only when the file is made new.
+func (w *Writes) Instance() string { return w.instance }
 
 // Close closes the database.
 func (w *Writes) Close() error { return w.db.Close() }

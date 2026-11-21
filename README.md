@@ -174,6 +174,13 @@ The field is absent when the row was written. A caller that sees
 `stored: false` keeps `result.message` as its only copy: `messages.page` will
 not show that send, and the message must not be sent again under a new key.
 
+`hello` carries `writes_instance`, an ID made with `writes.db`. It stays the
+same across restarts and changes only when `writes.db` is made new. A new file
+answers `never_started` for every key the old one held, sent or not. So a
+caller keeps the last `writes_instance` it saw, and when `hello` gives another
+value it treats every key it sent before as unknown: it never sends one of
+them again without asking the Owner.
+
 IDs:
 
 - account: `<network>:<account>`, such as `whatsapp:15555550100`

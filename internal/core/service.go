@@ -613,6 +613,9 @@ func (s *Service) hello() (any, error) {
 		"program": "companion-bridges", "protocol": protocol.Version,
 		"version": s.build.Version, "commit": s.build.Commit, "source": s.build.Source,
 		"networks": nets, "seq": latest, "instance": s.journal.Instance(),
+		// A changed value means writes.db was made new and every key from
+		// before it is unknown, not never started.
+		"writes_instance": s.writes.Instance(),
 	}, nil
 }
 
