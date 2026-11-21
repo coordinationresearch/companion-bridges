@@ -98,6 +98,60 @@ func TestCrashLogUnderTheLimitIsKept(t *testing.T) {
 	}
 }
 
+// crash.log is bounded within a run too. The check empties a file over the
+// limit while the descriptor that other code writes to stays open, and the
+// next write starts the file again.
+func TestCrashLogIsTrimmedDuringARun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), crashLogName)
+	f, err := openCrashLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fmt.Fprintln(f, "fixture early line")
+	if trimCrashLog(path) {
+		t.Error("a crash log under the limit was emptied")
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go watchCrashLog(path, 10*time.Millisecond, stop)
+	// A library that never stops writing: far more than the limit in all.
+	chunk := bytes.Repeat([]byte("x"), 64<<10)
+	largest := int64(0)
+	for i := 0; i < 200; i++ {
+		if _, err := f.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(path); err == nil && info.Size() > largest {
+			largest = info.Size()
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if largest > 4*crashLogLimit {
+		t.Errorf("crash.log reached %d bytes during the run, with a limit of %d", largest, crashLogLimit)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		info, err := os.Stat(path)
+		if err == nil && info.Size() <= crashLogLimit {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("crash.log stayed over the limit")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// What is written after a trim is kept, from the start of the file.
+	os.Truncate(path, 0)
+	fmt.Fprintln(f, "fixture line after the trim")
+	if got, _ := os.ReadFile(path); string(got) != "fixture line after the trim\n" {
+		t.Errorf("crash.log holds %d bytes after a trim and one line", len(got))
+	}
+	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
+		t.Errorf("crash.log has mode %o, want 600", info.Mode().Perm())
+	}
+}
+
 // The request loop returns only once its running requests are answered. A
 // request stuck on the Network must not hold the exit after stdin ends, a
 // shutdown request or a signal: each waits the same limit and no longer.

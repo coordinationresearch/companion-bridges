@@ -96,8 +96,12 @@ its value and stack, which can hold IDs. So once `serve` or `pair` holds the
 data folder, it points file descriptor 2 at `<dir>/crash.log`, mode 600, and
 writes its own fixed lines to a saved copy of the old descriptor. Anything
 else that writes to stderr, the Go runtime and the libraries included, lands
-in that file and not on the stream Companion reads. The file is emptied at
-start when it is over 1 MB. It can hold IDs, so keep it out of reports. Such a
+in that file and not on the stream Companion reads. The file is emptied when
+it is over 1 MB: at start, and every 30 seconds while the program runs. The
+runtime and the libraries write to descriptor 2 directly, so the program
+cannot stop a write at the limit, and the file can pass 1 MB by what is
+written within those 30 seconds. A pipe that counted bytes would lose the
+report of the crash the file is for. It can hold IDs, so keep it out of reports. Such a
 panic ends the program with exit code 2 and nothing on stderr, and the report
 is at the end of `crash.log`.
 
@@ -297,5 +301,10 @@ The error codes are the constants in `internal/protocol/protocol.go`.
     go test ./...
 
 The tests run on a fake Network and never touch the internet.
+
+`messages.db` carries its layout's version, and a binary refuses a file from
+a newer layout. Binaries from before commit c4fa4f7 have no such check and
+open any folder. So a change to the layout must either keep those old
+binaries' writes working on the new layout, or add a refusal that they obey.
 
 `go.mod` pins the connector and mautrix-go to exact commits.
