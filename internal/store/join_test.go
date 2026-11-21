@@ -1,9 +1,54 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 )
+
+// The join's commit is written through to the drive, as writes.db's are,
+// because the old folder goes right after it: a power cut must not keep the
+// removal and lose the join. The store's other commits stay as they were.
+func TestJoinHistoryCommitsThroughToTheDrive(t *testing.T) {
+	dir := t.TempDir()
+	kept, err := Open(filepath.Join(dir, "kept.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := kept.EnsureChat("c1", "", "dm"); err != nil {
+		t.Fatal(err)
+	}
+	kept.Close()
+	to, err := Open(filepath.Join(dir, "new.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer to.Close()
+	read := func(q interface {
+		QueryRow(string, ...any) *sql.Row
+	}) (sync, full, ckpt int) {
+		q.QueryRow(`PRAGMA synchronous`).Scan(&sync)
+		q.QueryRow(`PRAGMA fullfsync`).Scan(&full)
+		q.QueryRow(`PRAGMA checkpoint_fullfsync`).Scan(&ckpt)
+		return
+	}
+	before := [3]int{}
+	before[0], before[1], before[2] = read(to.db)
+	var at [3]int
+	joinCommitting = func(tx *sql.Tx) { at[0], at[1], at[2] = read(tx) }
+	defer func() { joinCommitting = nil }()
+	if err := to.JoinHistory(filepath.Join(dir, "kept.db")); err != nil {
+		t.Fatal(err)
+	}
+	if at != [3]int{2, 1, 1} {
+		t.Errorf("synchronous, fullfsync and checkpoint_fullfsync at the join's commit: %v, want [2 1 1]", at)
+	}
+	after := [3]int{}
+	after[0], after[1], after[2] = read(to.db)
+	if after != before {
+		t.Errorf("the store's settings after the join: %v, were %v", after, before)
+	}
+}
 
 // JoinHistory reads the other file through one attach and never opens it as
 // a store of its own, which would write to it: it joins while another

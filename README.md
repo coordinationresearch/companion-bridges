@@ -262,7 +262,10 @@ old folder that was not open is brought to this layout first, as opening it
 would. Every Chat,
 message, reaction, member and name the new store lacks
 is copied in, a Chat or message the new sign-in already brought keeps its new
-row, and files fetched before are linked into the new folder. When the join
+row, and files fetched before are linked into the new folder. The join's
+commit is written through to the drive (`fullfsync`), as `writes.db`'s are,
+before the old folder goes, so a power cut cannot keep the removal and lose
+the join. The store's other commits are not. When the join
 fails the sign-in is undone, its device signed out and `login_failed`
 answered, and the old folder stays as it was and opens again. The new
 sign-in's mark as complete goes before its device is signed out, so a stop

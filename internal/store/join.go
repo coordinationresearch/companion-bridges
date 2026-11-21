@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -65,6 +67,24 @@ func (s *Store) JoinHistory(path string) error {
 	if version != len(migrations) {
 		return errors.New("the other messages.db is not at this layout")
 	}
+	// The old folder is removed right after the join, so the join's commit
+	// is written through to the drive (F_FULLFSYNC), as writes.db's are: a
+	// power cut must not keep the removal and lose the join. The store's own
+	// settings come back after, so its other commits cost what they did.
+	var sync, full, ckpt int
+	if err := conn.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&sync); err != nil {
+		return err
+	}
+	if err := conn.QueryRowContext(ctx, `PRAGMA fullfsync`).Scan(&full); err != nil {
+		return err
+	}
+	if err := conn.QueryRowContext(ctx, `PRAGMA checkpoint_fullfsync`).Scan(&ckpt); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA synchronous = FULL; PRAGMA fullfsync = 1; PRAGMA checkpoint_fullfsync = 1`); err != nil {
+		return err
+	}
+	defer conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA synchronous = %d; PRAGMA fullfsync = %d; PRAGMA checkpoint_fullfsync = %d`, sync, full, ckpt))
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -75,8 +95,14 @@ func (s *Store) JoinHistory(path string) error {
 			return err
 		}
 	}
+	if joinCommitting != nil {
+		joinCommitting(tx)
+	}
 	return tx.Commit()
 }
+
+// joinCommitting, when a test sets it, runs just before the join commits.
+var joinCommitting func(*sql.Tx)
 
 // Upgrade brings the messages.db at path to this layout. Nothing else may
 // have the file open: JoinHistory needs it at this layout, and a store open
