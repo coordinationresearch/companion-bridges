@@ -3,6 +3,9 @@ package bridge
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -160,6 +163,56 @@ func TestWhatsAppHandles(t *testing.T) {
 		if got := (WhatsApp{}).Handle(networkid.UserID(user)); got != want {
 			t.Errorf("%q: got %+v, want %+v", user, got, want)
 		}
+	}
+}
+
+// A folder with kept history opens with no bridge. Its Session gives Handles
+// by the Network's rule, finds files fetched before the sign-out, and
+// reaches nothing on the Network.
+func TestKeptSessionReadsWithoutABridge(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	n := &Network{Adapter: WhatsApp{}}
+	sess, err := n.OpenKept(ctx, dir, st, fixtureAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bridge.db")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("OpenKept made a bridge database: %v", err)
+	}
+	if sess.Account() != fixtureAccount || sess.Handle(fixtureOther).Kind != core.HandlePhone || sess.Handle("lid-900000000000001").Kind != core.HandleNetworkID {
+		t.Errorf("account or Handles: %q %+v", sess.Account(), sess.Handle(fixtureOther))
+	}
+	files := filepath.Join(dir, "files")
+	if err := store.EnsureDir(files); err != nil {
+		t.Fatal(err)
+	}
+	uploaded := "mxc://" + serverName + "/u0011"
+	fetched := "mxc://" + serverName + "/00aa"
+	for _, path := range []string{filepath.Join(files, "u0011"), fetchedPath(fetched, files)} {
+		if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for uri, want := range map[string]bool{uploaded: true, fetched: true, "mxc://" + serverName + "/00bb": false} {
+		path, err := sess.File(ctx, store.Message{ID: "m1", File: &store.File{URI: uri}}, files)
+		if want != (err == nil && path != "") {
+			t.Errorf("%s: %q %v", uri, path, err)
+		}
+		if !want && !errors.Is(err, core.ErrSignedOut) {
+			t.Errorf("a file never fetched: %v", err)
+		}
+	}
+	if _, err := sess.Send(ctx, fixtureOwnChat, core.Outgoing{Text: "fixture"}); !core.IsNotSent(err) {
+		t.Errorf("send: %v", err)
+	}
+	if sess.IsOwnChat(fixtureOwnChat) || sess.FetchOlder(ctx, fixtureChat) == nil || sess.Logout(ctx) == nil {
+		t.Error("a kept Session reached for the Network")
 	}
 }
 

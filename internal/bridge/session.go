@@ -67,7 +67,37 @@ type Network struct {
 	CallLog io.Writer
 }
 
-func (n *Network) Name() string       { return n.Adapter.Name() }
+func (n *Network) Name() string { return n.Adapter.Name() }
+
+// OpenKept implements core.Network. A folder with kept history has no
+// bridge.db, so no bridge runs: the Session reads Handles by the Adapter's
+// rule and files from what was fetched before the sign-out.
+func (n *Network) OpenKept(ctx context.Context, dir string, st *store.Store, account string) (core.Session, error) {
+	files := &matrix{dir: dir}
+	return &core.KeptSession{
+		Name:     account,
+		HandleOf: func(user string) core.Handle { return n.Adapter.Handle(networkid.UserID(user)) },
+		StoredFile: func(m store.Message, fetched string) string {
+			if m.File == nil || m.File.URI == "" {
+				return ""
+			}
+			path := files.localPath(id.ContentURIString(m.File.URI))
+			if path == "" {
+				path = fetchedPath(m.File.URI, fetched)
+			}
+			if info, err := os.Stat(path); err != nil || info.IsDir() {
+				return ""
+			}
+			return path
+		},
+	}, nil
+}
+
+// fetchedPath is where file.get puts a file it fetched from the Network.
+func fetchedPath(uri, dir string) string {
+	sum := sha256.Sum256([]byte(uri))
+	return filepath.Join(dir, "d"+hex.EncodeToString(sum[:16]))
+}
 func (n *Network) Flows() []core.Flow { return n.Adapter.Flows() }
 
 // Session is one account folder running one bridge.
@@ -716,8 +746,7 @@ func (s *Session) File(ctx context.Context, m store.Message, dir string) (string
 	if local := s.mx.localPath(uri); local != "" {
 		return local, nil
 	}
-	sum := sha256.Sum256([]byte(m.File.URI))
-	dest := filepath.Join(dir, "d"+hex.EncodeToString(sum[:16]))
+	dest := fetchedPath(m.File.URI, dir)
 	if _, err := os.Stat(dest); err == nil {
 		return dest, nil
 	}

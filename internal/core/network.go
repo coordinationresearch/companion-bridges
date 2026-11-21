@@ -180,6 +180,69 @@ type Network interface {
 	// Open starts a Session on one account folder. The folder may hold a
 	// signed-in account, or be empty and waiting for a sign-in.
 	Open(ctx context.Context, dir string, st *store.Store, sink Sink) (Session, error)
+	// OpenKept opens an account folder that holds only kept history: the
+	// account signed out and its keys are gone. The Session answers from the
+	// store and refuses every write, sign-in and fetch. A KeptSession is one.
+	OpenKept(ctx context.Context, dir string, st *store.Store, account string) (Session, error)
+}
+
+// ErrSignedOut is what a KeptSession answers to anything that needs the
+// Network.
+var ErrSignedOut = errors.New("the account signed out and kept its history")
+
+// KeptSession is the Session of an account that signed out and kept its
+// history. It holds no sign-in, so it can reach nothing on the Network.
+type KeptSession struct {
+	Name string
+	// HandleOf is the Network's rule for its user IDs. Nil gives every ID as
+	// a network_id Handle.
+	HandleOf func(user string) Handle
+	// StoredFile returns the path of a message's file when it was fetched
+	// before the account signed out, and "" otherwise. May be nil.
+	StoredFile func(m store.Message, dir string) string
+}
+
+func (k *KeptSession) Account() string              { return k.Name }
+func (k *KeptSession) OwnChats() []string           { return nil }
+func (k *KeptSession) IsOwnChat(string) bool        { return false }
+func (k *KeptSession) LoginCancel()                 {}
+func (k *KeptSession) Logout(context.Context) error { return ErrSignedOut }
+func (k *KeptSession) Close()                       {}
+
+func (k *KeptSession) LoginStart(context.Context, string) (*Step, error) { return nil, ErrSignedOut }
+func (k *KeptSession) LoginWait(context.Context) (*Step, error)          { return nil, ErrSignedOut }
+func (k *KeptSession) LoginSubmit(context.Context, map[string]string) (*Step, error) {
+	return nil, ErrSignedOut
+}
+func (k *KeptSession) Send(context.Context, string, Outgoing) (*Sent, error) {
+	return nil, NotSent(ErrSignedOut)
+}
+func (k *KeptSession) React(context.Context, string, store.Message, string) error {
+	return NotSent(ErrSignedOut)
+}
+func (k *KeptSession) MarkRead(context.Context, string, *store.Message) error {
+	return NotSent(ErrSignedOut)
+}
+func (k *KeptSession) FetchOlder(context.Context, string) error { return ErrSignedOut }
+
+// ReachedStart is false: what the Network said about a Chat's history was
+// kept with the sign-in, and went with it.
+func (k *KeptSession) ReachedStart(context.Context, string) bool { return false }
+
+func (k *KeptSession) Handle(user string) Handle {
+	if k.HandleOf == nil {
+		return NetworkIDHandle(user)
+	}
+	return k.HandleOf(user)
+}
+
+func (k *KeptSession) File(_ context.Context, m store.Message, dir string) (string, error) {
+	if k.StoredFile != nil {
+		if path := k.StoredFile(m, dir); path != "" {
+			return path, nil
+		}
+	}
+	return "", ErrSignedOut
 }
 
 // Session is one account folder's live connection.

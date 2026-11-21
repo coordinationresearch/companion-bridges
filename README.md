@@ -48,6 +48,7 @@ mode 600, so only the Mac account that ran the program can read them:
     <dir>/<network>/<account>/bridge.db      the connector's sign-in and state
     <dir>/<network>/<account>/messages.db    Chats and messages
     <dir>/<network>/<account>/files/         files fetched on request
+    <dir>/<network>/<account>/kept           marks an account signed out with its history kept
 
 One process uses a data folder at a time. `serve` and `pair` take an exclusive
 lock on `<dir>/lock` before they open anything. A second process prints one
@@ -78,8 +79,8 @@ power cut cannot lose the record that a send had started.
 
 When an account signs in again, its old folder is removed once the new sign-in
 is complete, because it holds the old linked device's keys. Signing out removes
-the account's folder. The account's write keys stay in `writes.db`, without
-the answers they gave.
+the account's folder, unless it keeps the history (see "Signing out" below).
+The account's write keys stay in `writes.db`, without the answers they gave.
 
 A stop in the middle of signing in again can leave the new sign-in's folder
 beside the old one. At start the program settles every such folder before it
@@ -121,11 +122,12 @@ Each line is one JSON object.
 `hello` reports `protocol: 2`.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
-`logout`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
+`logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
 `send.status`, `react`, `markRead`, `file.get`, `events.since`, `shutdown`.
 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
-`message.new`, `message.changed`, `message.gone`, `sync.progress`.
+`message.new`, `message.changed`, `message.gone`, `sync.progress`,
+`history.deleted`.
 
 ### Events and replay
 
@@ -177,6 +179,47 @@ An account name comes from the Network. A sign-in fails, with the code
 `login_failed` or a `login.step` of type `failed`, when the name is empty,
 starts with `.`, or holds `#`, `/`, a backslash or a control character. One sign-in runs per Network at a time, and a second
 `login.start` gets `login_running`.
+
+### Signing out
+
+`logout` takes `account` and an optional `keep_history`, false by default. It
+signs out at the Network and answers `network_told`, false when the Network
+could not be told.
+
+Without `keep_history` the account's folder goes, its history with it. An
+`account.state` event with state `signed_out` follows, and `accounts` no
+longer lists the account.
+
+With `keep_history: true` the program removes everything in the folder that
+could sign in or decrypt, which is everything but `messages.db` (with its WAL
+files), `files/` and two marker files: the connector's `bridge.db`, which
+holds WhatsApp's device keys and session store, goes whole, and so does any
+other file a connector left there. It keeps the Chats, messages, members,
+names and the files fetched before. The folder is marked with a file named
+`kept` before anything is removed, so a stop part way is finished at the next
+start, before the folder opens. Then:
+
+- An `account.state` event carries state `signed_out`, no code and
+  `history: true`.
+- `accounts` lists the account with state `signed_out` and `history: true`,
+  after a restart too. A signed-in account has no `history` field.
+- `chats.list`, `chats.get`, `messages.page`, `messages.get` and `file.get`
+  answer from the store. `own_chat` is false on every Chat and absent on the
+  account. `messages.page` answers `start: false`, because what the Network
+  said about a Chat's history went with the sign-in. `file.get` answers a
+  file fetched before the sign-out and `not_signed_in` for any other.
+- `send`, `react`, `markRead` and `messages.page` with `older: true` answer
+  `not_signed_in` and reach nothing. A refused write leaves no key.
+  `send.status` answers as before.
+- `logout` for the account answers `bad_request`.
+
+`history.delete` takes `network` and `account`, the account's name as the
+`account` field of an `accounts` row gives it, or its `id`. It removes a
+signed-out account's kept history and its folder, sends a `history.deleted`
+event with that `network` and `account` and empty data, and answers `{}`.
+`accounts` then no longer lists the account. Its write keys stay in
+`writes.db`. For an account that is signed in, or that has no kept history,
+it answers `bad_request`, and for an unknown Network `unknown_network`.
 
 ### Paging
 

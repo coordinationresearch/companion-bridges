@@ -93,6 +93,23 @@ func (f *fakeNet) Open(ctx context.Context, dir string, st *store.Store, sink Si
 	return s, nil
 }
 
+// OpenKept gives a folder with kept history the fake's Handle rule, and the
+// files a test put in its files folder under a message's ID.
+func (f *fakeNet) OpenKept(ctx context.Context, dir string, st *store.Store, account string) (Session, error) {
+	f.note("open kept")
+	return &KeptSession{
+		Name:     account,
+		HandleOf: (&fakeSess{}).Handle,
+		StoredFile: func(m store.Message, files string) string {
+			path := filepath.Join(files, m.ID)
+			if _, err := os.Stat(path); err != nil {
+				return ""
+			}
+			return path
+		},
+	}, nil
+}
+
 func (s *fakeSess) Account() string { return s.account }
 func (s *fakeSess) OwnChats() []string {
 	if s.account == "" {

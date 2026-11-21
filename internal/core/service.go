@@ -26,7 +26,10 @@ const (
 	pendingPrefix = ".pending-"
 	asidePrefix   = ".old-"
 	markerFile    = "account"
-	idSep         = "##"
+	// keptFile marks an account folder that holds only kept history: the
+	// account signed out and everything that could sign in or decrypt is gone.
+	keptFile = "kept"
+	idSep    = "##"
 )
 
 // Build says what the program is.
@@ -76,6 +79,9 @@ type slot struct {
 	dir     string
 	sess    Session
 	st      *store.Store
+	// kept is set for an account that signed out and kept its history. Its
+	// Session is a KeptSession, and it never changes for the slot's life.
+	kept bool
 
 	mu          sync.Mutex
 	state       string
@@ -360,6 +366,41 @@ func validAccount(a string) bool {
 	return true
 }
 
+// isKept reports whether an account folder holds only kept history.
+func isKept(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, keptFile))
+	return err == nil
+}
+
+// keptNames are the only entries a folder with kept history holds: the
+// Chats and messages, the files fetched for them, and the folder's markers.
+var keptNames = map[string]bool{
+	"messages.db": true, "messages.db-wal": true, "messages.db-shm": true,
+	"files": true, keptFile: true, markerFile: true,
+}
+
+// removeKeys removes everything in an account folder but its history. What
+// goes is everything that could sign in or decrypt: the Network's sign-in,
+// its device keys and session store, and the bridge's own database, which
+// holds them. It names what stays, not what goes, so a file a connector adds
+// later goes too.
+func removeKeys(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var first error
+	for _, e := range entries {
+		if keptNames[e.Name()] {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
 // errOpenTwice refuses a second slot for a folder or an account that has one.
 var errOpenTwice = errors.New("the folder or the account is already open")
 
@@ -387,17 +428,33 @@ func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, err
 	if err := store.EnsureDir(dir); err != nil {
 		return nil, err
 	}
+	kept := isKept(dir)
+	if kept {
+		// A sign-out stopped before it removed the keys finishes here, before
+		// anything opens.
+		if err := removeKeys(dir); err != nil {
+			return nil, err
+		}
+	}
 	st, err := store.Open(filepath.Join(dir, "messages.db"))
 	if err != nil {
 		return nil, err
 	}
-	sl := &slot{svc: s, network: network, dir: dir, st: st, state: StateSignedOut}
+	sl := &slot{svc: s, network: network, dir: dir, st: st, state: StateSignedOut, kept: kept}
 	// A settled folder is named after its account, so events sent while the
 	// Session opens already carry it.
 	if base := filepath.Base(dir); !strings.HasPrefix(base, ".") {
 		sl.account = base
+	} else if kept {
+		text, _ := os.ReadFile(filepath.Join(dir, markerFile))
+		sl.account = strings.TrimSpace(string(text))
 	}
-	sess, err := s.networks[network].Open(ctx, dir, st, sl)
+	var sess Session
+	if kept {
+		sess, err = s.networks[network].OpenKept(ctx, dir, st, sl.account)
+	} else {
+		sess, err = s.networks[network].Open(ctx, dir, st, sl)
+	}
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -872,6 +929,8 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 		return s.loginCancel(params)
 	case "logout":
 		return s.logout(ctx, params)
+	case "history.delete":
+		return s.historyDelete(params)
 	case "chats.list":
 		return s.chatsList(params)
 	case "chats.get":
@@ -933,11 +992,13 @@ type accountOut struct {
 	OwnChat  string `json:"own_chat,omitempty"`
 	Chats    int    `json:"chats"`
 	Messages int    `json:"messages"`
+	// History is true for an account that signed out and kept its history.
+	History bool `json:"history,omitempty"`
 }
 
 func (sl *slot) accountOut() accountOut {
 	sl.mu.Lock()
-	out := accountOut{ID: accountID(sl.network, sl.account), Network: sl.network, Account: sl.account, State: sl.state, Code: sl.code, Folder: sl.dir}
+	out := accountOut{ID: accountID(sl.network, sl.account), Network: sl.network, Account: sl.account, State: sl.state, Code: sl.code, Folder: sl.dir, History: sl.kept}
 	sl.mu.Unlock()
 	if own := sl.sess.OwnChats(); len(own) > 0 {
 		out.OwnChat = chatID(sl.network, out.Account, own[0])
@@ -1204,7 +1265,10 @@ func (s *Service) loginCancel(params json.RawMessage) (any, error) {
 }
 
 func (s *Service) logout(ctx context.Context, params json.RawMessage) (any, error) {
-	var p struct{ Account string }
+	var p struct {
+		Account     string
+		KeepHistory bool `json:"keep_history"`
+	}
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
@@ -1212,23 +1276,128 @@ func (s *Service) logout(ctx context.Context, params json.RawMessage) (any, erro
 	if err != nil {
 		return nil, err
 	}
+	if sl.kept {
+		// Already signed out. Its history goes only by history.delete.
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
 	logoutErr := sl.sess.Logout(context.WithoutCancel(ctx))
-	sl.State(StateSignedOut, "")
+	account := sl.accountName()
+	if !p.KeepHistory {
+		sl.State(StateSignedOut, "")
+	}
 	s.dropSlot(sl)
-	// The folder holds the sign-in and the account's history. Both go. The
-	// account's write keys stay in writes.db without what they answered, so
-	// a key from before still never runs twice if the account comes back.
-	if err := s.writes.ForgetResults(sl.network, sl.accountName()); err != nil {
+	// The account's write keys stay in writes.db without what they answered,
+	// so a key from before still never runs twice if the account comes back.
+	if err := s.writes.ForgetResults(sl.network, account); err != nil {
 		s.logf("the answers of old writes were not removed")
 	}
 	base := filepath.Join(s.dataDir, sl.network)
-	if filepath.Dir(sl.dir) == base && filepath.Base(sl.dir) != "" {
+	inBase := filepath.Dir(sl.dir) == base && filepath.Base(sl.dir) != ""
+	if p.KeepHistory && inBase {
+		s.keepHistory(ctx, sl.network, account, sl.dir)
+	} else if inBase {
+		// The folder holds the sign-in and the account's history. Both go.
 		os.RemoveAll(sl.dir)
 	}
 	if logoutErr != nil {
 		return map[string]any{"network_told": false}, nil
 	}
 	return map[string]any{"network_told": true}, nil
+}
+
+// keepHistory turns a signed-out account's folder into one that holds only
+// its history, and opens it again so its reads answer. The mark goes first:
+// a stop before the keys are gone leaves a folder that the next start
+// finishes, and never one that opens as signed in.
+func (s *Service) keepHistory(ctx context.Context, network, account, dir string) {
+	id := accountID(network, account)
+	if err := os.WriteFile(filepath.Join(dir, keptFile), []byte(account+"\n"), 0o600); err != nil {
+		// The keys still go, and the history stays where it is. With no mark
+		// the folder is listed as one that did not open.
+		s.logf("a signed-out account's history could not be marked")
+		removeKeys(dir)
+		s.failOpen(network, account, dir)
+		return
+	}
+	os.Chmod(filepath.Join(dir, keptFile), 0o600)
+	if _, err := s.openSlot(context.WithoutCancel(ctx), network, dir); err != nil {
+		// openSlot removes the keys before anything else, so a failure here
+		// is in the history. It is listed as a folder that did not open and
+		// tried again at the next start.
+		s.logf("a signed-out account's history did not open")
+		s.failOpen(network, account, dir)
+		return
+	}
+	s.emit(network, id, "account.state", map[string]any{"state": StateSignedOut, "code": StateCodeNone, "history": true})
+}
+
+// failOpen lists an account whose folder did not open, as Start does.
+func (s *Service) failOpen(network, account, dir string) {
+	s.mu.Lock()
+	s.failed = append(s.failed, failedFolder{network: network, account: account, dir: dir})
+	s.mu.Unlock()
+	s.emit(network, accountID(network, account), "account.state", map[string]any{"state": StateError, "code": StateCodeFolderDidNotOpen})
+}
+
+// historyDelete removes a signed-out account's kept history and its folder.
+// account is the account's name, as the accounts row's account field gives
+// it, or its ID.
+func (s *Service) historyDelete(params json.RawMessage) (any, error) {
+	var p struct{ Network, Account string }
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	if _, known := s.networks[p.Network]; !known {
+		return nil, protocol.Err(protocol.CodeUnknownNetwork)
+	}
+	account := p.Account
+	if s.slotFor(p.Network, account) == nil && s.failedAt(p.Network, account) == nil {
+		account = strings.TrimPrefix(account, p.Network+":")
+	}
+	if !validAccount(account) {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	dir := filepath.Join(s.dataDir, p.Network, account)
+	if sl := s.slotFor(p.Network, account); sl != nil {
+		if !sl.kept {
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+		dir = sl.dir
+		s.dropSlot(sl)
+	} else if f := s.failedAt(p.Network, account); f != nil && isKept(f.dir) {
+		dir = f.dir
+	} else {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	s.mu.Lock()
+	for i := 0; i < len(s.failed); i++ {
+		if s.failed[i].network == p.Network && s.failed[i].account == account {
+			s.failed = append(s.failed[:i], s.failed[i+1:]...)
+			i--
+		}
+	}
+	s.mu.Unlock()
+	if filepath.Dir(dir) != filepath.Join(s.dataDir, p.Network) || !isKept(dir) {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		s.logf("a signed-out account's history was not all removed")
+		return nil, protocol.Err(protocol.CodeInternal)
+	}
+	s.emit(p.Network, accountID(p.Network, account), "history.deleted", map[string]any{})
+	return map[string]any{}, nil
+}
+
+// failedAt returns the folder that did not open for an account, or nil.
+func (s *Service) failedAt(network, account string) *failedFolder {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.failed {
+		if f.network == network && f.account == account {
+			return &f
+		}
+	}
+	return nil
 }
 
 func clamp(n, def, max int) int {
@@ -1364,6 +1533,9 @@ func (s *Service) messagesPage(ctx context.Context, params json.RawMessage) (any
 	}
 	limit := clamp(p.Limit, 50, 500)
 	fetched := false
+	if p.Older && sl.kept {
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
+	}
 	if p.Older {
 		fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		fetched = sl.sess.FetchOlder(fetchCtx, chat) == nil
@@ -1458,6 +1630,10 @@ func (s *Service) write(method, chatParam, key string, run func(sl *slot, chat s
 	sl, chat, err := s.slotForChat(chatParam)
 	if err != nil {
 		return nil, err
+	}
+	if sl.kept {
+		// Signed out with its history kept: nothing can reach the Network.
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
 	if err := guardOwnChat(sl.sess, chat); err != nil {
 		return nil, err
@@ -1648,6 +1824,10 @@ func (s *Service) fileGet(ctx context.Context, params json.RawMessage) (any, err
 		return nil, err
 	}
 	path, err := sl.sess.File(ctx, *m, dir)
+	if errors.Is(err, ErrSignedOut) {
+		// A file that was not fetched before the sign-out cannot be now.
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
+	}
 	if err != nil {
 		return nil, protocol.Err(protocol.CodeNetworkError)
 	}
