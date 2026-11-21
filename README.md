@@ -77,17 +77,24 @@ file before its answer went out.
 `writes.db` is written through to the drive on every commit (`fullfsync`), so a
 power cut cannot lose the record that a send had started.
 
-When an account signs in again, its old folder is removed once the new sign-in
-is complete, because it holds the old linked device's keys. Signing out removes
-the account's folder, unless it keeps the history (see "Signing out" below).
-The account's write keys stay in `writes.db`, without the answers they gave.
+When an account signs in again, every folder it already has joins the new
+sign-in, whether the account was signed in, signed out by the Network, or
+signed out with its history kept: its Chats, messages and files are copied
+into the new folder, and then the old folder goes, because it holds the old
+linked device's keys. Signing out removes the account's folder, unless it
+keeps the history (see "Signing out" below). The account's write keys stay in
+`writes.db`, without the answers they gave.
 
 A stop in the middle of signing in again can leave the new sign-in's folder
 beside the old one. At start the program settles every such folder before it
-opens any account: the sign-in marked complete last becomes the account and
-the older folders are removed. When an old folder cannot be moved, the new
-sign-in opens from its own folder and the old one is not opened. One folder
-and one account never open twice in one process.
+opens any account: the sign-in marked complete last becomes the account, and
+the history of every older folder for that account joins it before the older
+folder goes. A folder set aside, named `.old-<account>-<time>`, is joined to
+its account the same way; one with no account folder to join becomes that
+account's kept history. When a join or a move fails, nothing is removed: the
+new sign-in opens from its own folder, the old folder is not opened, and the
+next start tries again. One folder and one account never open twice in one
+process.
 
 stderr carries a few fixed lines and never a name, number, message text or ID.
 A panic the program stops prints one line with its type, not its value or stack.
@@ -213,18 +220,20 @@ start, before the folder opens. Then:
   `send.status` answers as before.
 - `logout` for the account answers `bad_request`.
 
-Signing in again to an account with kept history joins the two. The match is
+Signing in again to an account that has a folder joins the two, whatever
+state the account is in. The match is
 the Network's own account name, the one a complete sign-in step reports and
 the account's folder is named after: for WhatsApp, the account's phone number
-as the connector's login ID. Only a sign-in whose name equals the kept
+as the connector's login ID. Only a sign-in whose name equals the old
 account's exactly joins it, and a sign-in to any other account is listed
 beside it and never reads it, so two accounts' history never mix. The join
-runs once the sign-in is marked complete and before the kept folder is
-removed: every Chat, message, reaction, member and name the new store lacks
+runs once the sign-in is marked complete and before the old folder is
+removed: the old folder's account closes, every Chat, message, reaction,
+member and name the new store lacks
 is copied in, a Chat or message the new sign-in already brought keeps its new
 row, and files fetched before are linked into the new folder. When the join
 fails the sign-in is undone, its device signed out and `login_failed`
-answered, and the kept history stays as it was. A stop between the two is
+answered, and the old folder stays as it was and opens again. A stop between the two is
 finished at the next start, which joins the folders before it settles the
 new one. After the join `accounts` lists the account once, signed in and
 with no `history` field, and a reader reads `chats.list` afresh. bridgev2's

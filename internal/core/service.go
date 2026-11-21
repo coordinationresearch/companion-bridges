@@ -259,16 +259,17 @@ func (s *Service) settleFolders(base string, entries []os.DirEntry) (inPlace, re
 		marked time.Time
 	}
 	finished := map[string]pending{}
-	var accounts []string
+	var accounts, asides []string
 	for _, e := range entries {
 		folder := e.Name()
 		if !e.IsDir() {
 			continue
 		}
 		if strings.HasPrefix(folder, asidePrefix) {
-			// A folder moved aside by a newer sign-in holds the old device's
-			// keys, and the stop came before it was removed.
-			s.removeAside(filepath.Join(base, folder))
+			// A folder moved aside by a newer sign-in, and the stop came before
+			// it was removed. It is joined to the account below, because a
+			// binary from before this one moved folders aside with no join.
+			asides = append(asides, folder)
 			continue
 		}
 		if !strings.HasPrefix(folder, pendingPrefix) {
@@ -284,40 +285,111 @@ func (s *Service) settleFolders(base string, entries []os.DirEntry) (inPlace, re
 			continue
 		}
 		// Two finished sign-ins for one account: the one marked last is the
-		// account, and the other holds an older device's keys.
+		// account, and the other holds an older device's keys and history. It
+		// is set aside, and its history joins the account below.
 		p := pending{folder: folder, marked: info.ModTime()}
+		loser := ""
 		if other, ok := finished[account]; !ok {
 			accounts = append(accounts, account)
 		} else if other.marked.After(p.marked) {
-			os.RemoveAll(dir)
-			continue
+			loser = folder
 		} else {
-			os.RemoveAll(filepath.Join(base, other.folder))
+			loser = other.folder
+		}
+		if loser != "" {
+			if aside := s.moveAside(base, loser, account); aside != "" {
+				asides = append(asides, aside)
+			}
+			if loser == folder {
+				continue
+			}
 		}
 		finished[account] = p
 	}
+	homes := map[string]string{}
 	for _, account := range accounts {
 		folder := finished[account].folder
 		if !s.settlePending(base, folder, account) {
 			inPlace[folder], replaced[account] = true, true
+			homes[account] = filepath.Join(base, folder)
 		}
+	}
+	for _, aside := range asides {
+		s.settleAside(base, aside, homes)
 	}
 	return inPlace, replaced
 }
 
+// moveAside renames a folder in base to a name set aside for account and
+// returns that name, or "" when it could not be moved.
+func (s *Service) moveAside(base, folder, account string) string {
+	aside := fmt.Sprintf("%s%s-%d", asidePrefix, account, time.Now().UnixNano())
+	if renameDir(filepath.Join(base, folder), filepath.Join(base, aside)) != nil {
+		s.logf("an older account folder could not be moved aside")
+		return ""
+	}
+	return aside
+}
+
+// asideAccount returns the account a folder set aside belongs to: its name
+// without the prefix and the time after the last "-".
+func asideAccount(folder string) string {
+	name := strings.TrimPrefix(folder, asidePrefix)
+	i := strings.LastIndex(name, "-")
+	if i <= 0 {
+		return ""
+	}
+	return name[:i]
+}
+
+// settleAside joins a folder set aside to its account's folder and then
+// removes it. homes names an account whose sign-in opens from its own
+// pending folder. With no folder for the account, the one set aside becomes
+// its kept history. When anything fails the folder stays as it is, is never
+// opened, and the next start tries again: its history is never removed
+// without a join.
+func (s *Service) settleAside(base, folder string, homes map[string]string) {
+	dir := filepath.Join(base, folder)
+	account := asideAccount(folder)
+	if !validAccount(account) {
+		s.logf("a folder set aside names no account")
+		return
+	}
+	home := homes[account]
+	if home == "" {
+		home = filepath.Join(base, account)
+	}
+	if _, err := os.Stat(home); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, keptFile), []byte(account+"\n"), 0o600); err != nil {
+			s.logf("a folder set aside could not be marked")
+			return
+		}
+		os.Chmod(filepath.Join(dir, keptFile), 0o600)
+		if removeKeys(dir) != nil || renameDir(dir, home) != nil {
+			s.logf("a folder set aside could not be kept")
+		}
+		return
+	}
+	if joinFolders(home, dir) != nil {
+		s.logf("a folder set aside could not be joined")
+		return
+	}
+	s.removeAside(dir)
+}
+
 // settlePending gives a finished sign-in's folder its account name, after
-// moving an older folder of that name aside. It reports false when the
-// pending folder still has its own name.
+// joining the history of an older folder of that name and moving it aside.
+// It reports false when the pending folder still has its own name.
 func (s *Service) settlePending(base, folder, account string) bool {
 	target := filepath.Join(base, account)
 	aside := ""
 	if _, err := os.Stat(target); err == nil {
-		// The account signed out with its history kept, and this sign-in is
-		// the same account: the history joins it before the old folder goes.
+		// The account's old folder, signed in, signed out or kept, holds its
+		// history. The history joins this sign-in before the old folder goes.
 		// When that fails neither folder loses anything, and the next start
 		// tries again.
-		if isKept(target) && joinFolders(filepath.Join(base, folder), target) != nil {
-			s.logf("kept history could not be joined to a new sign-in")
+		if joinFolders(filepath.Join(base, folder), target) != nil {
+			s.logf("an account's history could not be joined to a new sign-in")
 			return false
 		}
 		aside = filepath.Join(base, fmt.Sprintf("%s%s-%d", asidePrefix, account, time.Now().Unix()))
@@ -333,21 +405,30 @@ func (s *Service) settlePending(base, folder, account string) bool {
 	return settled
 }
 
-// joinFolders copies the kept history in from into the account folder to,
-// whose store is not open.
+// joinFolders copies the history in the account folder from into the
+// account folder to. Neither store is open.
 func joinFolders(to, from string) error {
-	st, err := store.Open(filepath.Join(to, "messages.db"))
-	if err != nil {
-		return err
-	}
-	err = st.JoinHistory(filepath.Join(from, "messages.db"))
-	if closeErr := st.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
+	if hasStore(from) {
+		st, err := store.Open(filepath.Join(to, "messages.db"))
+		if err != nil {
+			return err
+		}
+		err = st.JoinHistory(filepath.Join(from, "messages.db"))
+		if closeErr := st.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return store.JoinFiles(from, to)
+}
+
+// hasStore reports whether an account folder holds a messages.db. A folder
+// without one has no history to join.
+func hasStore(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "messages.db"))
+	return err == nil
 }
 
 // setAside moves a folder that a newer sign-in replaced out of the account's
@@ -1195,47 +1276,50 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 		return protocol.Err(protocol.CodeLoginFailed)
 	}
 	os.Chmod(marker, 0o600)
-	// A folder with the account's kept history joins the new sign-in before
-	// it goes. The Network's own account name says it is the same account:
-	// the folder is named after it, and a sign-in to any other account never
-	// reads it. When the join fails the sign-in is undone, so the history is
-	// not lost and never sits beside a sign-in it is not part of.
+	// Every folder the account already has joins the new sign-in before it
+	// goes, whether it was signed in, signed out by the Network, or kept: its
+	// history stays and only the old device's keys go. The Network's own
+	// account name says it is the same account: the folder is named after
+	// it, and a sign-in to any other account never reads it. An open folder
+	// closes first, so its store is not open twice. When a join fails the
+	// sign-in is undone and the old folders open again as they were, so the
+	// history is not lost and never sits beside a sign-in it is not part of.
 	old := s.slotFor(sl.network, step.Account)
 	if old == sl {
 		old = nil
 	}
 	named := filepath.Join(filepath.Dir(sl.dir), step.Account)
-	for _, dir := range []string{oldDir(old), named} {
-		if dir == "" || dir == sl.dir || !isKept(dir) {
-			continue
-		}
-		err := sl.st.JoinHistory(filepath.Join(dir, "messages.db"))
-		if err == nil {
-			err = store.JoinFiles(dir, sl.dir)
-		}
-		if err != nil {
-			s.logf("kept history could not be joined to a new sign-in")
-			sl.sess.Logout(context.Background())
-			s.abandonLogin(sl)
-			return protocol.Err(protocol.CodeLoginFailed)
-		}
-		break
-	}
-	// The new sign-in is complete and marked, so the old device's keys go.
-	// The write keys are in writes.db and stay.
+	var dirs []string
+	var dropped []*slot
 	if old != nil {
 		s.dropSlot(old)
-		s.setAside(old.dir, step.Account)
+		dropped = append(dropped, old)
+		dirs = append(dirs, old.dir)
 	}
-	// The folder named after the account goes too when it is still there: one
-	// that did not open at start has no slot and holds the old keys all the same.
-	if named != sl.dir {
+	if named != sl.dir && (old == nil || old.dir != named) {
 		if _, err := os.Stat(named); err == nil {
-			if old := s.slotAt(named); old != nil && old != sl {
-				s.dropSlot(old)
+			if other := s.slotAt(named); other != nil && other != sl {
+				s.dropSlot(other)
+				dropped = append(dropped, other)
 			}
-			s.setAside(named, step.Account)
+			dirs = append(dirs, named)
 		}
+	}
+	for _, dir := range dirs {
+		if err := joinInto(sl, dir); err != nil {
+			s.logf("an account's history could not be joined to a new sign-in")
+			sl.sess.Logout(context.Background())
+			s.abandonLogin(sl)
+			for _, d := range dropped {
+				s.reopen(d)
+			}
+			return protocol.Err(protocol.CodeLoginFailed)
+		}
+	}
+	// The history is in the new folder, so the old folders and the old
+	// device's keys go. The write keys are in writes.db and stay.
+	for _, dir := range dirs {
+		s.setAside(dir, step.Account)
 	}
 	sl.mu.Lock()
 	sl.account = step.Account
@@ -1247,11 +1331,24 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 	return nil
 }
 
-func oldDir(sl *slot) string {
-	if sl == nil {
-		return ""
+// joinInto copies the history in an account folder whose store is not open
+// into a new sign-in's store, and links its files.
+func joinInto(sl *slot, dir string) error {
+	if hasStore(dir) {
+		if err := sl.st.JoinHistory(filepath.Join(dir, "messages.db")); err != nil {
+			return err
+		}
 	}
-	return sl.dir
+	return store.JoinFiles(dir, sl.dir)
+}
+
+// reopen opens an account folder again after a sign-in that would have
+// replaced it was undone.
+func (s *Service) reopen(old *slot) {
+	if _, err := s.openSlot(context.Background(), old.network, old.dir); err != nil && !errors.Is(err, errClosed) {
+		s.logf("an account folder did not open again")
+		s.failOpen(old.network, old.accountName(), old.dir)
+	}
 }
 
 // abandonLogin closes an unfinished sign-in and removes its folder.

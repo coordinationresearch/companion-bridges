@@ -1,0 +1,127 @@
+package core
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coordinationresearch/companion-bridges/internal/store"
+)
+
+// seedThree stores three messages in the fixture account's other Chat, in a
+// folder whose store is not open.
+func seedThree(t *testing.T, folder string) {
+	t.Helper()
+	must(t, store.EnsureDir(folder))
+	st, err := store.Open(filepath.Join(folder, "messages.db"))
+	must(t, err)
+	must(t, st.EnsureChat(fakeOtherChat, "", "dm"))
+	_, err = st.InsertMessages([]store.Message{
+		{Chat: fakeOtherChat, ID: "m1", Sender: fakeOther, TS: 1000, Kind: "text", Text: "fixture one"},
+		{Chat: fakeOtherChat, ID: "m2", Sender: fakeOther, TS: 2000, Kind: "text", Text: "fixture two"},
+		{Chat: fakeOtherChat, ID: "m3", Sender: fakeOther, TS: 3000, Kind: "text", Text: "fixture three"},
+	}, false)
+	must(t, err)
+	must(t, st.Close())
+}
+
+// hiddenFolders lists the folders under the fake Network whose names start
+// with a dot: sign-ins and folders set aside.
+func hiddenFolders(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	for _, name := range folderNames(t, filepath.Join(dir, "fake")) {
+		if strings.HasPrefix(name, ".") {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// Signing in again as the same account joins whatever its folder holds,
+// whether the account was signed in, or signed out by the Network. Only the
+// sign-in's keys go.
+func TestSignInAgainJoinsTheAccountsHistory(t *testing.T) {
+	for _, state := range []string{StateConnected, StateSignedOutByNetwork} {
+		dir, fake := signedIn(t)
+		seedThree(t, filepath.Join(dir, "fake", fakeAccount))
+		h := start(t, dir, fake)
+		h.svc.slotFor("fake", fakeAccount).State(state, "")
+		signInAs(t, h, fakeAccount, nil)
+		if got := pageTexts(t, h, otherChatID); len(got) != 3 || got["m2"] != "fixture two" {
+			t.Errorf("%s: messages after signing in again: %v", state, got)
+		}
+		if rows := accountRows(t, h); len(rows) != 1 || rows[0]["history"] != nil {
+			t.Errorf("%s: accounts: %v", state, rows)
+		}
+		h.svc.Close()
+		again := start(t, dir, newFake())
+		if got := pageTexts(t, again, otherChatID); len(got) != 3 {
+			t.Errorf("%s: messages after a restart: %v", state, got)
+		}
+		if names := folderNames(t, filepath.Join(dir, "fake")); len(names) != 1 || names[0] != fakeAccount {
+			t.Errorf("%s: folders: %v", state, names)
+		}
+		again.svc.Close()
+	}
+}
+
+// A sign-out cut off before its folder was marked kept leaves a folder that
+// looks signed in. A finished sign-in beside it at the next start joins it.
+func TestStartJoinsAnUnmarkedFolderToAFinishedSignIn(t *testing.T) {
+	dir, fake := signedIn(t)
+	seedThree(t, filepath.Join(dir, "fake", fakeAccount))
+	markedPending(t, dir, "abc")
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	if got := pageTexts(t, h, otherChatID); len(got) != 3 {
+		t.Errorf("messages after the start: %v", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fake", fakeAccount, "new")); err != nil {
+		t.Errorf("the account folder is not the new sign-in's: %v", err)
+	}
+	if hidden := hiddenFolders(t, dir); len(hidden) != 0 {
+		t.Errorf("folders left: %v", hidden)
+	}
+}
+
+// Of two finished sign-ins for one account, the older one's history joins
+// the newer one before the older folder goes.
+func TestStartJoinsTheOlderOfTwoFinishedSignIns(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	older := markedPending(t, dir, "zzz")
+	seedThree(t, older)
+	newer := markedPending(t, dir, "aaa")
+	info, err := os.Stat(filepath.Join(newer, markerFile))
+	must(t, err)
+	before := info.ModTime().Add(-10 * time.Second)
+	must(t, os.Chtimes(filepath.Join(older, markerFile), before, before))
+	h := start(t, dir, newFake())
+	defer h.svc.Close()
+	if got := pageTexts(t, h, otherChatID); len(got) != 3 {
+		t.Errorf("messages after the start: %v", got)
+	}
+	if names := folderNames(t, filepath.Join(dir, "fake")); len(names) != 1 || names[0] != fakeAccount {
+		t.Errorf("folders: %v", names)
+	}
+}
+
+// A folder set aside by an earlier binary, which removed it without a join,
+// is joined to the account at the next start and then goes.
+func TestStartJoinsAFolderSetAside(t *testing.T) {
+	dir, fake := signedIn(t)
+	aside := filepath.Join(dir, "fake", asidePrefix+fakeAccount+"-1700000000")
+	seedThree(t, aside)
+	must(t, os.WriteFile(filepath.Join(aside, "bridge.db"), []byte(fakeAccount), 0o600))
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	if got := pageTexts(t, h, otherChatID); len(got) != 3 {
+		t.Errorf("messages after the start: %v", got)
+	}
+	if hidden := hiddenFolders(t, dir); len(hidden) != 0 {
+		t.Errorf("folders left: %v", hidden)
+	}
+	checkModes(t, dir)
+}
