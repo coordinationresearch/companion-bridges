@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 	"github.com/coordinationresearch/companion-bridges/internal/safe"
@@ -50,10 +52,18 @@ type Service struct {
 	logins    map[string]*slot
 	closed    bool
 	startDone chan struct{} // closes when Start returns; nil before Start
+	ready     bool          // Start has tried every account folder
+	failed    []failedFolder
+	starting  map[string]bool // Networks with a login.start between its check and its listing
 	bg        sync.WaitGroup
 
 	stop     chan struct{}
 	stopOnce sync.Once
+}
+
+// failedFolder is an account folder that did not open at start.
+type failedFolder struct {
+	network, account, dir string
 }
 
 type slot struct {
@@ -90,7 +100,7 @@ func New(dataDir string, build Build, out *protocol.Writer, logw io.Writer, netw
 	}
 	s := &Service{
 		dataDir: dataDir, build: build, journal: journal, writes: writes, out: out, log: logw,
-		networks: map[string]Network{}, logins: map[string]*slot{}, stop: make(chan struct{}),
+		networks: map[string]Network{}, logins: map[string]*slot{}, starting: map[string]bool{}, stop: make(chan struct{}),
 	}
 	for _, n := range networks {
 		s.networks[n.Name()] = n
@@ -128,7 +138,20 @@ func (s *Service) Start(ctx context.Context) error {
 	s.startDone = done
 	s.mu.Unlock()
 	defer close(done)
-	return s.openFolders(ctx)
+	if err := s.openFolders(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	cut := s.closed
+	s.ready = !cut
+	opened, failed := len(s.slots), len(s.failed)
+	s.mu.Unlock()
+	if !cut {
+		// From here on an account that is not listed is not there, and one
+		// that is listed has either opened or says why it did not.
+		s.emit("", "", "accounts.ready", map[string]any{"accounts": opened, "failed": failed})
+	}
+	return nil
 }
 
 func (s *Service) openFolders(ctx context.Context) error {
@@ -163,8 +186,18 @@ func (s *Service) openFolders(ctx context.Context) error {
 			} else if strings.HasPrefix(folder, ".") {
 				continue
 			}
-			if _, err := s.openSlot(ctx, name, filepath.Join(base, folder)); err != nil {
+			dir := filepath.Join(base, folder)
+			if _, err := s.openSlot(ctx, name, dir); err != nil && !errors.Is(err, errClosed) {
 				s.logf("an account folder did not open")
+				if strings.HasPrefix(folder, ".") {
+					continue // a sign-in that never finished names no account
+				}
+				// The account is listed with a failure, so it never reads
+				// as connecting forever.
+				s.mu.Lock()
+				s.failed = append(s.failed, failedFolder{network: name, account: folder, dir: dir})
+				s.mu.Unlock()
+				s.emit(name, accountID(name, folder), "account.state", map[string]any{"state": StateError, "code": StateCodeFolderDidNotOpen})
 			}
 		}
 	}
@@ -210,8 +243,21 @@ func (s *Service) removeAside(dir string) {
 	}
 }
 
+// validAccount reports whether a Network's account name can name a folder
+// and sit inside an ID. An empty name, a name that starts with a dot, and a
+// name that holds "#", "/", a backslash or a control character are refused:
+// "#" would split a Chat ID in the wrong place, and the rest would name
+// another folder or hide this one.
 func validAccount(a string) bool {
-	return a != "" && !strings.HasPrefix(a, ".") && !strings.ContainsAny(a, "/\\\x00") && !strings.Contains(a, idSep)
+	if a == "" || strings.HasPrefix(a, ".") || !utf8.ValidString(a) {
+		return false
+	}
+	for _, r := range a {
+		if r == '#' || r == '/' || r == '\\' || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, error) {
@@ -235,10 +281,15 @@ func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, err
 	}
 	sl.mu.Lock()
 	sl.sess = sess
-	if account := sess.Account(); account != "" {
+	account := sess.Account()
+	if account != "" {
 		sl.account = account
 	}
 	sl.mu.Unlock()
+	if account != "" && !validAccount(account) {
+		sl.close()
+		return nil, errors.New("the Network gave an account name the program refuses")
+	}
 	s.mu.Lock()
 	if s.closed {
 		// Close has taken its list of slots, so this one closes here.
@@ -429,6 +480,7 @@ func (sl *slot) messageOut(m store.Message) messageOut {
 // State implements Sink.
 func (sl *slot) State(state, code string) {
 	defer safe.Catch("an event from the Network")
+	code = FixedStateCode(code)
 	sl.mu.Lock()
 	same := sl.state == state && sl.code == code
 	sl.state, sl.code = state, code
@@ -560,7 +612,7 @@ func (s *Service) hello() (any, error) {
 	return map[string]any{
 		"program": "companion-bridges", "protocol": protocol.Version,
 		"version": s.build.Version, "commit": s.build.Commit, "source": s.build.Source,
-		"networks": nets, "seq": latest,
+		"networks": nets, "seq": latest, "instance": s.journal.Instance(),
 	}, nil
 }
 
@@ -590,6 +642,8 @@ func (sl *slot) accountOut() accountOut {
 func (s *Service) accounts() (any, error) {
 	s.mu.Lock()
 	slots := append([]*slot(nil), s.slots...)
+	failed := append([]failedFolder(nil), s.failed...)
+	ready := s.ready
 	s.mu.Unlock()
 	out := []accountOut{}
 	for _, sl := range slots {
@@ -598,7 +652,16 @@ func (s *Service) accounts() (any, error) {
 		}
 		out = append(out, sl.accountOut())
 	}
-	return map[string]any{"accounts": out}, nil
+	for _, f := range failed {
+		if s.slotFor(f.network, f.account) != nil {
+			continue // a later sign-in brought the account back
+		}
+		out = append(out, accountOut{ID: accountID(f.network, f.account), Network: f.network, Account: f.account,
+			State: StateError, Code: StateCodeFolderDidNotOpen, Folder: f.dir})
+	}
+	// ready is false while folders are still opening at start. Until it is
+	// true, an account missing from the list may only not have opened yet.
+	return map[string]any{"accounts": out, "ready": ready}, nil
 }
 
 func randomID() string {
@@ -621,14 +684,28 @@ func (s *Service) loginStart(ctx context.Context, params json.RawMessage) (any, 
 			p.Flow = flows[0].ID
 		}
 	}
+	// The check and the claim are one step under the lock. Without the
+	// claim, two calls at once would both pass the check before either
+	// was listed.
 	s.mu.Lock()
+	if s.starting[p.Network] {
+		s.mu.Unlock()
+		return nil, protocol.Err(protocol.CodeLoginRunning)
+	}
 	for _, sl := range s.logins {
 		if sl.network == p.Network {
 			s.mu.Unlock()
 			return nil, protocol.Err(protocol.CodeLoginRunning)
 		}
 	}
+	s.starting[p.Network] = true
 	s.mu.Unlock()
+	defer func() {
+		// By now the sign-in is listed in logins, or it failed.
+		s.mu.Lock()
+		delete(s.starting, p.Network)
+		s.mu.Unlock()
+	}()
 	loginID := randomID()
 	dir := filepath.Join(s.dataDir, p.Network, pendingPrefix+loginID)
 	sl, err := s.openSlot(context.WithoutCancel(ctx), p.Network, dir)
@@ -1249,16 +1326,15 @@ func (s *Service) eventsSince(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	limit := clamp(p.Limit, 500, 5000)
-	events, gap, err := s.journal.Since(p.Seq, limit)
+	events, latest, gap, err := s.journal.Since(p.Seq, limit)
 	if err != nil {
 		return nil, err
 	}
 	if events == nil {
 		events = []protocol.Event{}
 	}
-	latest, err := s.journal.Latest()
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"events": events, "latest": latest, "gap": gap, "more": len(events) == limit}, nil
+	// more is true when events newer than the last one here were there at
+	// the same moment.
+	more := len(events) > 0 && events[len(events)-1].Seq < latest
+	return map[string]any{"events": events, "latest": latest, "gap": gap, "more": more, "instance": s.journal.Instance()}, nil
 }

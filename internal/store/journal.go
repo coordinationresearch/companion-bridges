@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"sync"
 	"time"
@@ -15,9 +17,10 @@ const JournalKeep = 20000
 // Journal is events.db: every event the program has sent, numbered by a seq
 // that only grows, across restarts too.
 type Journal struct {
-	mu      sync.Mutex
-	db      *sql.DB
-	appends int
+	mu       sync.Mutex
+	db       *sql.DB
+	appends  int
+	instance string
 }
 
 // OpenJournal opens or creates events.db at path with mode 600.
@@ -40,8 +43,32 @@ func OpenJournal(path string) (*Journal, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Journal{db: db}, nil
+	// The instance ID is made once, with the file. A reader that sees it
+	// change knows events.db was made new, so every seq it holds is from
+	// another journal and a low seq does not mean a quiet one.
+	fresh := make([]byte, 16)
+	if _, err := rand.Read(fresh); err != nil {
+		db.Close()
+		return nil, err
+	}
+	var instance string
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY CHECK (id = 1), instance TEXT NOT NULL)`)
+	if err == nil {
+		_, err = db.Exec(`INSERT INTO journal (id, instance) VALUES (1, ?) ON CONFLICT DO NOTHING`, hex.EncodeToString(fresh))
+	}
+	if err == nil {
+		err = db.QueryRow(`SELECT instance FROM journal WHERE id = 1`).Scan(&instance)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Journal{db: db, instance: instance}, nil
 }
+
+// Instance names this events.db. It stays the same across restarts and
+// changes only when the file is made new.
+func (j *Journal) Instance() string { return j.instance }
 
 // Close closes the database.
 func (j *Journal) Close() error { return j.db.Close() }
@@ -74,8 +101,15 @@ func (j *Journal) Append(event, network, account string, data any, deliver func(
 	return ev, nil
 }
 
-// Latest returns the newest seq, or 0.
+// Latest returns the newest seq, or 0. Every event up to it has been
+// delivered, because Append delivers under the same lock.
 func (j *Journal) Latest() (int64, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.latest()
+}
+
+func (j *Journal) latest() (int64, error) {
 	var seq sql.NullInt64
 	err := j.db.QueryRow(`SELECT seq FROM sqlite_sequence WHERE name = 'events'`).Scan(&seq)
 	if err == sql.ErrNoRows {
@@ -84,14 +118,33 @@ func (j *Journal) Latest() (int64, error) {
 	return seq.Int64, err
 }
 
-// Since returns up to limit events after seq, oldest first. gap is true when
-// events after seq have been trimmed, so the caller must read state afresh.
-func (j *Journal) Since(seq int64, limit int) (events []protocol.Event, gap bool, err error) {
+// Since returns up to limit events after seq, oldest first, and the newest
+// seq there is. gap is true when events after seq have been trimmed, or seq
+// is above the newest, so the caller must read state afresh.
+//
+// It reads under the journal's lock. The events, latest and gap are then
+// one moment's view, and every event counted in latest has been delivered.
+func (j *Journal) Since(seq int64, limit int) (events []protocol.Event, latest int64, gap bool, err error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	events, gap, err = j.since(seq, limit)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if latest, err = j.latest(); err != nil {
+		return nil, 0, false, err
+	}
+	// A seq above the newest never came from this journal.
+	gap = gap || seq > latest
+	return events, latest, gap, nil
+}
+
+func (j *Journal) since(seq int64, limit int) (events []protocol.Event, gap bool, err error) {
 	var oldest sql.NullInt64
 	if err = j.db.QueryRow(`SELECT MIN(seq) FROM events`).Scan(&oldest); err != nil {
 		return nil, false, err
 	}
-	latest, err := j.Latest()
+	latest, err := j.latest()
 	if err != nil {
 		return nil, false, err
 	}

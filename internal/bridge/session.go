@@ -109,6 +109,41 @@ func (s *Session) writeCalls() {
 	}
 }
 
+// errorRetry is how long an account stays in the error state before the
+// program reconnects it. bridgev2 adds or takes away up to a fifth.
+const errorRetry = 2 * time.Minute
+
+// bridgeConfig is the bridgev2 configuration every account folder runs with.
+func bridgeConfig() *bridgeconfig.BridgeConfig {
+	// bridgev2 runs a message that starts with the command prefix as a bridge
+	// command and does not send it. Nothing here may run commands, and the
+	// prefix is one no message can start with by accident.
+	all := &bridgeconfig.Permissions{SendEvents: true, Commands: false, Login: true, DoublePuppet: true}
+	// PortalEventBuffer stays 0: a send is then handled in line and
+	// QueueMatrixEvent returns its real result.
+	return &bridgeconfig.BridgeConfig{
+		CommandPrefix: commandPrefix,
+		// An account in the error state reconnects by itself: bridgev2
+		// disconnects and connects again after errorRetry, and again after
+		// each failure, until it connects. It makes no retry when the
+		// connector says one cannot help, which reads as stopped_by_network.
+		UnknownErrorAutoReconnect:     errorRetry,
+		UnknownErrorMaxAutoReconnects: 1 << 30,
+		// One-to-one Chats get their own names, so Companion can list them.
+		PrivateChatPortalMeta: true,
+		Permissions:           bridgeconfig.PermissionConfig{string(ownerMXID): all},
+		Backfill: bridgeconfig.BackfillConfig{
+			Enabled:              true,
+			MaxInitialMessages:   50,
+			MaxCatchupMessages:   500,
+			UnreadHoursThreshold: 720,
+			// The queue brings in the rest of the history the phone sent,
+			// one page per Chat at a time, in the background.
+			Queue: bridgeconfig.BackfillQueueConfig{Enabled: true, BatchSize: 100, BatchDelay: 1, MaxBatches: -1},
+		},
+	}
+}
+
 // Open starts the bridge in dir. It connects any account already signed in there.
 func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink core.Sink) (core.Session, error) {
 	raw, err := store.OpenDB(filepath.Join(dir, "bridge.db"))
@@ -133,28 +168,7 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 	s.mx = &matrix{st: st, sink: sink, dir: dir}
 	s.mx.percent.Store(-1)
 	s.mx.isOwn = s.isOwnUser
-	// bridgev2 runs a message that starts with the command prefix as a bridge
-	// command and does not send it. Nothing here may run commands, and the
-	// prefix is one no message can start with by accident.
-	all := &bridgeconfig.Permissions{SendEvents: true, Commands: false, Login: true, DoublePuppet: true}
-	cfg := &bridgeconfig.BridgeConfig{
-		CommandPrefix: commandPrefix,
-		// One-to-one Chats get their own names, so Companion can list them.
-		PrivateChatPortalMeta: true,
-		Permissions:           bridgeconfig.PermissionConfig{string(ownerMXID): all},
-		Backfill: bridgeconfig.BackfillConfig{
-			Enabled:              true,
-			MaxInitialMessages:   50,
-			MaxCatchupMessages:   500,
-			UnreadHoursThreshold: 720,
-			// The queue brings in the rest of the history the phone sent,
-			// one page per Chat at a time, in the background.
-			Queue: bridgeconfig.BackfillQueueConfig{Enabled: true, BatchSize: 100, BatchDelay: 1, MaxBatches: -1},
-		},
-	}
-	// PortalEventBuffer stays 0: a send is then handled in line and
-	// QueueMatrixEvent returns its real result.
-	s.br = bridgev2.NewBridge(networkid.BridgeID(n.Adapter.Name()), db, log, cfg, s.mx, conn, commands.NewProcessor)
+	s.br = bridgev2.NewBridge(networkid.BridgeID(n.Adapter.Name()), db, log, bridgeConfig(), s.mx, conn, commands.NewProcessor)
 	if dm, ok := conn.(bridgev2.DirectMediableNetwork); ok {
 		// Files stay with the Network until file.get asks for one.
 		dm.SetUseDirectMedia()

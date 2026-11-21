@@ -72,6 +72,9 @@ func (f *fakeNet) Open(ctx context.Context, dir string, st *store.Store, sink Si
 	if f.openGate != nil {
 		<-f.openGate
 	}
+	if _, err := os.Stat(filepath.Join(dir, "broken")); err == nil {
+		return nil, errors.New("this folder does not open")
+	}
 	s := &fakeSess{net: f, dir: dir, st: st, sink: sink}
 	if b, err := os.ReadFile(filepath.Join(dir, "bridge.db")); err == nil {
 		s.account = strings.TrimSpace(string(b))
@@ -375,6 +378,9 @@ func TestEventsReplayAndSeqOnlyGrows(t *testing.T) {
 			t.Fatalf("seq went from %v to %v", last, seq)
 		}
 		last = seq
+		if ev["event"] == "accounts.ready" {
+			continue // about every account, so it names none
+		}
 		if ev["network"] != "fake" || ev["account"] != accountKey {
 			t.Errorf("event without its network and account: %v", ev)
 		}
@@ -635,6 +641,206 @@ func TestStartRemovesFoldersSetAside(t *testing.T) {
 	if accounts := h.ok("accounts", nil)["accounts"].([]any); len(accounts) != 1 {
 		t.Errorf("accounts: %v", accounts)
 	}
+}
+
+// A caller must be able to tell "still opening" from "not there", and an
+// account whose folder cannot open must say so and not read as connecting.
+func TestAccountsSayWhenEveryFolderHasOpened(t *testing.T) {
+	dir, fake := signedIn(t)
+	const brokenAccount = "15555550177"
+	broken := filepath.Join(dir, "fake", brokenAccount)
+	if err := os.MkdirAll(broken, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(broken, "broken"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(dir, Build{}, nil, nil, fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{t: t, dir: dir, fake: fake, svc: svc}
+	defer svc.Close()
+	if before := h.ok("accounts", nil); before["ready"] != false || len(before["accounts"].([]any)) != 0 {
+		t.Fatalf("before the folders open: %v", before)
+	}
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	after := h.ok("accounts", nil)
+	if after["ready"] != true {
+		t.Errorf("after the folders opened, ready is %v", after["ready"])
+	}
+	states := map[string]string{}
+	for _, a := range after["accounts"].([]any) {
+		row := a.(map[string]any)
+		code, _ := row["code"].(string)
+		states[row["id"].(string)] = row["state"].(string) + "/" + code
+	}
+	if len(states) != 2 || states[accountKey] != StateConnected+"/" || states["fake:"+brokenAccount] != StateError+"/"+StateCodeFolderDidNotOpen {
+		t.Errorf("accounts: %v", states)
+	}
+	var sawReady, sawFailure bool
+	for _, e := range h.ok("events.since", map[string]any{"seq": 0})["events"].([]any) {
+		ev := e.(map[string]any)
+		data := ev["data"].(map[string]any)
+		switch {
+		case ev["event"] == "accounts.ready":
+			sawReady = data["accounts"] == float64(1) && data["failed"] == float64(1)
+		case ev["event"] == "account.state" && ev["account"] == "fake:"+brokenAccount:
+			sawFailure = data["state"] == StateError && data["code"] == StateCodeFolderDidNotOpen
+		}
+	}
+	if !sawReady || !sawFailure {
+		t.Errorf("accounts.ready seen: %v, the failure's account.state seen: %v", sawReady, sawFailure)
+	}
+}
+
+// A library's own words for a failure can hold a number or an ID. The code
+// in account.state is one of a fixed list whatever a Session passes.
+func TestAccountStateCarriesOnlyFixedCodes(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	sl := h.svc.slotFor("fake", fakeAccount)
+	sl.State(StateError, "connection to 15555550123@fake failed: fixture text")
+	sl.State(StateReconnecting, StateCodeNetworkUnreachable)
+	var codes []string
+	for _, e := range h.ok("events.since", map[string]any{"seq": 0})["events"].([]any) {
+		if ev := e.(map[string]any); ev["event"] == "account.state" {
+			codes = append(codes, ev["data"].(map[string]any)["code"].(string))
+		}
+	}
+	if want := []string{"", StateCodeInternal, StateCodeNetworkUnreachable}; strings.Join(codes, ",") != strings.Join(want, ",") {
+		t.Errorf("codes: %q, want %q", codes, want)
+	}
+	if a := h.ok("accounts", nil)["accounts"].([]any)[0].(map[string]any); a["code"] != StateCodeNetworkUnreachable {
+		t.Errorf("accounts: %v", a)
+	}
+	if strings.Contains(h.out.String(), "fixture text") || strings.Contains(h.out.String(), "15555550123") {
+		t.Error("the library's text reached stdout")
+	}
+}
+
+func TestAccountNamesThatAreRefused(t *testing.T) {
+	for _, bad := range []string{"", ".", ".hidden", "a#b", "a##b", "a/b", "/", `a\b`, "a\x00b", "a\nb", "a\tb", "a\x7fb", "a\u0085b", "\xff"} {
+		if validAccount(bad) {
+			t.Errorf("%q must be refused", bad)
+		}
+	}
+	for _, good := range []string{fakeAccount, "name.with.dots", "lid-155555501009999", "a:b", "user@example.invalid", "name with spaces"} {
+		if !validAccount(good) {
+			t.Errorf("%q must be allowed", good)
+		}
+	}
+	// A sign-in that completes with such a name fails and leaves no folder.
+	dir := filepath.Join(t.TempDir(), "data")
+	fake := newFake()
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	h.ok("login.start", map[string]any{"network": "fake"})
+	fake.steps <- &Step{Type: StepComplete, Account: "a#b"}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		entries, _ := os.ReadDir(filepath.Join(dir, "fake"))
+		if len(entries) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a refused account name left %d folders", len(entries))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if accounts := h.ok("accounts", nil)["accounts"].([]any); len(accounts) != 0 {
+		t.Errorf("accounts: %v", accounts)
+	}
+}
+
+// The instance ID tells a journal that was made new from one that is quiet.
+func TestHelloNamesTheJournalInstance(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	first := h.ok("hello", nil)
+	if id, _ := first["instance"].(string); len(id) < 16 {
+		t.Fatalf("hello has no instance ID: %v", first)
+	}
+	since := h.ok("events.since", map[string]any{"seq": 0})
+	if since["instance"] != first["instance"] || since["latest"] != first["seq"] {
+		t.Errorf("events.since and hello disagree: %v %v", since["instance"], since["latest"])
+	}
+	seq := first["seq"].(float64)
+	h.svc.Close()
+
+	h2 := start(t, dir, newFake())
+	if again := h2.ok("hello", nil); again["instance"] != first["instance"] {
+		t.Error("the instance ID changed across a restart")
+	}
+	h2.svc.Close()
+
+	for _, name := range []string{"events.db", "events.db-wal", "events.db-shm"} {
+		os.Remove(filepath.Join(dir, name))
+	}
+	h3 := start(t, dir, newFake())
+	defer h3.svc.Close()
+	if remade := h3.ok("hello", nil); remade["instance"] == first["instance"] || remade["instance"] == "" {
+		t.Errorf("a new events.db kept the instance ID: %v", remade["instance"])
+	}
+	// The old seq is above anything the new journal holds, which is a gap.
+	if res := h3.ok("events.since", map[string]any{"seq": seq + 100}); res["gap"] != true {
+		t.Errorf("a seq from the lost journal: gap %v", res["gap"])
+	}
+}
+
+// Two sign-ins asked for at the same moment must not both start.
+func TestTwoSignInsAtOnce(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	fake := newFake()
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	fake.openGate = make(chan struct{})
+	first := make(chan string, 1)
+	go func() {
+		_, code := h.call("login.start", map[string]any{"network": "fake"})
+		first <- code
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for fake.called("open") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the first sign-in never opened its folder")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The first is between its check and its listing. The second is refused
+	// there, not let through to open a second folder.
+	second := make(chan string, 1)
+	go func() {
+		_, code := h.call("login.start", map[string]any{"network": "fake"})
+		second <- code
+	}()
+	select {
+	case code := <-second:
+		if code != protocol.CodeLoginRunning {
+			t.Errorf("the second sign-in: got %q", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("the second sign-in passed the check and is opening a folder too")
+	}
+	close(fake.openGate)
+	if code := <-first; code != "" {
+		t.Errorf("the first sign-in: %q", code)
+	}
+	if n := fake.called("open"); n != 1 {
+		t.Errorf("%d folders were opened for one sign-in", n)
+	}
+	// Once the first is cancelled, a new one may start.
+	h.svc.mu.Lock()
+	var login string
+	for id := range h.svc.logins {
+		login = id
+	}
+	h.svc.mu.Unlock()
+	h.ok("login.cancel", map[string]any{"login": login})
+	h.ok("login.start", map[string]any{"network": "fake"})
 }
 
 // serve starts accounts in the background. A Close that comes while a

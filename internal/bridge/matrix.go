@@ -124,26 +124,37 @@ func (m *matrix) BotIntent() bridgev2.MatrixAPI { return &api{m: m, mxid: botMXI
 
 func (m *matrix) SendBridgeStatus(ctx context.Context, state *status.BridgeState) error {
 	m.calls.hit("SendBridgeStatus " + string(state.StateEvent))
-	var mapped string
+	if mapped, code, ok := accountState(state); ok {
+		m.sink.State(mapped, code)
+	}
+	return nil
+}
+
+// accountState maps a bridge state to an account state and one of core's
+// fixed codes. The library's own error code and message are free text that
+// can hold a number or an ID, so neither is passed on. ok is false for a
+// state that describes the bridge and not an account.
+func accountState(state *status.BridgeState) (mapped, code string, ok bool) {
 	switch state.StateEvent {
 	case status.StateConnecting:
-		mapped = core.StateConnecting
+		return core.StateConnecting, core.StateCodeNone, true
 	case status.StateConnected, status.StateBackfilling:
-		mapped = core.StateConnected
+		return core.StateConnected, core.StateCodeNone, true
 	case status.StateTransientDisconnect:
-		mapped = core.StateReconnecting
+		return core.StateReconnecting, core.StateCodeNetworkUnreachable, true
 	case status.StateBadCredentials:
-		mapped = core.StateSignedOutByNetwork
+		return core.StateSignedOutByNetwork, core.StateCodeSignedOutByNetwork, true
 	case status.StateUnknownError:
-		mapped = core.StateError
+		if state.BlockAutoReconnect {
+			// The connector says a retry cannot help, and bridgev2 makes none.
+			return core.StateError, core.StateCodeStoppedByNetwork, true
+		}
+		return core.StateError, core.StateCodeInternal, true
 	case status.StateLoggedOut:
-		mapped = core.StateSignedOut
-	default:
-		// Starting, running and unconfigured describe the bridge, not an account.
-		return nil
+		return core.StateSignedOut, core.StateCodeNone, true
 	}
-	m.sink.State(mapped, string(state.Error))
-	return nil
+	// Starting, running and unconfigured describe the bridge, not an account.
+	return "", "", false
 }
 
 // SendMessageStatus is not needed: sends are handled in line, so the

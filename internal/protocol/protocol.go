@@ -15,7 +15,7 @@ import (
 )
 
 // Version is the protocol version hello reports.
-const Version = 1
+const Version = 2
 
 // MaxLine is the longest request line the program reads.
 const MaxLine = 8 << 20

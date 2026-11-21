@@ -61,6 +61,39 @@ const (
 	StateError              = "error"
 )
 
+// The codes an account.state event can carry. A Session passes one of
+// these to Sink.State and never text from a library, which could hold an ID.
+const (
+	// StateCodeNone goes with every state that is not a failure.
+	StateCodeNone = ""
+	// StateCodeNetworkUnreachable: the connection dropped and the Network's
+	// library is reconnecting.
+	StateCodeNetworkUnreachable = "network_unreachable"
+	// StateCodeSignedOutByNetwork: the Network ended the sign-in. Only a new
+	// sign-in brings the account back.
+	StateCodeSignedOutByNetwork = "signed_out_by_network"
+	// StateCodeInternal: a failure the program has no name for. With the
+	// error state it is retried, as the README says.
+	StateCodeInternal = "internal"
+	// StateCodeStoppedByNetwork: the Network refused the connection in a way
+	// a retry cannot fix, such as another client taking it over or a client
+	// that is out of date. It is not retried.
+	StateCodeStoppedByNetwork = "stopped_by_network"
+	// StateCodeFolderDidNotOpen: the account's folder could not be opened at
+	// start. It is not retried until the program starts again.
+	StateCodeFolderDidNotOpen = "folder_did_not_open"
+)
+
+// FixedStateCode returns code when it is one of the fixed codes, and
+// StateCodeInternal for anything else.
+func FixedStateCode(code string) string {
+	switch code {
+	case StateCodeNone, StateCodeNetworkUnreachable, StateCodeSignedOutByNetwork, StateCodeInternal, StateCodeStoppedByNetwork, StateCodeFolderDidNotOpen:
+		return code
+	}
+	return StateCodeInternal
+}
+
 // Outgoing is a message to send.
 type Outgoing struct {
 	Text     string
@@ -106,6 +139,7 @@ type Progress struct {
 // Sink is how a Session tells the program what happened. Chat arguments are
 // the Network's own Chat IDs.
 type Sink interface {
+	// State takes one of the StateCode constants as its code.
 	State(state, code string)
 	ChatChanged(chat, reason string)
 	ChatGone(chat string)
