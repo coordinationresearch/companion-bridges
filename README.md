@@ -264,7 +264,10 @@ message, reaction, member and name the new store lacks
 is copied in, a Chat or message the new sign-in already brought keeps its new
 row, and files fetched before are linked into the new folder. When the join
 fails the sign-in is undone, its device signed out and `login_failed`
-answered, and the old folder stays as it was and opens again. A stop between the two is
+answered, and the old folder stays as it was and opens again. The new
+sign-in's mark as complete goes before its device is signed out, so a stop
+between the two never leaves a signed-out sign-in that the next start would
+put in place of the one that works. A stop between the two is
 finished at the next start, which joins the folders before it settles the
 new one. After the join `accounts` lists the account once, signed in and
 with no `history` field, and a reader reads `chats.list` afresh. bridgev2's

@@ -1440,6 +1440,13 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 	for _, dir := range dirs {
 		if err := joinInto(sl, dir); err != nil {
 			s.logf("an account's history could not be joined to a new sign-in")
+			// The marker goes before the device is signed out. A stop between
+			// the two would otherwise leave a finished sign-in that no longer
+			// works, and the next start would put it in place of the one that
+			// does.
+			if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+				s.logf("an undone sign-in could not be unmarked")
+			}
 			sl.sess.Logout(context.Background())
 			s.abandonLogin(sl)
 			for _, d := range dropped {
