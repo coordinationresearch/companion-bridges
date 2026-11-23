@@ -57,7 +57,8 @@ func ownMessageRow(ctx context.Context, login *bridgev2.UserLogin, key networkid
 func (s *Session) reactionOnOwnMessage(ctx context.Context, login *bridgev2.UserLogin, key networkid.PortalKey, evt *event.Event) bool {
 	if !reactsOnOwnMessages(s.ad) || login == nil || login.Client == nil || s.br == nil {
 		return false
-	}	switch evt.Type {
+	}
+	switch evt.Type {
 	case event.EventReaction:
 		content, ok := evt.Content.Parsed.(*event.ReactionEventContent)
 		if !ok || content.RelatesTo.Type != event.RelAnnotation || content.RelatesTo.EventID == "" {
