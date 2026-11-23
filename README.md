@@ -12,10 +12,11 @@ the Matrix side and no homeserver. LinkedIn
 ([mautrix-linkedin](https://github.com/mautrix/linkedin)), Instagram
 ([mautrix-meta](https://github.com/mautrix/meta)'s Instagram connector) and X
 ([mautrix-twitter](https://github.com/mautrix/twitter)) run the same way. For
-these three the program so far adds only the sign-in. Once signed in, each
+LinkedIn and X the program so far adds only the sign-in. Once signed in, each
 connector connects, and the Chats and history it brings in are stored in the
-account's folder as WhatsApp's are. Every write on them is refused: none of
-the three has an own Chat yet.
+account's folder as WhatsApp's are. Every write on them is refused: neither
+has an own Chat yet. Instagram has a full adapter, with the own Chat it
+defines below.
 
 ## Licence
 
@@ -31,7 +32,15 @@ runs it as a separate program and links none of its code.
 - Signs in to LinkedIn, Instagram and X through a window Companion opens on
   the site's own sign-in page, and never by password. X then asks for its
   Chat passcode. After sign-in each one connects and its Chats and history
-  are stored, and every write on them is refused.
+  are stored. Every write on LinkedIn and X is refused.
+- On Instagram, an account's own Chat is the one-to-one Chat whose other
+  member is another Instagram account signed in to this same program, such
+  as the Owner's second account. It is nothing else: not a group, not a
+  person who is not signed in here, and not the account's note-to-self. Its
+  ID is the other account's number, the bare thread number. It becomes own
+  once Instagram has sent the Chat, so a first message between the two
+  accounts is made on the phone. Two Instagram accounts run at once, each in
+  its own folder.
 - Asks the phone for full history at sign-in, stores Chats and messages, and
   fetches older pages on request.
 - Sends, reacts, sends files and marks read **only in the account's own
@@ -151,7 +160,7 @@ and `x` (`cookies`). `login.start` with a flow the list does not name gets
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
-`send.status`, `react`, `unreact`, `markRead`, `file.get`, `events.since`, `shutdown`.
+`send.status`, `react`, `unreact`, `edit`, `markRead`, `file.get`, `events.since`, `shutdown`.
 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
@@ -496,7 +505,7 @@ a sender and a time and no text, so the Chat shows that something arrived.
 
 ### Writes
 
-`send`, `react`, `unreact` and `markRead` take `chat` and `key`. `send.status`
+`send`, `react`, `unreact`, `edit` and `markRead` take `chat` and `key`. `send.status`
 takes `account` and `key`, and answers for an account that has signed out
 too.
 
@@ -514,6 +523,15 @@ write names a part as such a string, not as a number.
   record of reactions, the one on that part first, and the program hands it
   a removal. It answers like `react`, and `not_done` when the account has no
   reaction there that the bridge knows of.
+- `edit` takes `message`, `text` and an optional `part`, and changes the
+  text of a message the account sent. Only a Network whose adapter sets edit
+  limits takes it, Instagram so far: within 15 minutes of the send and at
+  most 5 edits of one message, both checked in bridgev2's record before
+  anything goes to the Network. Any other Network answers `unsupported`
+  after the own-Chat gate and before the key is used. A message the account
+  did not send, one not stored, one past the limits, or one the bridge has
+  no record of answers `not_done`. A `done` edit stores the new text and
+  sends `message.changed`.
 - `markRead` takes an optional `up_to`, a message ID in the Chat, and marks
   the Chat read through that message and no further: messages from others
   after it stay unread, and `read_up_to` names it. An `up_to` the Chat does

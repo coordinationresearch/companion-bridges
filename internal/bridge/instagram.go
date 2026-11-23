@@ -1,8 +1,14 @@
 package bridge
 
 import (
+	"context"
+	"sync"
+	"time"
+
 	"go.mau.fi/mautrix-meta/pkg/igconnector"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 )
@@ -10,7 +16,20 @@ import (
 // Instagram is the Adapter for mautrix-meta's Instagram connector, and no
 // other mode of mautrix-meta. It signs in through the cookies flow only:
 // Companion's window reads Instagram's cookies from the site's own page.
-type Instagram struct{ signInOnly }
+//
+// Instagram keys a one-to-one Chat by the other person's number, and the
+// account by its own, so a Chat ID is the bare thread number. The own Chat
+// of an account is the one-to-one Chat with another Instagram account
+// signed in to this same program, and nothing else. Every account folder
+// runs its own bridge, so the Adapter keeps the list of signed-in accounts
+// that all of them share. Make it with NewInstagram.
+type Instagram struct{ peers *igPeers }
+
+// NewInstagram makes the Instagram Adapter with an empty list of signed-in
+// accounts. The zero Instagram has no list, so it owns no Chat.
+func NewInstagram() Instagram {
+	return Instagram{peers: &igPeers{logins: map[networkid.UserLoginID]*bridgev2.UserLogin{}}}
+}
 
 func (Instagram) Name() string { return "instagram" }
 
@@ -25,3 +44,138 @@ func (Instagram) Connector() (bridgev2.NetworkConnector, error) {
 	}
 	return conn, nil
 }
+
+// igPeers is every Instagram account signed in to this program, by its ID.
+type igPeers struct {
+	mu     sync.Mutex
+	logins map[networkid.UserLoginID]*bridgev2.UserLogin
+}
+
+func (p *igPeers) add(login *bridgev2.UserLogin) {
+	if p == nil || login == nil {
+		return
+	}
+	p.mu.Lock()
+	p.logins[login.ID] = login
+	p.mu.Unlock()
+}
+
+func (p *igPeers) remove(login *bridgev2.UserLogin) {
+	if p == nil || login == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.logins[login.ID] == login {
+		delete(p.logins, login.ID)
+	}
+	p.mu.Unlock()
+}
+
+// signedIn reports whether the account is signed in to this program now: it
+// is on the list, its bridge still holds it, which stops when it signs out,
+// and its connector says it is signed in, which stops when Instagram drops
+// its cookies.
+func (p *igPeers) signedIn(account networkid.UserLoginID) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	login := p.logins[account]
+	p.mu.Unlock()
+	return login != nil && login.Bridge != nil && login.Bridge.GetCachedUserLoginByID(account) == login &&
+		login.Client != nil && login.Client.IsLoggedIn()
+}
+
+func (p *igPeers) ids() []networkid.UserLoginID {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]networkid.UserLoginID, 0, len(p.logins))
+	for account := range p.logins {
+		out = append(out, account)
+	}
+	return out
+}
+
+// isThreadNumber reports whether s is a Chat ID as Instagram's connector
+// makes it: a positive number of 1 to 20 digits with no sign, no leading
+// zero and nothing else.
+func isThreadNumber(s string) bool {
+	if len(s) < 1 || len(s) > 20 || s[0] == '0' {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// OwnChats lists the Chats with each other signed-in account that the
+// Network has sent. A Chat it has not sent yet is not listed: until then
+// nothing can be written to it.
+func (a Instagram) OwnChats(login *bridgev2.UserLogin) []networkid.PortalID {
+	var out []networkid.PortalID
+	for _, account := range a.peers.ids() {
+		if a.IsOwnChat(login, networkid.PortalID(account)) {
+			out = append(out, networkid.PortalID(account))
+		}
+	}
+	return out
+}
+
+// IsOwnChat holds for one Chat only: the one-to-one Chat of this account,
+// as the Network sent it, whose other member is another Instagram account
+// signed in to this program now. Its ID is that account's number. A group,
+// a person not signed in here, the account's own note-to-self, and a Chat
+// the Network has not sent all fail.
+func (a Instagram) IsOwnChat(login *bridgev2.UserLogin, portal networkid.PortalID) bool {
+	if login == nil || login.Bridge == nil || !isThreadNumber(string(portal)) {
+		return false
+	}
+	other := networkid.UserLoginID(portal)
+	if other == login.ID || !a.peers.signedIn(other) {
+		return false
+	}
+	row, err := login.Bridge.DB.Portal.GetByKey(context.Background(), networkid.PortalKey{ID: portal, Receiver: login.ID})
+	return err == nil && row != nil && row.RoomType == database.RoomTypeDM && row.OtherUserID == networkid.UserID(portal)
+}
+
+// Self is the account's own number, which its messages carry as sender.
+func (Instagram) Self(login *bridgev2.UserLogin) networkid.UserID {
+	if login == nil {
+		return ""
+	}
+	return networkid.UserID(login.ID)
+}
+
+// Handle gives every user ID as the Network's own: Instagram keys people by
+// its own numbers, never by phone number.
+func (Instagram) Handle(user networkid.UserID) core.Handle {
+	return core.NetworkIDHandle(string(user))
+}
+
+// HistoryComplete is false: the connector answers "no more" for an empty
+// page and for a Chat it has no place to start from, as well as when
+// Instagram says it holds nothing older, and the two cannot be told apart.
+func (Instagram) HistoryComplete(context.Context, *bridgev2.UserLogin, networkid.PortalID) bool {
+	return false
+}
+
+// CodeLifetime is 0: the cookies sign-in shows no codes.
+func (Instagram) CodeLifetime(int) time.Duration { return 0 }
+
+// Watch puts the signed-in account on the shared list. Instagram gives no
+// figure for how far history has come.
+func (a Instagram) Watch(login *bridgev2.UserLogin, _ func(int)) { a.peers.add(login) }
+
+// Forget takes the account off the shared list when its folder closes or
+// it signs out.
+func (a Instagram) Forget(login *bridgev2.UserLogin) { a.peers.remove(login) }
+
+// EditLimits are Instagram's: an edit within 15 minutes of the send, and at
+// most 5 edits of one message.
+func (Instagram) EditLimits() (time.Duration, int) { return 15 * time.Minute, 5 }

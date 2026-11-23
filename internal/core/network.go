@@ -354,3 +354,9 @@ type Session interface {
 
 	Close()
 }
+
+// Editor is a Session whose Network can change the text of a message the
+// account sent. A Session that is not one answers edit with unsupported.
+type Editor interface {
+	Edit(ctx context.Context, chat string, target store.Message, text string) error
+}

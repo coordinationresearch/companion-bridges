@@ -552,7 +552,21 @@ func (s *Session) Logout(ctx context.Context) error {
 		return errors.New("not signed in")
 	}
 	login.Logout(ctx)
+	s.forget(login)
 	return nil
+}
+
+// forgetter is an Adapter that keeps signed-in accounts across folders, as
+// Instagram's does to tell which Chat is own. It drops one when its folder
+// closes or it signs out.
+type forgetter interface {
+	Forget(login *bridgev2.UserLogin)
+}
+
+func (s *Session) forget(login *bridgev2.UserLogin) {
+	if f, ok := s.ad.(forgetter); ok && login != nil {
+		f.Forget(login)
+	}
 }
 
 // Close implements core.Session.
@@ -564,6 +578,7 @@ func (s *Session) Close() {
 	}
 	s.closed = true
 	s.mu.Unlock()
+	s.forget(s.login())
 	// A disconnect that hangs must not hold the program's exit.
 	s.br.StopWithTimeout(stopTimeout)
 	s.mx.flushMembers()
@@ -764,6 +779,58 @@ func (s *Session) Unreact(ctx context.Context, chat string, target store.Message
 		Type: event.EventRedaction, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
 		Timestamp: time.Now().UnixMilli(), Redacts: own.MXID,
 		Content: event.Content{Parsed: &event.RedactionEventContent{Redacts: own.MXID}},
+	}
+	return s.deliver(ctx, login, evt)
+}
+
+// editLimiter is an Adapter whose Network lets the account change a message
+// it sent: within maxAge of the send, and at most maxCount times. An Adapter
+// without it takes no edits.
+type editLimiter interface {
+	EditLimits() (maxAge time.Duration, maxCount int)
+}
+
+// Edit implements core.Editor. It checks the Network's limits in bridgev2's
+// record of the message before anything goes to the Network, and then hands
+// over a replacement of it as the Owner's.
+func (s *Session) Edit(ctx context.Context, chat string, target store.Message, text string) error {
+	limits, ok := s.ad.(editLimiter)
+	if !ok {
+		return core.NotSent(errors.New("this Network takes no edits"))
+	}
+	login, err := s.ready()
+	if err != nil {
+		return err
+	}
+	if text == "" || strings.HasPrefix(text, commandPrefix) {
+		return core.NotSent(errors.New("the edit's text cannot be sent"))
+	}
+	if target.Ref == "" {
+		return core.NotSent(errors.New("the bridge does not know this message"))
+	}
+	portal, err := s.portal(ctx, login, chat)
+	if err != nil {
+		return core.NotSent(err)
+	}
+	row, err := s.br.DB.Message.GetPartByMXID(ctx, id.EventID(target.Ref))
+	if err != nil || row == nil || row.Room != portal.PortalKey {
+		return core.NotSent(errors.New("the bridge has no record of this message"))
+	}
+	if !login.Client.IsThisUser(ctx, row.SenderID) {
+		return core.NotSent(errors.New("only the account's own message can be edited"))
+	}
+	maxAge, maxCount := limits.EditLimits()
+	if time.Since(row.Timestamp) > maxAge {
+		return core.NotSent(errors.New("the message is too old to edit"))
+	}
+	if row.EditCount >= maxCount {
+		return core.NotSent(errors.New("the message has been edited as often as the Network allows"))
+	}
+	content := &event.MessageEventContent{MsgType: event.MsgText, Body: text}
+	content.SetEdit(id.EventID(target.Ref))
+	evt := &event.Event{
+		Type: event.EventMessage, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
+		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
 	}
 	return s.deliver(ctx, login, evt)
 }

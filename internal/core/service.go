@@ -1202,6 +1202,8 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 		return s.react(ctx, params)
 	case "unreact":
 		return s.unreact(ctx, params)
+	case "edit":
+		return s.edit(ctx, params)
 	case "markRead":
 		return s.markRead(ctx, params)
 	case "file.get":
@@ -2289,6 +2291,46 @@ func (s *Service) unreact(ctx context.Context, params json.RawMessage) (any, err
 			return nil, err
 		}
 		sl.st.RemoveOwnReactions(chat, target.ID)
+		sl.MessageChanged(chat, target.ID, target.Part)
+		return map[string]any{}, nil
+	})
+}
+
+// edit changes the text of a message the account sent, under the rules of
+// every write. A Network that takes no edits answers unsupported after the
+// gate and before the key is used.
+func (s *Service) edit(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		Chat, Key, Message, Text string
+		Part                     *string
+	}
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	if p.Message == "" || p.Text == "" {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	check := func(sl *slot, chat string) error {
+		if _, ok := sl.sess.(Editor); !ok {
+			return protocol.Err(protocol.CodeUnsupported)
+		}
+		return nil
+	}
+	return s.write("edit", p.Chat, p.Key, check, func(sl *slot, chat string) (any, error) {
+		target, err := sl.part(chat, p.Message, p.Part)
+		if err != nil || target == nil {
+			return nil, NotSent(errors.New("message unknown"))
+		}
+		if !target.FromMe {
+			return nil, NotSent(errors.New("not the account's own message"))
+		}
+		if err := sl.sess.(Editor).Edit(context.WithoutCancel(ctx), chat, *target, p.Text); err != nil {
+			return nil, err
+		}
+		if err := sl.st.EditMessageByID(chat, target.ID, target.Part, p.Text, time.Now().UnixMilli()); err != nil {
+			// The Network has the edit, so the answer is still done.
+			s.logf("an edit was not stored")
+		}
 		sl.MessageChanged(chat, target.ID, target.Part)
 		return map[string]any{}, nil
 	})

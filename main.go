@@ -114,7 +114,7 @@ func networks(debug io.Writer) []core.Network {
 		&bridge.Network{Adapter: bridge.WhatsApp{Device: bridge.DeviceName(bridge.MacName())}, DebugLog: debug, CallLog: stderr},
 		// The next three read Chats and history but write nothing yet, in the
 		// order they ship.
-		&bridge.Network{Adapter: bridge.Instagram{}, DebugLog: debug, CallLog: stderr},
+		&bridge.Network{Adapter: bridge.NewInstagram(), DebugLog: debug, CallLog: stderr},
 		&bridge.Network{Adapter: bridge.LinkedIn{}, DebugLog: debug, CallLog: stderr},
 		&bridge.Network{Adapter: bridge.X{}, DebugLog: debug, CallLog: stderr},
 	}
