@@ -1600,6 +1600,12 @@ func (s *Service) loginSubmit(ctx context.Context, params json.RawMessage) (any,
 	step, err := sl.sess.LoginSubmit(context.WithoutCancel(ctx), p.Fields)
 	if err != nil {
 		s.abandonLogin(sl)
+		// A Session that knows why the Network refused says so with one of
+		// the refusal codes. Anything else is login_failed.
+		var pe *protocol.Error
+		if errors.As(err, &pe) && protocol.LoginRefusal(pe.Code) {
+			return nil, protocol.Err(pe.Code)
+		}
 		return nil, protocol.Err(protocol.CodeLoginFailed)
 	}
 	if err := s.afterStep(sl, step); err != nil {

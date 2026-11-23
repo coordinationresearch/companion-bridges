@@ -49,6 +49,26 @@ const (
 	CodeFolderDidNotOpen = "folder_did_not_open"
 )
 
+// The codes a refused login.submit answers with when the Network says why.
+// Any other refusal answers CodeLoginFailed.
+const (
+	CodeCookiesRejected  = "cookies_rejected"
+	CodeRateLimited      = "rate_limited"
+	CodeCheckpoint       = "checkpoint"
+	CodeAccountSuspended = "account_suspended"
+	CodePasscodeLocked   = "passcode_locked"
+)
+
+// LoginRefusal reports whether code is one a refused login.submit may
+// answer with.
+func LoginRefusal(code string) bool {
+	switch code {
+	case CodeLoginFailed, CodeCookiesRejected, CodeRateLimited, CodeCheckpoint, CodeAccountSuspended, CodePasscodeLocked:
+		return true
+	}
+	return false
+}
+
 // Error is a failure with one of the fixed codes.
 type Error struct{ Code string }
 

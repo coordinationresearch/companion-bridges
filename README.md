@@ -188,8 +188,24 @@ Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 Every step carries `step_id` and `instructions` from the connector. What
 `login.submit` carries, cookies, headers and the passcode alike, goes to the
 connector and nowhere else: not to `events.db`, `crash.log`, stderr, an
-answer or any file the program writes. A refused value answers
-`login_failed`. Only the connector's own `bridge.db` keeps the sign-in it
+answer or any file the program writes. A refused `login.submit` ends the
+sign-in and answers one fixed code. The program reads it from the
+connector's own error code, never from the connector's text:
+
+- `cookies_rejected`: the Network refused the cookies or headers, or some
+  were missing. Sign in again for a fresh set.
+- `rate_limited`: too many tries for now, sign-ins or passcodes alike. Wait,
+  then sign in again.
+- `checkpoint`: the Network wants a check done on its own site or app first,
+  such as Instagram's checkpoint or challenge, LinkedIn's block, or X's
+  temporary lock.
+- `account_suspended`: the Network says the account is suspended.
+- `passcode_locked`: X Chat is locked after too many wrong passcodes. The
+  Owner changes or resets the passcode in X, then signs in again.
+- `login_failed`: any other refusal.
+
+A wrong X passcode is not a refusal. The connector sends a new `input` step,
+whose `instructions` say how many tries are left. Only the connector's own `bridge.db` keeps the sign-in it
 makes from them, as for WhatsApp. `--debug-log` passes the connectors' own
 logs through whole, and a connector may log what it was given.
 

@@ -22,6 +22,10 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 
+	linkedin "go.mau.fi/mautrix-linkedin/pkg/connector"
+	"go.mau.fi/mautrix-meta/pkg/messagix/loginerrors"
+	twitter "go.mau.fi/mautrix-twitter/pkg/connector"
+
 	"github.com/coordinationresearch/companion-bridges/internal/bridge"
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
@@ -79,6 +83,8 @@ type signinConnector struct {
 	// reject makes the passcode fail with an error that repeats every value
 	// submitted, as a careless connector's could.
 	reject bool
+	// refuse, when set, is the error the passcode fails with.
+	refuse error
 
 	mu       sync.Mutex
 	cookies  map[string]string
@@ -138,6 +144,9 @@ func (p *signinProcess) SubmitUserInput(ctx context.Context, input map[string]st
 	cookies := p.conn.cookies
 	p.conn.mu.Unlock()
 	p.user.Log.Error().Interface("input", input).Msg("fixture got a passcode")
+	if p.conn.refuse != nil {
+		return nil, p.conn.refuse
+	}
 	if p.conn.reject {
 		return nil, fmt.Errorf("wrong passcode %q for cookies %v", input["pin"], cookies)
 	}
@@ -592,3 +601,53 @@ func TestSignInOnlyNetworksRefuseWritesAfterSignIn(t *testing.T) {
 	}
 }
 
+// A refused submit answers with a fixed code for why, read from the
+// connector's own error code and never from its text, which here holds a
+// value as a connector's may.
+func TestRefusedSubmitSaysWhy(t *testing.T) {
+	const sentinel = "SENTINEL-REFUSAL-555"
+	leak := errors.New("refused " + sentinel)
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"x passcode locked", twitter.ErrJuiceboxLocked, "passcode_locked"},
+		{"x rate limited", fmt.Errorf("%w: %w", twitter.ErrLoginRateLimited, leak), "rate_limited"},
+		{"x passcode rate limited", twitter.ErrJuiceboxRateLimited, "rate_limited"},
+		{"linkedin rate limited", fmt.Errorf("%w: %w", linkedin.ErrLoginRateLimited, leak), "rate_limited"},
+		{"meta rate limited", loginerrors.RateLimited, "rate_limited"},
+		{"x bad cookies", fmt.Errorf("%w: %w", twitter.ErrLoginBadCookies.WithMessage(sentinel), leak), "cookies_rejected"},
+		{"linkedin bad cookies", fmt.Errorf("%w: %w", linkedin.ErrLoginBadCookies, leak), "cookies_rejected"},
+		{"meta missing cookies", loginerrors.MissingCookies.AppendMessage(": %v", []string{sentinel}), "cookies_rejected"},
+		{"meta logged out", loginerrors.TokenInvalidated, "cookies_rejected"},
+		{"instagram checkpoint", fmt.Errorf("%w: %w", loginerrors.Checkpoint, leak), "checkpoint"},
+		{"instagram challenge", loginerrors.Challenge, "checkpoint"},
+		{"instagram consent", loginerrors.Consent, "checkpoint"},
+		{"linkedin blocked", fmt.Errorf("%w: %w", linkedin.ErrLoginBlocked, leak), "checkpoint"},
+		{"x account locked", fmt.Errorf("%w: %w", twitter.ErrLoginAccountLocked, leak), "checkpoint"},
+		{"x suspended", fmt.Errorf("%w: %w", twitter.ErrLoginAccountSuspended, leak), "account_suspended"},
+		{"instagram suspended", loginerrors.AccountSuspended, "account_suspended"},
+		{"unknown code", fmt.Errorf("%w: %w", twitter.ErrLoginUnknown.WithMessage(sentinel), leak), protocol.CodeLoginFailed},
+		{"free text", leak, protocol.CodeLoginFailed},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newSigninRun(t, &signinConnector{refuse: c.err})
+			login := r.ok("login.start", map[string]any{"network": "fixture", "flow": "cookies"})["login"]
+			r.ok("login.submit", map[string]any{"login": login, "fields": map[string]string{"fixture.cookie": "abc555", "fixture.header": "header-555"}})
+			raw, _ := json.Marshal(map[string]any{"login": login, "fields": map[string]string{"pin": "5555"}})
+			_, err := r.svc.Handle(context.Background(), "login.submit", raw)
+			if code := protocol.CodeOf(err); code != c.want {
+				t.Errorf("answers %q, want %q", code, c.want)
+			}
+			if err != nil {
+				assertNoSentinel(t, "the error", []byte(err.Error()), []string{sentinel})
+			}
+			// The sign-in ended, as every refusal ends it.
+			if _, code := r.call("login.submit", map[string]any{"login": login, "fields": map[string]string{"pin": "5555"}}); code != protocol.CodeUnknownLogin {
+				t.Errorf("after a refusal the sign-in answers %q", code)
+			}
+		})
+	}
+}

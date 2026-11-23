@@ -25,6 +25,7 @@ import (
 	"maunium.net/go/mautrix/mediaproxy"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 	"github.com/coordinationresearch/companion-bridges/internal/safe"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
@@ -425,16 +426,12 @@ func (s *Session) LoginSubmit(ctx context.Context, fields map[string]string) (*c
 		return nil, errors.New("this sign-in step takes nothing")
 	}
 	if err != nil {
-		// The connector's error can repeat what was submitted, so it goes
-		// no further than here.
-		return nil, errSubmitRefused
+		// The connector's error can repeat what was submitted, so its text
+		// goes no further than here. Only its fixed code is read.
+		return nil, protocol.Err(refusalCode(err))
 	}
 	return s.step(step)
 }
-
-// errSubmitRefused is the one error a refused login.submit gives. It holds
-// none of the values submitted.
-var errSubmitRefused = errors.New("the Network refused what was submitted")
 
 // inputFields passes an input step's fields on whole, except the connector's
 // own check, which stays with the connector.
