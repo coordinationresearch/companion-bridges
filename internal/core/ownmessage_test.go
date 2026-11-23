@@ -59,7 +59,7 @@ func TestReactionOnOwnMessageIsTheOneWriteOutsideTheOwnChat(t *testing.T) {
 	dir, fake := signedIn(t)
 	h, st := otherChatWithOwnMessage(t, ownMessageNet{fake}, fake, dir)
 
-	if res := h.ok("react", map[string]any{"chat": otherChatID, "key": "A1", "message": "mine", "emoji": "+"}); res["status"] != StatusDone {
+	if res := h.ok("react", map[string]any{"chat": otherChatID, "key": "A1", "message": "mine", "emoji": "👍"}); res["status"] != StatusDone {
 		t.Fatalf("react on the account's own message: %v", res)
 	}
 	if fake.called("react "+fakeOtherChat) != 1 || fake.targeted("react") != "mine/" {
@@ -76,16 +76,16 @@ func TestReactionOnOwnMessageIsTheOneWriteOutsideTheOwnChat(t *testing.T) {
 	}
 
 	refused := map[string]map[string]any{
-		"B1": {"method": "react", "chat": otherChatID, "message": "theirs", "emoji": "+"},
+		"B1": {"method": "react", "chat": otherChatID, "message": "theirs", "emoji": "👍"},
 		"B2": {"method": "unreact", "chat": otherChatID, "message": "theirs"},
-		"B3": {"method": "react", "chat": otherChatID, "message": "not-stored", "emoji": "+"},
+		"B3": {"method": "react", "chat": otherChatID, "message": "not-stored", "emoji": "👍"},
 		"B4": {"method": "unreact", "chat": otherChatID, "message": "not-stored"},
 		"B5": {"method": "send", "chat": otherChatID, "text": "fixture"},
 		"B6": {"method": "send", "chat": otherChatID, "text": "fixture", "reply_to": "mine"},
 		"B7": {"method": "send", "chat": otherChatID, "file": map[string]any{"path": "/dev/null"}},
 		"B8": {"method": "markRead", "chat": otherChatID},
 		"B9": {"method": "markRead", "chat": otherChatID, "up_to": "mine"},
-		"BA": {"method": "react", "chat": otherChatID, "message": "mine", "part": "z", "emoji": "+"},
+		"BA": {"method": "react", "chat": otherChatID, "message": "mine", "part": "z", "emoji": "👍"},
 	}
 	before := len(fake.calls)
 	for key, params := range refused {
@@ -114,7 +114,7 @@ func TestReactionOutsideTheOwnChatNeedsTheSessionToSaySo(t *testing.T) {
 	dir, fake := signedIn(t)
 	h, _ := otherChatWithOwnMessage(t, fake, fake, dir)
 	for key, method := range map[string]string{"C1": "react", "C2": "unreact"} {
-		if _, code := h.call(method, map[string]any{"chat": otherChatID, "key": key, "message": "mine", "emoji": "+"}); code != protocol.CodeNotOwnChat {
+		if _, code := h.call(method, map[string]any{"chat": otherChatID, "key": key, "message": "mine", "emoji": "👍"}); code != protocol.CodeNotOwnChat {
 			t.Errorf("%s: want %s, got %q", method, protocol.CodeNotOwnChat, code)
 		}
 		if st := h.ok("send.status", map[string]any{"account": accountKey, "key": key}); st["status"] != StatusNeverStarted {

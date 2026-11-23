@@ -2268,7 +2268,9 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
-	if p.Message == "" || p.Emoji == "" {
+	// One emoji and nothing else: some Networks send it end to end, where
+	// any longer string would go out as text.
+	if p.Message == "" || !IsReactionEmoji(p.Emoji) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
 	return s.writeGated("react", p.Chat, p.Key, guardReaction(ctx, p.Message, p.Part), nil, func(sl *slot, chat string) (any, error) {

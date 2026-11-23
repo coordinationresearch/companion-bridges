@@ -20,9 +20,9 @@ func TestOnlyAReactionOnTheAccountsOwnMessagePasses(t *testing.T) {
 		"file":          {"chat": otherChatID, "key": "k3", "file": map[string]any{"path": "/dev/null"}},
 		"markRead":      {"chat": otherChatID, "key": "k4"},
 		"markReadUpTo":  {"chat": otherChatID, "key": "k5", "up_to": "mine"},
-		"react theirs":  {"chat": otherChatID, "key": "k6", "message": "theirs", "emoji": "+"},
-		"react unknown": {"chat": otherChatID, "key": "k7", "message": "nothing", "emoji": "+"},
-		"react no chat": {"chat": "fake##" + fakeAccount + "##", "key": "k8", "message": "mine", "emoji": "+"},
+		"react theirs":  {"chat": otherChatID, "key": "k6", "message": "theirs", "emoji": "👍"},
+		"react unknown": {"chat": otherChatID, "key": "k7", "message": "nothing", "emoji": "👍"},
+		"react no chat": {"chat": "fake##" + fakeAccount + "##", "key": "k8", "message": "mine", "emoji": "👍"},
 		"unreact other": {"chat": otherChatID, "key": "k9", "message": "theirs"},
 	}
 	method := map[string]string{
@@ -44,7 +44,7 @@ func TestOnlyAReactionOnTheAccountsOwnMessagePasses(t *testing.T) {
 		}
 	}
 
-	if got := h.ok("react", map[string]any{"chat": otherChatID, "key": "r1", "message": "mine", "emoji": "+"}); got["status"] != StatusDone {
+	if got := h.ok("react", map[string]any{"chat": otherChatID, "key": "r1", "message": "mine", "emoji": "👍"}); got["status"] != StatusDone {
 		t.Fatalf("a reaction on the account's own message: %v", got)
 	}
 	if fake.called("react "+fakeOtherChat) != 1 || fake.targeted("react") != "mine/" {
@@ -70,7 +70,7 @@ func TestOwnMessageReactionNeedsTheNetworksSay(t *testing.T) {
 	dir, fake := signedIn(t)
 	h, _ := otherChatWithOwnMessage(t, fake, fake, dir)
 	for _, m := range []string{"react", "unreact"} {
-		if _, code := h.call(m, map[string]any{"chat": otherChatID, "key": "n-" + m, "message": "mine", "emoji": "+"}); code != protocol.CodeNotOwnChat {
+		if _, code := h.call(m, map[string]any{"chat": otherChatID, "key": "n-" + m, "message": "mine", "emoji": "👍"}); code != protocol.CodeNotOwnChat {
 			t.Errorf("%s on the own message in another Chat: want %s, got %q", m, protocol.CodeNotOwnChat, code)
 		}
 	}

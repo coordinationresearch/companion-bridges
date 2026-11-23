@@ -8,6 +8,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 
+	"github.com/coordinationresearch/companion-bridges/internal/core"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
@@ -61,7 +62,7 @@ func (s *Session) reactionOnOwnMessage(ctx context.Context, login *bridgev2.User
 	switch evt.Type {
 	case event.EventReaction:
 		content, ok := evt.Content.Parsed.(*event.ReactionEventContent)
-		if !ok || content.RelatesTo.Type != event.RelAnnotation || content.RelatesTo.EventID == "" {
+		if !ok || content.RelatesTo.Type != event.RelAnnotation || content.RelatesTo.EventID == "" || !core.IsReactionEmoji(content.RelatesTo.Key) {
 			return false
 		}
 		row, err := s.br.DB.Message.GetPartByMXID(ctx, content.RelatesTo.EventID)

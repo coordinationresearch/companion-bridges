@@ -518,7 +518,12 @@ write names a part as such a string, not as a number.
 
 - `react` takes `message`, `emoji` and an optional `part`, and reacts to that
   part at the Network. With no `part` it reacts to the message's first part.
-  A part that is not stored answers `not_done` and reaches nothing.
+  A part that is not stored answers `not_done` and reaches nothing. `emoji`
+  is one emoji and nothing else, at most 40 bytes: one emoji with its skin
+  tone, a flag, a keycap, or emoji joined by ZWJ. Anything else, a letter,
+  a word or two emoji among them, answers `bad_request` before the gate and
+  the key, on every Network, because X sends the string end to end.
+  `deliver` checks the reaction's key again on LinkedIn and X.
 - `send` takes an optional `reply_to` and `reply_to_part`, with the same rule.
 - `unreact` takes `message`, an optional `part` and an optional `account`,
   which must be the Chat's account or the answer is `bad_request`. It takes

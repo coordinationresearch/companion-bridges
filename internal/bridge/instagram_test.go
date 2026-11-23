@@ -541,7 +541,7 @@ func TestTwoInstagramAccountsInOneProgram(t *testing.T) {
 		{"send", map[string]any{"chat": other, "key": "k-send", "text": "fixture text"}},
 		{"send", map[string]any{"chat": other, "key": "k-reply", "text": "fixture text", "reply_to": "ig-x"}},
 		{"send", map[string]any{"chat": other, "key": "k-file", "file": map[string]any{"path": "/nonexistent", "name": "f", "mime": "image/png"}}},
-		{"react", map[string]any{"chat": other, "key": "k-react", "message": "ig-x", "emoji": "+"}},
+		{"react", map[string]any{"chat": other, "key": "k-react", "message": "ig-x", "emoji": "👍"}},
 		{"unreact", map[string]any{"chat": other, "key": "k-unreact", "message": "ig-x"}},
 		{"markRead", map[string]any{"chat": other, "key": "k-read"}},
 		{"edit", map[string]any{"chat": other, "key": "k-edit", "message": "ig-x", "text": "fixture edit"}},

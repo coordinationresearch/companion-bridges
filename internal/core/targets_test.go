@@ -31,14 +31,14 @@ func TestWritesTargetAPart(t *testing.T) {
 		params map[string]any
 		want   string
 	}{
-		{map[string]any{"chat": ownChatID, "key": "R1", "message": "m1", "emoji": "+"}, "m1/a"},
-		{map[string]any{"chat": ownChatID, "key": "R2", "message": "m1", "part": "b", "emoji": "+"}, "m1/b"},
+		{map[string]any{"chat": ownChatID, "key": "R1", "message": "m1", "emoji": "👍"}, "m1/a"},
+		{map[string]any{"chat": ownChatID, "key": "R2", "message": "m1", "part": "b", "emoji": "👍"}, "m1/b"},
 	} {
 		if st := h.ok("react", c.params); st["status"] != StatusDone || h.fake.targeted("react") != c.want {
 			t.Errorf("react %v: %v, named %q", c.params, st, h.fake.targeted("react"))
 		}
 	}
-	if st := h.ok("react", map[string]any{"chat": ownChatID, "key": "R3", "message": "m1", "part": "z", "emoji": "+"}); st["status"] != StatusNotDone {
+	if st := h.ok("react", map[string]any{"chat": ownChatID, "key": "R3", "message": "m1", "part": "z", "emoji": "👍"}); st["status"] != StatusNotDone {
 		t.Errorf("react on a part that is not stored: %v", st)
 	}
 	for _, c := range []struct {
@@ -58,7 +58,7 @@ func TestWritesTargetAPart(t *testing.T) {
 // write: only in the own Chat, and once per key.
 func TestUnreact(t *testing.T) {
 	h, st := ownChatWithSplitMessage(t)
-	h.ok("react", map[string]any{"chat": ownChatID, "key": "R1", "message": "m1", "part": "b", "emoji": "+"})
+	h.ok("react", map[string]any{"chat": ownChatID, "key": "R1", "message": "m1", "part": "b", "emoji": "👍"})
 	must(t, st.PutReaction(fakeOwnChat, "m1", store.Reaction{Sender: fakeOther, Emoji: "!", Part: "b", Ref: "$r9"}, false))
 	params := map[string]any{"account": accountKey, "chat": ownChatID, "key": "U1", "message": "m1", "part": "b"}
 	if res := h.ok("unreact", params); res["status"] != StatusDone || h.fake.targeted("unreact") != "m1/b" {

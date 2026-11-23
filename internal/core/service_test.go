@@ -354,7 +354,7 @@ func TestWritesGoOnlyToTheOwnChat(t *testing.T) {
 	defer h.svc.Close()
 	for method, params := range map[string]map[string]any{
 		"send":     {"chat": otherChatID, "key": "k1", "text": "hello"},
-		"react":    {"chat": otherChatID, "key": "k2", "message": "m", "emoji": "+"},
+		"react":    {"chat": otherChatID, "key": "k2", "message": "m", "emoji": "👍"},
 		"markRead": {"chat": otherChatID, "key": "k3"},
 	} {
 		if _, code := h.call(method, params); code != protocol.CodeNotOwnChat {
@@ -395,7 +395,7 @@ func TestOneKeySendsOnce(t *testing.T) {
 	if fake.called("send") != 1 {
 		t.Fatalf("one key reached the Network %d times", fake.called("send"))
 	}
-	if _, code := h.call("react", map[string]any{"chat": ownChatID, "key": "same", "message": "m", "emoji": "+"}); code != protocol.CodeKeyReused {
+	if _, code := h.call("react", map[string]any{"chat": ownChatID, "key": "same", "message": "m", "emoji": "👍"}); code != protocol.CodeKeyReused {
 		t.Errorf("a key reused for another method: got %q", code)
 	}
 	if _, code := h.call("send", map[string]any{"chat": ownChatID, "text": "no key"}); code != protocol.CodeKeyRequired {

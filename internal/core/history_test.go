@@ -114,7 +114,7 @@ func checkKeptReads(t *testing.T, h *harness) {
 		{"messages.page", map[string]any{"chat": otherChatID, "older": true}},
 		{"send", map[string]any{"chat": ownChatID, "key": "K2", "text": "fixture"}},
 		{"send", map[string]any{"chat": otherChatID, "key": "K3", "text": "fixture"}},
-		{"react", map[string]any{"chat": ownChatID, "key": "K4", "message": "m1", "emoji": "+"}},
+		{"react", map[string]any{"chat": ownChatID, "key": "K4", "message": "m1", "emoji": "👍"}},
 		{"markRead", map[string]any{"chat": ownChatID, "key": "K5"}},
 		{"logout", map[string]any{"account": accountKey}},
 	} {
