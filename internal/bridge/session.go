@@ -425,9 +425,49 @@ func (s *Session) LoginSubmit(ctx context.Context, fields map[string]string) (*c
 		return nil, errors.New("this sign-in step takes nothing")
 	}
 	if err != nil {
-		return nil, err
+		// The connector's error can repeat what was submitted, so it goes
+		// no further than here.
+		return nil, errSubmitRefused
 	}
 	return s.step(step)
+}
+
+// errSubmitRefused is the one error a refused login.submit gives. It holds
+// none of the values submitted.
+var errSubmitRefused = errors.New("the Network refused what was submitted")
+
+// inputFields passes an input step's fields on whole, except the connector's
+// own check, which stays with the connector.
+func inputFields(in []bridgev2.LoginInputDataField) []core.Field {
+	out := make([]core.Field, 0, len(in))
+	for _, f := range in {
+		out = append(out, core.Field{
+			ID: f.ID, Name: f.Name, Type: string(f.Type), Description: f.Description,
+			Placeholder: f.Placeholder, Pattern: f.Pattern, MinLength: f.MinLength, MaxLength: f.MaxLength,
+			Optional: f.Optional, Options: f.Options, AutofillDomain: f.AutofillDomain,
+		})
+	}
+	return out
+}
+
+// cookiesStep passes a cookies step on whole: the page, the user agent, the
+// script, the URL to wait for, and each field with all of its sources.
+func cookiesStep(p *bridgev2.LoginCookiesParams) *core.Cookies {
+	out := &core.Cookies{
+		URL: p.URL, UserAgent: p.UserAgent, ExtractJS: p.ExtractJS,
+		WaitForURLPattern: p.WaitForURLPattern, Hidden: p.Hidden, JSRequired: p.JSRequired,
+		Fields: make([]core.CookieField, 0, len(p.Fields)),
+	}
+	for _, f := range p.Fields {
+		field := core.CookieField{ID: f.ID, Required: f.Required, Pattern: f.Pattern, Sources: make([]core.CookieSource, 0, len(f.Sources))}
+		for _, src := range f.Sources {
+			field.Sources = append(field.Sources, core.CookieSource{
+				Type: string(src.Type), Name: src.Name, RequestURLRegex: src.RequestURLRegex, CookieDomain: src.CookieDomain,
+			})
+		}
+		out.Fields = append(out.Fields, field)
+	}
+	return out
 }
 
 func (s *Session) step(step *bridgev2.LoginStep) (*core.Step, error) {
@@ -461,19 +501,23 @@ func (s *Session) step(step *bridgev2.LoginStep) (*core.Step, error) {
 		}
 	case bridgev2.LoginStepTypeUserInput:
 		out.Type = core.StepInput
-		if step.UserInputParams != nil {
-			for _, f := range step.UserInputParams.Fields {
-				out.Fields = append(out.Fields, core.Field{ID: f.ID, Name: f.Name, Type: string(f.Type)})
-			}
+		if step.UserInputParams == nil || len(step.UserInputParams.Fields) == 0 {
+			return nil, errors.New("an input step with no fields")
 		}
+		out.Fields = inputFields(step.UserInputParams.Fields)
 	case bridgev2.LoginStepTypeCookies:
 		out.Type = core.StepCookies
-		if step.CookiesParams != nil {
-			out.URL = step.CookiesParams.URL
-			for _, f := range step.CookiesParams.Fields {
-				out.Fields = append(out.Fields, core.Field{ID: f.ID, Name: f.ID})
-			}
+		if step.CookiesParams == nil {
+			return nil, errors.New("a cookies step with no page to open")
 		}
+		// Cookies set before the page loads carry a sign-in's own values,
+		// and a step's events are kept in events.db, so the program does not
+		// pass them on. None of the connectors it carries sets them on the
+		// flows it lists.
+		if len(step.CookiesParams.InitialCookies) > 0 {
+			return nil, errors.New("a cookies step that sets cookies first is not supported")
+		}
+		out.Cookies = cookiesStep(step.CookiesParams)
 	case bridgev2.LoginStepTypeComplete:
 		out.Type = core.StepComplete
 		if step.CompleteParams == nil {

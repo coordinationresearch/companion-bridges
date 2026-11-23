@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1307,10 +1308,14 @@ func (s *Service) loginStart(ctx context.Context, params json.RawMessage) (any, 
 	if !ok {
 		return nil, protocol.Err(protocol.CodeUnknownNetwork)
 	}
-	if p.Flow == "" {
-		if flows := network.Flows(); len(flows) > 0 {
-			p.Flow = flows[0].ID
-		}
+	flows := network.Flows()
+	if p.Flow == "" && len(flows) > 0 {
+		p.Flow = flows[0].ID
+	}
+	// Only a listed flow starts. A connector can have others, such as a
+	// password flow, that the program does not offer.
+	if !slices.ContainsFunc(flows, func(f Flow) bool { return f.ID == p.Flow }) {
+		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
 	// The check and the claim are one step under the lock. Without the
 	// claim, two calls at once would both pass the check before either

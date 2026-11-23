@@ -8,8 +8,12 @@ server of its own.
 WhatsApp is the first Network. The program runs
 [mautrix-whatsapp](https://github.com/mautrix/whatsapp)'s connector through
 [mautrix-go](https://github.com/mautrix/go)'s `bridgev2`, with a stand-in for
-the Matrix side and no homeserver. It is built to carry LinkedIn, Instagram
-and X the same way later.
+the Matrix side and no homeserver. LinkedIn
+([mautrix-linkedin](https://github.com/mautrix/linkedin)), Instagram
+([mautrix-meta](https://github.com/mautrix/meta)'s Instagram connector) and X
+([mautrix-twitter](https://github.com/mautrix/twitter)) run the same way. For
+these three the program so far only signs in: it reads no Chats and writes
+nothing on them.
 
 ## Licence
 
@@ -22,6 +26,9 @@ runs it as a separate program and links none of its code.
 
 - Signs in to WhatsApp by QR code, as a linked device named
   "Companion (the Mac's name)".
+- Signs in to LinkedIn, Instagram and X through a window Companion opens on
+  the site's own sign-in page, and never by password. X then asks for its
+  Chat passcode.
 - Asks the phone for full history at sign-in, stores Chats and messages, and
   fetches older pages on request.
 - Sends, reacts, sends files and marks read **only in the account's own
@@ -134,7 +141,10 @@ Each line is one JSON object.
     event     {"seq": 42, "event": "message.new", "network": "whatsapp",
                "account": "whatsapp:15555550100", "at": 1700000000000, "data": {...}}
 
-`hello` reports `protocol: 2`.
+`hello` reports `protocol: 3`, and lists each Network with its sign-in flows:
+`whatsapp` (`qr`, `phone`), `instagram` (`instagram`), `linkedin` (`cookies`)
+and `x` (`cookies`). `login.start` with a flow the list does not name gets
+`bad_request`.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
@@ -143,6 +153,42 @@ Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
 `history.deleted`.
+
+### Sign-in steps
+
+`login.start` answers, and `login.step` events carry, a `step` with a `type`:
+
+- `qr`: `qr` is the code's text, which Companion draws, and `expires_at` when
+  it runs out. WhatsApp's.
+- `code`: `code` is a code to type on the phone.
+- `cookies`: Companion opens `cookies.url` in a window with a session of its
+  own, sends `cookies.user_agent` when it is set, and lets the Owner sign in
+  on the site's page. For each of `cookies.fields` it reads the value from
+  any one of the field's `sources`: a `cookie` by `name` on `cookie_domain`, a
+  `local_storage` key, a `request_header` or a `request_body` field on a
+  request whose URL matches `request_url_regex`, or a `special` value the
+  window works out itself, such as the user agent. `pattern` checks a value,
+  and a `required` field must have one. `cookies.extract_js` is a script to
+  run in the page; it gives a promise of an object keyed by field ID.
+  `cookies.wait_for_url_pattern` is the URL the page must reach before the
+  window closes by itself. `cookies.hidden` asks for the page and the script
+  without showing the window, and `cookies.js_required` fails the sign-in
+  when the script cannot run. Companion sends the values in `login.submit`
+  as `fields`, keyed by field ID, and clears the window's session.
+- `input`: `fields` are values to type, each with `id`, `name`, `type` (such
+  as `2fa_code` for X's passcode) and, when set, `description`,
+  `placeholder`, `pattern`, `min_length`, `max_length`, `optional`, `options`
+  and `autofill_domain`. Companion sends them in `login.submit` as `fields`.
+- `complete`: `account` is the account's ID.
+- `failed`: the sign-in ended.
+
+Every step carries `step_id` and `instructions` from the connector. What
+`login.submit` carries, cookies, headers and the passcode alike, goes to the
+connector and nowhere else: not to `events.db`, `crash.log`, stderr, an
+answer or any file the program writes. A refused value answers
+`login_failed`. Only the connector's own `bridge.db` keeps the sign-in it
+makes from them, as for WhatsApp. `--debug-log` passes the connectors' own
+logs through whole, and a connector may log what it was given.
 
 ### Events and replay
 

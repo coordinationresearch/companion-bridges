@@ -14,8 +14,9 @@ import (
 	"github.com/coordinationresearch/companion-bridges/internal/safe"
 )
 
-// Version is the protocol version hello reports.
-const Version = 2
+// Version is the protocol version hello reports. Version 3 lists LinkedIn,
+// Instagram and X, passes a cookies step whole and adds the input step.
+const Version = 3
 
 // MaxLine is the longest request line the program reads.
 const MaxLine = 8 << 20

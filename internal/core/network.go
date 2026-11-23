@@ -17,11 +17,80 @@ type Flow struct {
 	Description string `json:"description,omitempty"`
 }
 
-// Field is one value a sign-in step asks for.
+// Field is one value an input step asks the Owner to type, such as X's
+// passcode. Companion sends the value back in login.submit under ID. The
+// program hands it to the connector and keeps it nowhere.
 type Field struct {
-	ID   string `json:"id"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Type        string `json:"type,omitempty"`
+	Description string `json:"description,omitempty"`
+	Placeholder string `json:"placeholder,omitempty"`
+	// Pattern is a regular expression a value must match.
+	Pattern   string   `json:"pattern,omitempty"`
+	MinLength int      `json:"min_length,omitempty"`
+	MaxLength int      `json:"max_length,omitempty"`
+	Optional  bool     `json:"optional,omitempty"`
+	Options   []string `json:"options,omitempty"`
+	// AutofillDomain is the site a password manager files the value under.
+	AutofillDomain string `json:"autofill_domain,omitempty"`
+}
+
+// Cookie source types: where the sign-in window reads a cookie field from.
+const (
+	SourceCookie        = "cookie"
+	SourceLocalStorage  = "local_storage"
+	SourceRequestHeader = "request_header"
+	SourceRequestBody   = "request_body"
+	// SourceSpecial names a value the window works out itself, such as
+	// the browser's user agent, by the connector's namespaced name.
+	SourceSpecial = "special"
+)
+
+// CookieSource is one place the sign-in window may read a field from. Any
+// one source is enough.
+type CookieSource struct {
+	Type string `json:"type"`
+	// Name is the cookie's name, the local storage key, the header's name,
+	// the field inside a request body, or the special value's name.
 	Name string `json:"name"`
-	Type string `json:"type,omitempty"`
+	// RequestURLRegex limits a header or body source to requests whose URL
+	// matches it.
+	RequestURLRegex string `json:"request_url_regex,omitempty"`
+	// CookieDomain is the domain a cookie source is set on.
+	CookieDomain string `json:"cookie_domain,omitempty"`
+}
+
+// CookieField is one value the sign-in window reads from the site's page.
+// Companion sends it back in login.submit under ID.
+type CookieField struct {
+	ID       string         `json:"id"`
+	Required bool           `json:"required"`
+	Sources  []CookieSource `json:"sources"`
+	// Pattern is a regular expression a value must match.
+	Pattern string `json:"pattern,omitempty"`
+}
+
+// Cookies is what a cookies step asks of Companion's sign-in window: open
+// URL in a session of its own, let the Owner sign in on the site's own page,
+// read each field from one of its sources, and send them in login.submit.
+type Cookies struct {
+	URL string `json:"url"`
+	// UserAgent is the user agent the window must send, when the connector
+	// names one.
+	UserAgent string        `json:"user_agent,omitempty"`
+	Fields    []CookieField `json:"fields"`
+	// ExtractJS is a script the window runs in the page. It evaluates to a
+	// promise of an object keyed by field ID, for the fields it finds.
+	ExtractJS string `json:"extract_js,omitempty"`
+	// WaitForURLPattern is a regular expression the page's URL must match
+	// before the window closes by itself.
+	WaitForURLPattern string `json:"wait_for_url_pattern,omitempty"`
+	// Hidden asks the window to load the page and run ExtractJS without
+	// showing it.
+	Hidden bool `json:"hidden,omitempty"`
+	// JSRequired means the sign-in fails if the window cannot run ExtractJS.
+	JSRequired bool `json:"js_required,omitempty"`
 }
 
 // Step types.
@@ -42,8 +111,10 @@ type Step struct {
 	QR           string  `json:"qr,omitempty"`
 	Code         string  `json:"code,omitempty"`
 	ExpiresAt    int64   `json:"expires_at,omitempty"`
-	Fields       []Field `json:"fields,omitempty"`
-	URL          string  `json:"url,omitempty"`
+	// Fields are an input step's fields.
+	Fields []Field `json:"fields,omitempty"`
+	// Cookies is a cookies step's whole request of the sign-in window.
+	Cookies *Cookies `json:"cookies,omitempty"`
 	// Account is the Network's own account name, set on a complete step.
 	Account string `json:"-"`
 	// Waits is true when the Network moves the step on by itself, as a QR
