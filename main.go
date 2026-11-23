@@ -112,6 +112,10 @@ func parse(name string, args []string) (options, bool) {
 func networks(debug io.Writer) []core.Network {
 	return []core.Network{
 		&bridge.Network{Adapter: bridge.WhatsApp{Device: bridge.DeviceName(bridge.MacName())}, DebugLog: debug, CallLog: stderr},
+		// The next three only sign in so far, in the order they ship.
+		&bridge.Network{Adapter: bridge.Instagram{}, DebugLog: debug, CallLog: stderr},
+		&bridge.Network{Adapter: bridge.LinkedIn{}, DebugLog: debug, CallLog: stderr},
+		&bridge.Network{Adapter: bridge.X{}, DebugLog: debug, CallLog: stderr},
 	}
 }
 
