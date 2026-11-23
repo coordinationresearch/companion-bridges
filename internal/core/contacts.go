@@ -2,7 +2,10 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -305,6 +308,20 @@ func validUserID(id string) bool {
 	return true
 }
 
+// createRequest names what a chats.create asked for, its members in any
+// order and its name, as a digest, so writes.db keeps no number, user ID or
+// group name for it.
+func createRequest(members []string, name *string) string {
+	sorted := append([]string(nil), members...)
+	sort.Strings(sorted)
+	b, _ := json.Marshal(struct {
+		Members []string `json:"members"`
+		Name    *string  `json:"name"`
+	}{sorted, name})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
 // chatsCreate makes or finds the one-to-one Chat with one member, or makes a
 // new group with a name, under a write key. Each member is a user ID a
 // contacts.check answered, or a number in E.164 that a check answers now.
@@ -358,11 +375,16 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 	if !ok || !ok2 || !creator.CreatesChats() || !checker.ChecksPhones() || WritesOf(s.networks[sl.network]) != WritesAnyChat {
 		return nil, protocol.Err(protocol.CodeUnsupported)
 	}
-	// A key seen before answers what it did, and checks and makes nothing.
+	// A key seen before answers what it did, and checks and makes nothing,
+	// unless it asked for other members or another name.
+	request := createRequest(members, p.Name)
+	reused := func(w *store.Write) bool {
+		return w.Method != "chats.create" || w.Chat != "" || w.Request != request
+	}
 	if w, err := s.writes.Get(sl.network, account, p.Key); err != nil {
 		return nil, err
 	} else if w != nil {
-		if w.Method != "chats.create" {
+		if reused(w) {
 			return nil, protocol.Err(protocol.CodeKeyReused)
 		}
 		return writeStatus(w), nil
@@ -398,12 +420,12 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 	if p.Name == nil && len(users) != 1 {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	w, started, err := s.writes.Begin(sl.network, account, p.Key, "chats.create", "")
+	w, started, err := s.writes.BeginRequest(sl.network, account, p.Key, "chats.create", "", request)
 	if err != nil {
 		return nil, err
 	}
 	if !started {
-		if w.Method != "chats.create" || w.Chat != "" {
+		if reused(w) {
 			return nil, protocol.Err(protocol.CodeKeyReused)
 		}
 		return writeStatus(w), nil

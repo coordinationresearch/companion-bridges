@@ -19,8 +19,11 @@ const (
 // Write is the record of one write request key.
 type Write struct {
 	Key, Method, Chat, State string
-	Result                   json.RawMessage
-	StartedTS, FinishedTS    int64
+	// Request names what the key asked for, where Chat alone does not: a
+	// digest of a chats.create's members and name. Empty for other methods.
+	Request               string
+	Result                json.RawMessage
+	StartedTS, FinishedTS int64
 }
 
 // Writes is writes.db: every write key the program has seen, by Network and
@@ -63,6 +66,9 @@ func OpenWrites(path string) (*Writes, error) {
 		ts INTEGER NOT NULL,
 		n INTEGER NOT NULL
 	)`)
+	if err == nil {
+		err = addColumn(db, "writes", "request", "TEXT NOT NULL DEFAULT ''")
+	}
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -89,6 +95,21 @@ func OpenWrites(path string) (*Writes, error) {
 		return nil, err
 	}
 	return &Writes{db: db, instance: instance}, nil
+}
+
+// addColumn adds a column to a table made before it, once. A binary from
+// before the column names every column it writes, so the default keeps it
+// working on the file.
+func addColumn(db *sql.DB, table, column, decl string) error {
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl)
+	return err
 }
 
 // ReserveChecks counts n numbers sent at now against an account, when the
@@ -129,9 +150,9 @@ func (w *Writes) Close() error { return w.db.Close() }
 func (w *Writes) Get(network, account, key string) (*Write, error) {
 	var out Write
 	var result string
-	err := w.db.QueryRow(`SELECT key, method, chat, state, result, started_ts, finished_ts FROM writes
+	err := w.db.QueryRow(`SELECT key, method, chat, request, state, result, started_ts, finished_ts FROM writes
 		WHERE network = ? AND account = ? AND key = ?`, network, account, key).
-		Scan(&out.Key, &out.Method, &out.Chat, &out.State, &result, &out.StartedTS, &out.FinishedTS)
+		Scan(&out.Key, &out.Method, &out.Chat, &out.Request, &out.State, &result, &out.StartedTS, &out.FinishedTS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -147,9 +168,14 @@ func (w *Writes) Get(network, account, key string) (*Write, error) {
 // Begin records a key as started. started is false when the key was already
 // there, and the earlier record comes back.
 func (w *Writes) Begin(network, account, key, method, chat string) (rec *Write, started bool, err error) {
-	res, err := w.db.Exec(`INSERT INTO writes (network, account, key, method, chat, state, started_ts)
-		VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
-		network, account, key, method, chat, WriteStarted, time.Now().UnixMilli())
+	return w.BeginRequest(network, account, key, method, chat, "")
+}
+
+// BeginRequest is Begin that also keeps request, what the key asked for.
+func (w *Writes) BeginRequest(network, account, key, method, chat, request string) (rec *Write, started bool, err error) {
+	res, err := w.db.Exec(`INSERT INTO writes (network, account, key, method, chat, request, state, started_ts)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+		network, account, key, method, chat, request, WriteStarted, time.Now().UnixMilli())
 	if err != nil {
 		return nil, false, err
 	}

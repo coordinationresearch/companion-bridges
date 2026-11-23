@@ -651,7 +651,10 @@ folder, and sends nothing anyone sees.
 - `result.chat` is the Chat ID every other method takes, so `send` can follow.
 - The key answers as `send`'s does in `send.status`. A key seen before
   answers what it did and checks and makes nothing, so a retry never makes
-  a second group. A key used by another method answers `key_reused`. A group
+  a second group. A key used by another method, or by a `chats.create` with
+  other members or another name, answers `key_reused`; the members may come
+  in any order. `writes.db` keeps a digest of the members and name, not the
+  members or the name. A group
   whose making failed after it may have reached WhatsApp is `unsure`.
 
 `hello` carries `writes_instance`, an ID made with `writes.db`. It stays the
