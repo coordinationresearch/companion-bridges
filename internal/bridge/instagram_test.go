@@ -578,14 +578,15 @@ func TestTwoInstagramAccountsInOneProgram(t *testing.T) {
 
 // The connector's example leaves the fetch of older Chats off, which kept an
 // account to its inbox's first page (15 of 53 Chats on 2026-11-23). It is on,
-// for 20 pages at most, one every 2 seconds.
+// for 20 pages at most, one every 2 seconds: the first page and 19 the
+// connector counts.
 func TestInstagramFetchesOlderChatsUpToTwentyPages(t *testing.T) {
 	built, err := Instagram{}.Connector()
 	if err != nil {
 		t.Fatal(err)
 	}
 	backfill := built.(*igconnector.IGConnector).Config.ThreadBackfill
-	if !backfill.Enabled() || backfill.BatchCount != 20 || backfill.BatchDelay != 2*time.Second {
+	if !backfill.Enabled() || backfill.BatchCount != 19 || backfill.BatchDelay != 2*time.Second {
 		t.Errorf("older Chats: %+v", backfill)
 	}
 }

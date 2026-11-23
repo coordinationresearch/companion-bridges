@@ -39,11 +39,14 @@ func (Instagram) Flows() []core.Flow {
 
 // Instagram's connector leaves the fetch of older Chats off in its example,
 // so only the inbox's first page would ever arrive. The Owner decided on
-// 2026-11-23 to fetch up to this many pages, the first among them, one every
-// instagramThreadDelay: Instagram can lock an account it reads as automated.
-// A login that hasn't finished the fetch resumes it at its next connect.
+// 2026-11-23 to fetch at most 20 pages, one every 2 seconds, since Instagram
+// can lock an account it reads as automated. The connector counts the pages
+// after the first (igconnector chatsync.go doChatBackfill), so 19 makes 20.
+// Pages after the first hold 5 Chats, about 110 in all. A login that hasn't
+// finished resumes at its next connect, and the connector counts a resumed
+// run from 1 again, so the cap holds per run, not per login.
 const (
-	instagramThreadPages = 20
+	instagramThreadPages = 19
 	instagramThreadDelay = 2 * time.Second
 )
 
