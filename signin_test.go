@@ -216,6 +216,12 @@ type signinRun struct {
 
 func newSigninRun(t *testing.T, conn *signinConnector) *signinRun {
 	t.Helper()
+	return newSigninRunOn(t, conn, signinAdapter{conn: conn})
+}
+
+// newSigninRunOn is newSigninRun with the Adapter given.
+func newSigninRunOn(t *testing.T, conn *signinConnector, ad bridge.Adapter) *signinRun {
+	t.Helper()
 	dir := filepath.Join(t.TempDir(), "data")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -223,7 +229,7 @@ func newSigninRun(t *testing.T, conn *signinConnector) *signinRun {
 	r := &signinRun{t: t, dir: dir, conn: conn, wire: &bytes.Buffer{}, logs: &bytes.Buffer{}}
 	out := protocol.NewWriter(&lockedWriter{w: r.wire})
 	logs := &lockedWriter{w: r.logs}
-	network := &bridge.Network{Adapter: signinAdapter{conn: conn}, CallLog: logs}
+	network := &bridge.Network{Adapter: ad, CallLog: logs}
 	svc, err := core.New(dir, core.Build{Version: "test", Commit: "abc", Source: "https://example.invalid"}, out, logs, network)
 	if err != nil {
 		t.Fatal(err)
@@ -534,3 +540,55 @@ func TestHelloListsTheFourNetworks(t *testing.T) {
 		t.Errorf("hello's Networks and flows:\n got %v\nwant %v", got, want)
 	}
 }
+
+// fixtureSignIn is a real sign-in-only Adapter whose connector is the
+// fixture, so a test signs in to it without reaching the Network. Every
+// other method, IsOwnChat among them, is the real Adapter's.
+type fixtureSignIn struct {
+	bridge.Adapter
+	conn *signinConnector
+}
+
+func (a fixtureSignIn) Flows() []core.Flow                             { return signinAdapter{}.Flows() }
+func (a fixtureSignIn) Connector() (bridgev2.NetworkConnector, error) { return a.conn, nil }
+
+// After a sign-in completes, LinkedIn, Instagram and X still refuse every
+// write, to any Chat, the account's own ID among them, and store nothing
+// for it.
+func TestSignInOnlyNetworksRefuseWritesAfterSignIn(t *testing.T) {
+	for _, ad := range []bridge.Adapter{bridge.Instagram{}, bridge.LinkedIn{}, bridge.X{}} {
+		t.Run(ad.Name(), func(t *testing.T) {
+			conn := &signinConnector{}
+			r := newSigninRunOn(t, conn, fixtureSignIn{Adapter: ad, conn: conn})
+			login := r.ok("login.start", map[string]any{"network": ad.Name(), "flow": "cookies"})["login"]
+			r.ok("login.submit", map[string]any{"login": login, "fields": map[string]string{"fixture.cookie": "abc555", "fixture.header": "header-555"}})
+			done := r.ok("login.submit", map[string]any{"login": login, "fields": map[string]string{"pin": "5555"}})
+			account := ad.Name() + ":" + fixtureAccount
+			if s := done["step"].(map[string]any); s["type"] != core.StepComplete || s["account"] != account {
+				t.Fatalf("the fixture sign-in did not complete: %v", s)
+			}
+			for _, chat := range []string{"fixture-chat", fixtureAccount, "5555550100"} {
+				id := ad.Name() + "##" + fixtureAccount + "##" + chat
+				writes := []struct {
+					method string
+					params map[string]any
+				}{
+					{"send", map[string]any{"chat": id, "key": "k-send-" + chat, "text": "fixture text"}},
+					{"react", map[string]any{"chat": id, "key": "k-react-" + chat, "message": "m1", "emoji": "👍"}},
+					{"unreact", map[string]any{"chat": id, "key": "k-unreact-" + chat, "message": "m1"}},
+					{"markRead", map[string]any{"chat": id, "key": "k-read-" + chat}},
+				}
+				for _, w := range writes {
+					if _, code := r.call(w.method, w.params); code != protocol.CodeNotOwnChat {
+						t.Errorf("%s to %q answers %q, want %q", w.method, chat, code, protocol.CodeNotOwnChat)
+					}
+				}
+				status := r.ok("send.status", map[string]any{"account": account, "key": "k-send-" + chat})
+				if status["status"] != core.StatusNeverStarted {
+					t.Errorf("a refused send left a key: %v", status)
+				}
+			}
+		})
+	}
+}
+

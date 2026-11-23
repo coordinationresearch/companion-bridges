@@ -12,10 +12,11 @@ import (
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 )
 
-// signInOnly is the part LinkedIn, Instagram and X share while they only
-// sign in. Each owns no Chat, so every write stays refused by guardOwnChat
-// and by deliver, and nothing here reads history. Their own slices replace
-// these methods as they learn to read Chats.
+// signInOnly is the part LinkedIn, Instagram and X share while the program
+// adds only their sign-in. Once signed in, each connector connects, and the
+// Chats and history it sends are stored in the account's folder as
+// WhatsApp's are. Each owns no Chat, so every write stays refused by
+// guardOwnChat and by deliver. Their own slices replace these methods.
 type signInOnly struct{}
 
 // OwnChats is empty: these Networks have no Chat of the account with itself
