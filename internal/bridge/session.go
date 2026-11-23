@@ -101,6 +101,26 @@ func fetchedPath(uri, dir string) string {
 }
 func (n *Network) Flows() []core.Flow { return n.Adapter.Flows() }
 
+// AnyChatWriter is an Adapter whose Network lets writes reach any Chat the
+// account is in, not only its own. WhatsApp is one. Every other Adapter
+// keeps the own Chat only.
+type AnyChatWriter interface {
+	WritesAnyChat() bool
+}
+
+func writesAnyChat(ad Adapter) bool {
+	w, ok := ad.(AnyChatWriter)
+	return ok && w.WritesAnyChat()
+}
+
+// Writes implements core.WriteScope.
+func (n *Network) Writes() string {
+	if writesAnyChat(n.Adapter) {
+		return core.WritesAnyChat
+	}
+	return core.WritesOwnChatOnly
+}
+
 // Session is one account folder running one bridge.
 type Session struct {
 	ad   Adapter
@@ -370,6 +390,37 @@ func (s *Session) IsOwnChat(chat string) bool {
 		key.Receiver = networkid.UserLoginID(c.Receiver)
 	}
 	return !s.messageRequest(context.Background(), key)
+}
+
+// CanWrite implements core.ChatWriter. On a Network whose Adapter writes to
+// any Chat, a write may go to a Chat the store holds, which only the Network
+// can have sent, unless bridgev2 holds it as a message request.
+func (s *Session) CanWrite(chat string) bool {
+	login := s.login()
+	if login == nil || chat == "" {
+		return false
+	}
+	key, ok := s.storedKey(chat)
+	return ok && s.anyChat(login, key) && !s.messageRequest(context.Background(), key)
+}
+
+// storedKey is the portal key of a Chat the store holds.
+func (s *Session) storedKey(chat string) (networkid.PortalKey, bool) {
+	c, err := s.st.GetChat(chat)
+	if err != nil || c == nil {
+		return networkid.PortalKey{}, false
+	}
+	return networkid.PortalKey{ID: networkid.PortalID(chat), Receiver: networkid.UserLoginID(c.Receiver)}, true
+}
+
+// anyChat is deliver's half of CanWrite: the Adapter writes to any Chat, an
+// account is signed in, and the store holds the portal under the same key.
+func (s *Session) anyChat(login *bridgev2.UserLogin, key networkid.PortalKey) bool {
+	if !writesAnyChat(s.ad) || login == nil || s.st == nil {
+		return false
+	}
+	stored, ok := s.storedKey(string(key.ID))
+	return ok && stored == key
 }
 
 // messageRequest reports whether bridgev2 holds the portal keyed key as a
@@ -642,11 +693,13 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 //
 // It is the only call that hands bridgev2 something to send, so it repeats
 // the gate in core: an event for any room but the account's own Chat is
-// refused here, whatever the caller checked. The one exception is
-// reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that
-// is a message request is refused whatever else holds.
+// refused here, whatever the caller checked. On a Network whose Adapter
+// writes to any Chat (WhatsApp), a room for a Chat the store holds is let
+// through too. The other exception is reactionOnOwnMessage's, on a Network
+// whose Adapter opts in. A room that is a message request is refused
+// whatever else holds.
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
-	if key, ok := portalKeyFor(evt.RoomID); !ok || !(s.ad.IsOwnChat(login, key.ID) || s.reactionOnOwnMessage(ctx, login, key, evt)) || s.messageRequest(ctx, key) {
+	if key, ok := portalKeyFor(evt.RoomID); !ok || s.messageRequest(ctx, key) || !(s.ad.IsOwnChat(login, key.ID) || s.anyChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt)) {
 		return core.NotSent(errNotOwnChat)
 	}
 	res := s.br.QueueMatrixEvent(ctx, evt)
@@ -973,4 +1026,104 @@ func (s *Session) File(ctx context.Context, m store.Message, dir string) (string
 	}
 	os.Chmod(dest, 0o600)
 	return dest, nil
+}
+
+// ---------- new Chats ----------
+
+// PhoneChecker is an Adapter that can ask its Network which phone numbers
+// have an account, without opening a Chat. WhatsApp is one.
+type PhoneChecker interface {
+	CheckPhones(ctx context.Context, login *bridgev2.UserLogin, phones []string) ([]core.Contact, error)
+}
+
+// ChecksPhones implements core.ContactChecker.
+func (s *Session) ChecksPhones() bool {
+	_, ok := s.ad.(PhoneChecker)
+	return ok
+}
+
+// CheckPhones implements core.ContactChecker.
+func (s *Session) CheckPhones(ctx context.Context, phones []string) ([]core.Contact, error) {
+	pc, ok := s.ad.(PhoneChecker)
+	if !ok {
+		return nil, errors.New("this Network checks no numbers")
+	}
+	login, err := s.ready()
+	if err != nil {
+		return nil, err
+	}
+	return pc.CheckPhones(ctx, login, phones)
+}
+
+// CreatesChats implements core.ChatCreator: only a Network whose writes
+// reach any Chat starts new ones.
+func (s *Session) CreatesChats() bool { return writesAnyChat(s.ad) }
+
+// CreateChat implements core.ChatCreator through the connector's own calls
+// for a new Chat, as bridgev2's provisioning makes one: CreateChatWithGhost
+// for the one-to-one Chat, which sends nothing anyone sees, and CreateGroup
+// for a group. The portal gets its room, which puts the Chat in the store.
+func (s *Session) CreateChat(ctx context.Context, members []string, name string) (string, error) {
+	if !writesAnyChat(s.ad) {
+		return "", core.NotSent(errNotOwnChat)
+	}
+	login, err := s.ready()
+	if err != nil {
+		return "", err
+	}
+	var resp *bridgev2.CreateChatResponse
+	group := name != "" || len(members) != 1
+	if !group {
+		api, ok := login.Client.(bridgev2.GhostDMCreatingNetworkAPI)
+		if !ok {
+			return "", core.NotSent(errors.New("the connector starts no one-to-one Chat"))
+		}
+		ghost, err := s.br.GetGhostByID(ctx, networkid.UserID(members[0]))
+		if err != nil || ghost == nil {
+			return "", core.NotSent(errors.New("no ghost for the member"))
+		}
+		resp, err = api.CreateChatWithGhost(ctx, ghost)
+		if err != nil {
+			return "", core.NotSent(err)
+		}
+	} else {
+		api, ok := login.Client.(bridgev2.GroupCreatingNetworkAPI)
+		if !ok {
+			return "", core.NotSent(errors.New("the connector makes no group"))
+		}
+		ids := make([]networkid.UserID, len(members))
+		for i, m := range members {
+			ids[i] = networkid.UserID(m)
+		}
+		resp, err = api.CreateGroup(ctx, &bridgev2.GroupCreateParams{Name: &event.RoomNameEventContent{Name: name}, Participants: ids})
+		if err != nil {
+			// The Network may have made the group before it failed.
+			return "", err
+		}
+	}
+	// Past a group's making, a failure leaves a group that exists, so it is unsure.
+	fail := func(err error) error {
+		if group {
+			return err
+		}
+		return core.NotSent(err)
+	}
+	if resp == nil {
+		return "", fail(errors.New("the connector answered nothing"))
+	}
+	portal := resp.Portal
+	if portal == nil {
+		if portal, err = s.br.GetPortalByKey(ctx, resp.PortalKey); err != nil || portal == nil {
+			return "", fail(errors.New("no portal for the new Chat"))
+		}
+	}
+	if portal.MXID == "" {
+		if err := portal.CreateMatrixRoom(ctx, login, resp.PortalInfo); err != nil {
+			return "", fail(err)
+		}
+	}
+	if c, err := s.st.GetChat(string(portal.ID)); err != nil || c == nil {
+		return "", fail(errors.New("the new Chat was not stored"))
+	}
+	return string(portal.ID), nil
 }

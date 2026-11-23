@@ -58,6 +58,9 @@ type xConn struct {
 	names  map[networkid.UserID]string
 	writes []string
 	older  bool
+	// wrap, when set, gives a signed-in login a client of the test's own
+	// around the fake X one.
+	wrap func(*xClient) bridgev2.NetworkAPI
 }
 
 func newXConn() *xConn {
@@ -93,6 +96,9 @@ func (c *xConn) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) er
 	c.login = login
 	c.mu.Unlock()
 	login.Client = &xClient{conn: c}
+	if c.wrap != nil {
+		login.Client = c.wrap(login.Client.(*xClient))
+	}
 	return nil
 }
 func (c *xConn) GetLoginFlows() []bridgev2.LoginFlow {
@@ -297,22 +303,32 @@ func (n *xNet) Open(ctx context.Context, dir string, st *store.Store, sink core.
 }
 
 type xHarness struct {
-	t     *testing.T
-	dir   string
-	conn  *xConn
-	net   *xNet
-	svc   *core.Service
-	out   *bytes.Buffer
-	logw  *bytes.Buffer
-	debug *bytes.Buffer
-	calls *bytes.Buffer
+	t *testing.T
+	// network is the Network the harness signs in to: "x", or another name
+	// a test's Adapter gives the same fake connector.
+	network string
+	dir     string
+	conn    *xConn
+	net     *xNet
+	svc     *core.Service
+	out     *bytes.Buffer
+	logw    *bytes.Buffer
+	debug   *bytes.Buffer
+	calls   *bytes.Buffer
 }
 
 func startX(t *testing.T) *xHarness {
 	t.Helper()
-	h := &xHarness{t: t, dir: filepath.Join(t.TempDir(), "data"), conn: newXConn(),
+	return startFake(t, "x", func(conn *xConn) Adapter { return xAdapter{conn: conn} })
+}
+
+// startFake starts the program with one Network on the fake X connector,
+// under the Adapter adapter makes.
+func startFake(t *testing.T, network string, adapter func(conn *xConn) Adapter) *xHarness {
+	t.Helper()
+	h := &xHarness{t: t, network: network, dir: filepath.Join(t.TempDir(), "data"), conn: newXConn(),
 		out: &bytes.Buffer{}, logw: &bytes.Buffer{}, debug: &bytes.Buffer{}, calls: &bytes.Buffer{}}
-	h.net = &xNet{Network: &Network{Adapter: xAdapter{conn: h.conn}, DebugLog: &lockedWriter{w: h.debug}, CallLog: &lockedWriter{w: h.calls}}}
+	h.net = &xNet{Network: &Network{Adapter: adapter(h.conn), DebugLog: &lockedWriter{w: h.debug}, CallLog: &lockedWriter{w: h.calls}}}
 	svc, err := core.New(h.dir, core.Build{Version: "test", Commit: "abc", Source: "https://example.invalid"}, protocol.NewWriter(&lockedWriter{w: h.out}), &lockedWriter{w: h.logw}, h.net)
 	if err != nil {
 		t.Fatal(err)
@@ -371,7 +387,7 @@ func stepOf(t *testing.T, res map[string]any) map[string]any {
 // signIn goes through the cookies step, one wrong passcode and the right one.
 func (h *xHarness) signIn() {
 	h.t.Helper()
-	start := h.ok("login.start", map[string]any{"network": "x", "flow": twitter.LoginFlowIDCookies})
+	start := h.ok("login.start", map[string]any{"network": h.network, "flow": twitter.LoginFlowIDCookies})
 	login := start["login"]
 	if step := stepOf(h.t, start); step["type"] != core.StepCookies {
 		h.t.Fatalf("first step %v", step)
@@ -385,7 +401,7 @@ func (h *xHarness) signIn() {
 		h.t.Fatalf("a wrong passcode asks again with the tries left: %v", again)
 	}
 	done := stepOf(h.t, h.ok("login.submit", map[string]any{"login": login, "fields": map[string]string{"pin": xPasscode}}))
-	if done["type"] != core.StepComplete || done["account"] != "x:"+xAccount {
+	if done["type"] != core.StepComplete || done["account"] != h.network+":"+xAccount {
 		h.t.Fatalf("after the right passcode: %v", done)
 	}
 }

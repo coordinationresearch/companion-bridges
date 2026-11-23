@@ -261,9 +261,12 @@ func TestStandInCarriesWhatBridgev2Sends(t *testing.T) {
 	}
 }
 
-// ownOnly is the WhatsApp adapter with a fixed own Chat, so the gate can be
-// tested without a signed-in account.
+// ownOnly is the WhatsApp adapter with a fixed own Chat and its writes
+// kept to that Chat, as every Network but WhatsApp has them, so the closed
+// gate can be tested without a signed-in account.
 type ownOnly struct{ WhatsApp }
+
+func (ownOnly) WritesAnyChat() bool { return false }
 
 func (ownOnly) IsOwnChat(_ *bridgev2.UserLogin, portal networkid.PortalID) bool {
 	return portal == fixtureOwnChat

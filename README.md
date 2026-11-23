@@ -44,11 +44,16 @@ runs it as a separate program and links none of its code.
   its own folder.
 - Asks the phone for full history at sign-in, stores Chats and messages, and
   fetches older pages on request.
-- Sends, reacts, sends files and marks read **only in the account's own
-  "message yourself" Chat**. Every write passes one gate, `guardOwnChat` in
-  `internal/core/service.go`, and no flag or setting opens it. On LinkedIn
-  and X, which have no such Chat, the one write let through is a reaction, or its
-  removal, on a message the account sent itself (`guardReaction`).
+- On WhatsApp, sends, replies, sends files, reacts and marks read in any Chat
+  the account is in, one-to-one or group, and starts new ones
+  (`contacts.check`, `chats.create`). This is the Owner's decision of
+  2026-11-22.
+- On Instagram, LinkedIn and X, sends, reacts, sends files and marks read
+  **only in the account's own "message yourself" Chat**. Every write passes
+  one gate, `guardChat` in `internal/core/service.go`, and no flag or setting
+  opens it. On LinkedIn and X, which have no such Chat, the one write let
+  through is a reaction, or its removal, on a message the account sent
+  itself (`guardReaction`).
 - Never sends the same request twice: each write carries a key, and
   `send.status` says whether a key never started, is done, is not done, or is
   unsure. Keys are kept per Network and account in `writes.db`, which signing
@@ -161,9 +166,17 @@ Each line is one JSON object.
 and `x` (`cookies`). `login.start` with a flow the list does not name gets
 `bad_request`.
 
+Each Network in `hello` also carries `writes`, which Chats its writes may
+reach: `any_chat` for `whatsapp`, and `own_chat_only` for `instagram`,
+`linkedin` and `x`. `contacts.check` and `chats.create` came after protocol 3
+first shipped and did not change it: they are new methods, and no answer to
+an older method changed shape. A caller that pins 3 and never calls them sees
+no difference but the `writes` value.
+
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
-`send.status`, `react`, `unreact`, `edit`, `markRead`, `file.get`, `events.since`, `shutdown`.
+`send.status`, `react`, `unreact`, `edit`, `markRead`, `contacts.check`, `chats.create`, `file.get`,
+`events.since`, `shutdown`.
 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
@@ -524,6 +537,13 @@ write names a part as such a string, not as a number.
   a word or two emoji among them, answers `bad_request` before the gate and
   the key, on every Network, because X sends the string end to end.
   `deliver` checks the reaction's key again on LinkedIn and X.
+- On WhatsApp the gate lets a write through to any Chat the store holds,
+  which only the Network can have sent: a one-to-one Chat or a group. A Chat
+  the store does not hold answers `not_own_chat`, so `chats.create` comes
+  first for someone new. `deliver` in `internal/bridge/session.go` checks
+  the same again. Every other rule holds there as everywhere: one emoji per
+  reaction, no write to a message request, `edit` answering `unsupported`,
+  and a key on every write.
 - No write goes to a Chat the Network holds as a message request, since
   bridgev2 accepts the request before it sends a message or a reaction
   there. Such a Chat is not own, a message in it is not the account's for
@@ -541,8 +561,8 @@ write names a part as such a string, not as a number.
   limits takes it, Instagram so far: within 15 minutes of the send and at
   most 5 edits of one message, both checked in bridgev2's record before
   anything goes to the Network. Any other Network answers `unsupported`
-  after the own-Chat gate and before the key is used: WhatsApp in its own
-  Chat, while LinkedIn and X, with no own Chat, answer `not_own_chat`. A message the account
+  after the gate and before the key is used: WhatsApp in any Chat it holds,
+  while LinkedIn and X, with no own Chat, answer `not_own_chat`. A message the account
   did not send, one not stored, one past the limits, or one the bridge has
   no record of answers `not_done`. A `done` edit stores the new text and
   sends `message.changed`.
@@ -575,6 +595,58 @@ is still `done`, because the send happened, and `result.stored` is `false`.
 The field is absent when the row was written. A caller that sees
 `stored: false` keeps `result.message` as its only copy: `messages.page` will
 not show that send, and the message must not be sent again under a new key.
+
+### New Chats
+
+Only WhatsApp answers these. Instagram, LinkedIn and X answer `unsupported`.
+
+`contacts.check` asks WhatsApp which phone numbers have an account, through
+whatsmeow's `IsOnWhatsApp`. It opens no Chat, stores nothing in the account's
+folder, and sends nothing anyone sees.
+
+    request   {"method": "contacts.check", "params": {"account": "whatsapp:15555550100",
+               "phones": ["+15555550123", "+15555550199"]}}
+    answer    {"contacts": [{"phone": "+15555550123", "on_network": true, "user": "lid-123456789012345"},
+                            {"phone": "+15555550199", "on_network": false}]}
+
+- `phones` holds 1 to 20 numbers, each in E.164: `+` and 7 to 15 digits, the
+  first not 0. An empty list, more than 20, or one malformed number answers
+  `bad_request` before anything goes out. A number listed twice is answered once.
+- `user` is the WhatsApp user ID that members and senders carry: the bare
+  number, or `lid-` and a hidden ID. It is absent when `on_network` is false.
+- WhatsApp flags an account that checks many numbers, so each account may
+  send at most 60 numbers to WhatsApp in any rolling hour, counting the
+  numbers `chats.create` checks. A call that would pass that answers
+  `rate_limited` and sends nothing. A number checked within the hour is
+  answered from that first answer and does not count. The count and the
+  answers are kept in memory only, so they start again with the program.
+- A failure at WhatsApp answers `network_error`; its numbers stay counted.
+
+`chats.create` makes or finds a Chat, under a write key like every write.
+
+    request   {"method": "chats.create", "params": {"account": "whatsapp:15555550100",
+               "key": "k-1", "members": ["+15555550123"]}}
+    request   {"method": "chats.create", "params": {"account": "whatsapp:15555550100",
+               "key": "k-2", "members": ["lid-123456789012345", "+15555550124"], "name": "Test Group"}}
+    answer    {"method": "chats.create", "status": "done",
+               "result": {"chat": "whatsapp##15555550100##123456789012345@lid"}}
+
+- One member and no `name` is the one-to-one Chat with that member: the one
+  that exists, or a new one. It sends nothing anyone sees. A `name` makes a
+  new group through whatsmeow's `CreateGroup` with 1 to 20 members besides
+  the account. Several members with no `name`, more than 20, or a `name`
+  that is blank, has a control character or runs past 100 characters
+  answers `bad_request`.
+- Each member is a `user` that `contacts.check` answered with `on_network`
+  true since the program started, or a number in E.164, which the program
+  checks then under the same limit. Anything else, and a number not on
+  WhatsApp, answers `bad_request`. A user ID no check answered is refused
+  before any number goes out.
+- `result.chat` is the Chat ID every other method takes, so `send` can follow.
+- The key answers as `send`'s does in `send.status`. A key seen before
+  answers what it did and checks and makes nothing, so a retry never makes
+  a second group. A key used by another method answers `key_reused`. A group
+  whose making failed after it may have reached WhatsApp is `unsure`.
 
 `hello` carries `writes_instance`, an ID made with `writes.db`. It stays the
 same across restarts and changes only when `writes.db` is made new. A new file

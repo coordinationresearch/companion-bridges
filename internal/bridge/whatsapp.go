@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -84,6 +85,46 @@ func (w WhatsApp) Connector() (bridgev2.NetworkConnector, error) {
 	// When the stored history of a Chat runs out, ask the phone for more.
 	conn.Config.HistorySync.BackwardsOnDemand = true
 	return conn, nil
+}
+
+// WritesAnyChat is the Owner's decision of 2026-11-22: on WhatsApp the
+// program may send, reply, react and mark read in any Chat the account is
+// in, and start new ones (chats.create). Every other Network keeps the own
+// Chat only.
+func (WhatsApp) WritesAnyChat() bool { return true }
+
+// CheckPhones implements PhoneChecker through whatsmeow's IsOnWhatsApp, one
+// query for every number, which opens no Chat.
+func (WhatsApp) CheckPhones(ctx context.Context, login *bridgev2.UserLogin, phones []string) ([]core.Contact, error) {
+	client := waClient(login)
+	if client == nil || client.Client == nil || !client.Client.IsLoggedIn() {
+		return nil, errors.New("not signed in")
+	}
+	resp, err := client.Client.IsOnWhatsApp(ctx, phones)
+	if err != nil {
+		return nil, err
+	}
+	return contactsFrom(phones, resp), nil
+}
+
+// contactsFrom pairs each number asked with whatsmeow's answer by the query
+// it echoes. A number with no answer, or one the answer says is not
+// registered, is not on WhatsApp. The user ID is the connector's for the
+// answer's ID, which may be a hidden one ("lid-...").
+func contactsFrom(phones []string, resp []types.IsOnWhatsAppResponse) []core.Contact {
+	byQuery := map[string]types.IsOnWhatsAppResponse{}
+	for _, r := range resp {
+		byQuery[strings.TrimPrefix(r.Query, "+")] = r
+	}
+	out := make([]core.Contact, 0, len(phones))
+	for _, p := range phones {
+		c := core.Contact{Phone: p}
+		if r, ok := byQuery[strings.TrimPrefix(p, "+")]; ok && r.IsIn && !r.JID.IsEmpty() {
+			c.OnNetwork, c.User = true, string(waid.MakeUserID(r.JID.ToNonAD()))
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 // WhatsApp shows a first code for 60 seconds and five more for 20 each.

@@ -1,0 +1,216 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
+	"github.com/coordinationresearch/companion-bridges/internal/store"
+)
+
+// anyChatNet is the fake Network saying what its writes reach, with a
+// Session that says, or does not say, CanWrite.
+type anyChatNet struct {
+	*fakeNet
+	writes string
+	// chatWriter gives the Session CanWrite, true for every stored Chat.
+	chatWriter bool
+	maker      *fakeMaker
+}
+
+func (n anyChatNet) Writes() string { return n.writes }
+
+func (n anyChatNet) Open(ctx context.Context, dir string, st *store.Store, sink Sink) (Session, error) {
+	s, err := n.fakeNet.Open(ctx, dir, st, sink)
+	if err != nil {
+		return nil, err
+	}
+	if n.maker != nil {
+		n.maker.st = st
+		return makerSess{fakeSess: s.(*fakeSess), m: n.maker}, nil
+	}
+	if n.chatWriter {
+		return chatWriterSess{s.(*fakeSess)}, nil
+	}
+	return s, nil
+}
+
+type chatWriterSess struct{ *fakeSess }
+
+func (s chatWriterSess) CanWrite(chat string) bool {
+	c, err := s.st.GetChat(chat)
+	return err == nil && c != nil
+}
+
+// fakeMaker checks numbers and makes Chats for makerSess.
+type fakeMaker struct {
+	mu       sync.Mutex
+	st       *store.Store
+	asked    int
+	checkErr error
+	makeErr  error
+	made     int
+}
+
+type makerSess struct {
+	*fakeSess
+	m *fakeMaker
+}
+
+func (s makerSess) CanWrite(chat string) bool { return chatWriterSess{s.fakeSess}.CanWrite(chat) }
+func (s makerSess) ChecksPhones() bool        { return true }
+func (s makerSess) CreatesChats() bool        { return true }
+
+func (s makerSess) CheckPhones(_ context.Context, phones []string) ([]Contact, error) {
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	s.m.asked += len(phones)
+	if s.m.checkErr != nil {
+		return nil, s.m.checkErr
+	}
+	var out []Contact
+	for _, p := range phones {
+		out = append(out, Contact{Phone: p, OnNetwork: true, User: p[1:]})
+	}
+	// An answer for a number nobody asked about is dropped.
+	out = append(out, Contact{Phone: "+15555550999", OnNetwork: true, User: "15555550999"})
+	return out, nil
+}
+
+func (s makerSess) CreateChat(_ context.Context, members []string, name string) (string, error) {
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	s.m.made++
+	if s.m.makeErr != nil {
+		return "", s.m.makeErr
+	}
+	chat := "group-" + strconv.Itoa(s.m.made) + "@fake"
+	return chat, s.m.st.EnsureChat(chat, "", "group")
+}
+
+func anyChatHarness(t *testing.T, net anyChatNet) *harness {
+	t.Helper()
+	dir, fake := signedIn(t)
+	net.fakeNet = fake
+	h, _ := otherChatWithOwnMessage(t, net, fake, dir)
+	return h
+}
+
+// The gate opens a Chat with someone else only when the Network says
+// any_chat and the Session's CanWrite agrees. Either one alone leaves it shut.
+func TestAnyChatNeedsTheNetworkAndTheSession(t *testing.T) {
+	cases := []struct {
+		name       string
+		writes     string
+		chatWriter bool
+		open       bool
+	}{
+		{"both", WritesAnyChat, true, true},
+		{"network only", WritesAnyChat, false, false},
+		{"session only", WritesOwnChatOnly, true, false},
+		{"unknown value", "everything", true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := anyChatHarness(t, anyChatNet{writes: c.writes, chatWriter: c.chatWriter})
+			res, code := h.call("send", map[string]any{"chat": otherChatID, "key": "k", "text": "fixture"})
+			if c.open && (code != "" || res["status"] != StatusDone) {
+				t.Fatalf("send: %v %q", res, code)
+			}
+			if !c.open && code != protocol.CodeNotOwnChat {
+				t.Fatalf("send answered %q, want not_own_chat", code)
+			}
+			hello := h.ok("hello", nil)
+			want := WritesOwnChatOnly
+			if c.writes == WritesAnyChat {
+				want = WritesAnyChat
+			}
+			if got := hello["networks"].([]any)[0].(map[string]any)["writes"]; got != want {
+				t.Errorf("hello writes %v, want %s", got, want)
+			}
+			// A Chat the store does not hold stays shut either way.
+			if _, code := h.call("send", map[string]any{"chat": "fake##" + fakeAccount + "##nobody@fake", "key": "k2", "text": "fixture"}); code != protocol.CodeNotOwnChat {
+				t.Errorf("a Chat never sent answered %q", code)
+			}
+		})
+	}
+}
+
+// The window ends: an hour after the account hit its limit, it may check again.
+func TestCheckLimitEndsWithItsWindow(t *testing.T) {
+	m := &fakeMaker{}
+	h := anyChatHarness(t, anyChatNet{writes: WritesAnyChat, maker: m})
+	now := time.Unix(1_900_000_000, 0)
+	h.svc.checks.now = func() time.Time { return now }
+	phones := func(from, n int) []string {
+		var out []string
+		for i := 0; i < n; i++ {
+			out = append(out, "+1555558"+strconv.Itoa(1000+from+i))
+		}
+		return out
+	}
+	for i := 0; i < MaxChecksPerWindow/MaxCheckPhones; i++ {
+		res := h.ok("contacts.check", map[string]any{"account": "fake:" + fakeAccount, "phones": phones(i*MaxCheckPhones, MaxCheckPhones)})
+		if got := res["contacts"].([]any); len(got) != MaxCheckPhones {
+			t.Fatalf("an answer for a number not asked about was kept: %d", len(got))
+		}
+	}
+	if _, code := h.call("contacts.check", map[string]any{"account": "fake:" + fakeAccount, "phones": phones(100, 1)}); code != protocol.CodeRateLimited {
+		t.Fatalf("at the limit: %q", code)
+	}
+	now = now.Add(CheckWindow)
+	h.ok("contacts.check", map[string]any{"account": "fake:" + fakeAccount, "phones": phones(100, 1)})
+	if m.asked != MaxChecksPerWindow+1 {
+		t.Errorf("the Network was asked about %d numbers", m.asked)
+	}
+	// A check that fails is a network_error, and its numbers stay counted.
+	m.checkErr = errors.New("fixture failure")
+	if _, code := h.call("contacts.check", map[string]any{"account": "fake:" + fakeAccount, "phones": phones(200, 2)}); code != protocol.CodeNetworkError {
+		t.Errorf("a failed check answered %q", code)
+	}
+}
+
+// A group whose making fails in a way that may have reached the Network is
+// unsure, and its key never makes another; a sure failure is not done.
+func TestChatsCreateOutcomes(t *testing.T) {
+	m := &fakeMaker{}
+	h := anyChatHarness(t, anyChatNet{writes: WritesAnyChat, maker: m})
+	params := func(key string) map[string]any {
+		return map[string]any{"account": "fake:" + fakeAccount, "key": key, "members": []string{"+15555550124", "+15555550125"}, "name": "Test Group"}
+	}
+	res := h.ok("chats.create", params("ok"))
+	if res["status"] != StatusDone || res["result"].(map[string]any)["chat"] != "fake##"+fakeAccount+"##group-1@fake" {
+		t.Fatalf("done: %v", res)
+	}
+	if res := h.ok("send", map[string]any{"chat": "fake##" + fakeAccount + "##group-1@fake", "key": "s", "text": "fixture"}); res["status"] != StatusDone {
+		t.Fatalf("send to the new group: %v", res)
+	}
+	m.makeErr = errors.New("fixture timeout")
+	if res := h.ok("chats.create", params("unsure")); res["status"] != StatusUnsure {
+		t.Fatalf("unsure: %v", res)
+	}
+	m.makeErr = NotSent(errors.New("fixture refusal"))
+	if res := h.ok("chats.create", params("sure")); res["status"] != StatusNotDone {
+		t.Fatalf("not done: %v", res)
+	}
+	made := m.made
+	for _, key := range []string{"ok", "unsure", "sure"} {
+		h.ok("chats.create", params(key))
+	}
+	if m.made != made {
+		t.Errorf("a key seen before made another group")
+	}
+	// The user IDs a check answered are members too, and an ID no check
+	// answered is not.
+	m.makeErr = nil
+	if res := h.ok("chats.create", map[string]any{"account": "fake:" + fakeAccount, "key": "ids", "members": []string{"15555550124"}}); res["status"] != StatusDone {
+		t.Fatalf("a checked user ID: %v", res)
+	}
+	if _, code := h.call("chats.create", map[string]any{"account": "fake:" + fakeAccount, "key": "ids2", "members": []string{"15555550126"}}); code != protocol.CodeBadRequest {
+		t.Errorf("an unchecked user ID answered %q", code)
+	}
+}

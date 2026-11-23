@@ -514,7 +514,7 @@ func assertNoSentinel(t *testing.T, where string, b []byte, sentinels []string) 
 }
 
 // hello answers protocol 3 and lists each Network this build carries with
-// its sign-in flows. WhatsApp keeps its QR flow first.
+// its sign-in flows and what its writes reach. WhatsApp keeps its QR flow first.
 func TestHelloListsTheFourNetworks(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	svc, err := core.New(dir, core.Build{Version: "test"}, protocol.NewWriter(io.Discard), io.Discard, networks(nil)...)
@@ -534,8 +534,14 @@ func TestHelloListsTheFourNetworks(t *testing.T) {
 	var got []flow
 	for _, n := range hello["networks"].([]any) {
 		n := n.(map[string]any)
-		if n["writes"] != "own_chat_only" {
-			t.Errorf("%v writes %v", n["id"], n["writes"])
+		// WhatsApp writes to any Chat, by the Owner's decision of
+		// 2026-11-22; every other Network keeps the own Chat only.
+		want := "own_chat_only"
+		if n["id"] == "whatsapp" {
+			want = "any_chat"
+		}
+		if n["writes"] != want {
+			t.Errorf("%v writes %v, want %s", n["id"], n["writes"], want)
 		}
 		for _, f := range n["flows"].([]any) {
 			got = append(got, flow{n["id"].(string), f.(map[string]any)["id"].(string)})

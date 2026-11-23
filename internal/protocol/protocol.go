@@ -16,6 +16,9 @@ import (
 
 // Version is the protocol version hello reports. Version 3 lists LinkedIn,
 // Instagram and X, passes a cookies step whole and adds the input step.
+// contacts.check and chats.create came later and kept it at 3: they are new
+// methods, no older answer changed shape, and Companion pins the version
+// exactly, so a bump would make every Companion build refuse this program.
 const Version = 3
 
 // MaxLine is the longest request line the program reads.
@@ -50,7 +53,9 @@ const (
 )
 
 // The codes a refused login.submit answers with when the Network says why.
-// Any other refusal answers CodeLoginFailed.
+// Any other refusal answers CodeLoginFailed. contacts.check and chats.create
+// answer CodeRateLimited too, when an account has checked as many numbers as
+// its limit allows.
 const (
 	CodeCookiesRejected  = "cookies_rejected"
 	CodeRateLimited      = "rate_limited"

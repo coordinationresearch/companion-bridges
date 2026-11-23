@@ -319,6 +319,39 @@ func (k *KeptSession) File(_ context.Context, m store.Message, dir string) (stri
 	return "", ErrSignedOut
 }
 
+// What hello says each Network's writes may reach.
+const (
+	// WritesOwnChatOnly: only the account's own Chat, with OwnMessages's one
+	// exception.
+	WritesOwnChatOnly = "own_chat_only"
+	// WritesAnyChat: any Chat the account is in that the Network has sent,
+	// and that is not a message request.
+	WritesAnyChat = "any_chat"
+)
+
+// WriteScope is a Network that says which Chats its writes may reach. A
+// Network that is not one, or that says anything but WritesAnyChat, writes
+// to the own Chat only.
+type WriteScope interface {
+	Writes() string
+}
+
+// WritesOf is what hello says n's writes may reach.
+func WritesOf(n Network) string {
+	if ws, ok := n.(WriteScope); ok && ws.Writes() == WritesAnyChat {
+		return WritesAnyChat
+	}
+	return WritesOwnChatOnly
+}
+
+// ChatWriter is a Session on a Network whose writes may reach any Chat.
+// The gate asks it only when the Network says WritesAnyChat.
+type ChatWriter interface {
+	// CanWrite reports whether a write may go to chat: a Chat the Network
+	// has sent, the account is in, and that is not a message request.
+	CanWrite(chat string) bool
+}
+
 // OwnMessages is a Session on a Network where the account owns no Chat but
 // may react to a message it sent itself, such as LinkedIn and X. A reaction
 // and its removal on such a message are the only writes it lets out of the

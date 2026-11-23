@@ -1,0 +1,428 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
+	"github.com/coordinationresearch/companion-bridges/internal/store"
+)
+
+// The limits on contacts.check and chats.create. WhatsApp flags an account
+// that asks about many numbers, so every number the program sends to the
+// Network counts against its account, and a number asked again within
+// CheckWindow is answered from what the Network said the first time.
+const (
+	// MaxCheckPhones is the most numbers one contacts.check may ask about.
+	MaxCheckPhones = 20
+	// CheckWindow is the window the per-account limit counts over, and how
+	// long an answer is reused.
+	CheckWindow = time.Hour
+	// MaxChecksPerWindow is the most numbers one account may send to the
+	// Network within CheckWindow, counting those chats.create checks itself.
+	MaxChecksPerWindow = 60
+	// MaxGroupMembers is the most members chats.create adds to a new group,
+	// besides the account. It equals MaxCheckPhones, so one check covers a group.
+	MaxGroupMembers = 20
+	// MaxGroupName is the longest group name chats.create takes, in
+	// characters. WhatsApp's own limit on a group's name is 100.
+	MaxGroupName = 100
+)
+
+// Contact is the Network's answer about one phone number.
+type Contact struct {
+	// Phone is the number asked about, in E.164.
+	Phone string `json:"phone"`
+	// OnNetwork is true when the number has an account on the Network.
+	OnNetwork bool `json:"on_network"`
+	// User is that account's user ID on the Network, the ID members and
+	// senders carry, and what chats.create takes. Empty when OnNetwork is false.
+	User string `json:"user,omitempty"`
+}
+
+// ContactChecker is a Session that can ask its Network which phone numbers
+// have an account, without opening a Chat or sending anything anyone sees.
+// A Session that is not one, or whose ChecksPhones is false, answers
+// contacts.check with unsupported.
+type ContactChecker interface {
+	ChecksPhones() bool
+	// CheckPhones asks about phones, each in E.164, and answers one Contact
+	// for each. An error means the Network may have been asked.
+	CheckPhones(ctx context.Context, phones []string) ([]Contact, error)
+}
+
+// ChatCreator is a Session that can start a Chat. A Session that is not
+// one, or whose CreatesChats is false, answers chats.create with unsupported.
+type ChatCreator interface {
+	CreatesChats() bool
+	// CreateChat makes or finds a Chat with members, Network user IDs. With
+	// name "" and one member it is the one-to-one Chat with that member;
+	// otherwise it is a new group named name. It returns the Network's ID of
+	// the Chat, which the store holds by then, so a write can follow. An
+	// error that is not NotSent leaves the outcome unsure.
+	CreateChat(ctx context.Context, members []string, name string) (string, error)
+}
+
+// IsE164 reports whether s is a phone number in E.164: "+" and 7 to 15
+// digits, the first not 0.
+func IsE164(s string) bool {
+	digits, ok := strings.CutPrefix(s, "+")
+	if !ok || len(digits) < 7 || len(digits) > 15 || digits[0] == '0' {
+		return false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// checkBook keeps, per account, what the program has asked the Network
+// about phone numbers. It is held in memory only and starts empty with the
+// program, so its numbers and IDs are written to no file.
+type checkBook struct {
+	mu       sync.Mutex
+	accounts map[string]*accountChecks
+	// now is time.Now, or a test's clock.
+	now func() time.Time
+}
+
+type accountChecks struct {
+	// sent holds when each number went to the Network, oldest first.
+	sent []time.Time
+	// answers is the Network's answer about each number, and when it came.
+	answers map[string]checkAnswer
+	// users holds every user ID a check answered as on the Network. Only
+	// these, and numbers a check answers, may be members in chats.create.
+	users map[string]bool
+}
+
+type checkAnswer struct {
+	contact Contact
+	at      time.Time
+}
+
+func (b *checkBook) clock() time.Time {
+	if b.now != nil {
+		return b.now()
+	}
+	return time.Now()
+}
+
+func (b *checkBook) account(id string) *accountChecks {
+	if b.accounts == nil {
+		b.accounts = map[string]*accountChecks{}
+	}
+	a := b.accounts[id]
+	if a == nil {
+		a = &accountChecks{answers: map[string]checkAnswer{}, users: map[string]bool{}}
+		b.accounts[id] = a
+	}
+	return a
+}
+
+// reserve splits phones into those answered within CheckWindow and those to
+// send, and counts the ones to send against the account. It refuses the
+// whole call as rate_limited, counting nothing, when they would take the
+// account past MaxChecksPerWindow.
+func (b *checkBook) reserve(id string, phones []string) (known map[string]Contact, send []string, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.clock()
+	a := b.account(id)
+	for len(a.sent) > 0 && now.Sub(a.sent[0]) >= CheckWindow {
+		a.sent = a.sent[1:]
+	}
+	known = map[string]Contact{}
+	for _, p := range phones {
+		if ans, ok := a.answers[p]; ok && now.Sub(ans.at) < CheckWindow {
+			known[p] = ans.contact
+		} else {
+			send = append(send, p)
+		}
+	}
+	if len(a.sent)+len(send) > MaxChecksPerWindow {
+		return nil, nil, protocol.Err(protocol.CodeRateLimited)
+	}
+	for range send {
+		a.sent = append(a.sent, now)
+	}
+	return known, send, nil
+}
+
+// record keeps the Network's answers.
+func (b *checkBook) record(id string, contacts []Contact) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.clock()
+	a := b.account(id)
+	for _, c := range contacts {
+		a.answers[c.Phone] = checkAnswer{contact: c, at: now}
+		if c.OnNetwork && c.User != "" {
+			a.users[c.User] = true
+		}
+	}
+}
+
+func (b *checkBook) checked(id, user string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.account(id).users[user]
+}
+
+// check answers phones, all valid E.164 and none repeated, for the account
+// of sl: from the book where it can, and from the Network for the rest.
+func (s *Service) check(ctx context.Context, sl *slot, cc ContactChecker, phones []string) ([]Contact, error) {
+	id := accountID(sl.network, sl.accountName())
+	known, send, err := s.checks.reserve(id, phones)
+	if err != nil {
+		return nil, err
+	}
+	if len(send) > 0 {
+		got, err := cc.CheckPhones(ctx, send)
+		if err != nil {
+			s.logf("a number check failed")
+			return nil, protocol.Err(protocol.CodeNetworkError)
+		}
+		// Only what was asked is kept, and a number the Network left out is
+		// not on it.
+		byPhone := map[string]Contact{}
+		for _, c := range got {
+			byPhone[c.Phone] = c
+		}
+		var fresh []Contact
+		for _, p := range send {
+			c, ok := byPhone[p]
+			if !ok || !c.OnNetwork || c.User == "" {
+				c = Contact{Phone: p}
+			}
+			fresh = append(fresh, c)
+			known[p] = c
+		}
+		s.checks.record(id, fresh)
+	}
+	out := make([]Contact, 0, len(phones))
+	for _, p := range phones {
+		out = append(out, known[p])
+	}
+	return out, nil
+}
+
+// signedInSlot is the slot of a signed-in account that can reach its
+// Network, by account ID.
+func (s *Service) signedInSlot(account string) (*slot, error) {
+	sl, err := s.slotForAccountID(account)
+	if err != nil {
+		return nil, err
+	}
+	if sl.kept || sl.accountName() == "" {
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
+	}
+	return sl, nil
+}
+
+func uniqueStrings(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, v := range in {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// contactsCheck answers which of up to MaxCheckPhones numbers are on the
+// account's Network. It opens no Chat and sends nothing anyone sees.
+func (s *Service) contactsCheck(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		Account string
+		Phones  []string
+	}
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	// A malformed or over-long request is refused before anything goes out.
+	if len(p.Phones) == 0 || len(p.Phones) > MaxCheckPhones {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	for _, phone := range p.Phones {
+		if !IsE164(phone) {
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+	}
+	sl, err := s.signedInSlot(p.Account)
+	if err != nil {
+		return nil, err
+	}
+	cc, ok := sl.sess.(ContactChecker)
+	if !ok || !cc.ChecksPhones() {
+		return nil, protocol.Err(protocol.CodeUnsupported)
+	}
+	contacts, err := s.check(ctx, sl, cc, uniqueStrings(p.Phones))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"contacts": contacts}, nil
+}
+
+// validGroupName reports whether name may name a new group: not blank, at
+// most MaxGroupName characters, and no control characters.
+func validGroupName(name string) bool {
+	if strings.TrimSpace(name) == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > MaxGroupName {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// validUserID reports whether id can be a Network user ID: not empty, at
+// most 64 bytes, and no space or control character.
+func validUserID(id string) bool {
+	if id == "" || len(id) > 64 || strings.HasPrefix(id, "+") {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// chatsCreate makes or finds the one-to-one Chat with one member, or makes a
+// new group with a name, under a write key. Each member is a user ID a
+// contacts.check answered, or a number in E.164 that a check answers now.
+func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		Account, Key string
+		Members      []string
+		Name         *string
+	}
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	members := uniqueStrings(p.Members)
+	name := ""
+	if p.Name != nil {
+		name = *p.Name
+		if !validGroupName(name) {
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+	}
+	// One member and no name is the one-to-one Chat; a name makes a group.
+	if len(members) == 0 || len(members) > MaxGroupMembers || (p.Name == nil && len(members) != 1) {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	var phones []string
+	for _, m := range members {
+		switch {
+		case IsE164(m):
+			phones = append(phones, m)
+		case validUserID(m):
+		default:
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+	}
+	sl, err := s.slotForAccountID(p.Account)
+	if err != nil {
+		return nil, err
+	}
+	if sl.kept {
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
+	}
+	if p.Key == "" {
+		return nil, protocol.Err(protocol.CodeKeyRequired)
+	}
+	account := sl.accountName()
+	if account == "" {
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
+	}
+	creator, ok := sl.sess.(ChatCreator)
+	checker, ok2 := sl.sess.(ContactChecker)
+	if !ok || !ok2 || !creator.CreatesChats() || !checker.ChecksPhones() || WritesOf(s.networks[sl.network]) != WritesAnyChat {
+		return nil, protocol.Err(protocol.CodeUnsupported)
+	}
+	// A key seen before answers what it did, and checks and makes nothing.
+	if w, err := s.writes.Get(sl.network, account, p.Key); err != nil {
+		return nil, err
+	} else if w != nil {
+		if w.Method != "chats.create" {
+			return nil, protocol.Err(protocol.CodeKeyReused)
+		}
+		return writeStatus(w), nil
+	}
+	// A user ID no check answered is refused before any number goes out.
+	id := accountID(sl.network, account)
+	for _, m := range members {
+		if !IsE164(m) && !s.checks.checked(id, m) {
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+	}
+	answers := map[string]Contact{}
+	if len(phones) > 0 {
+		got, err := s.check(ctx, sl, checker, phones)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range got {
+			answers[c.Phone] = c
+		}
+	}
+	var users []string
+	for _, m := range members {
+		if c, ok := answers[m]; ok {
+			if !c.OnNetwork {
+				return nil, protocol.Err(protocol.CodeBadRequest)
+			}
+			m = c.User
+		}
+		users = append(users, m)
+	}
+	users = uniqueStrings(users)
+	if p.Name == nil && len(users) != 1 {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	w, started, err := s.writes.Begin(sl.network, account, p.Key, "chats.create", "")
+	if err != nil {
+		return nil, err
+	}
+	if !started {
+		if w.Method != "chats.create" || w.Chat != "" {
+			return nil, protocol.Err(protocol.CodeKeyReused)
+		}
+		return writeStatus(w), nil
+	}
+	// The making must not die with the request: once the Network has the
+	// group, its outcome has to be stored.
+	chat, runErr := creator.CreateChat(context.WithoutCancel(ctx), users, name)
+	switch {
+	case runErr == nil:
+		result := map[string]any{"chat": chatID(sl.network, account, chat)}
+		if err := s.writes.Finish(sl.network, account, p.Key, store.WriteDone, result); err != nil {
+			return nil, err
+		}
+	case IsNotSent(runErr):
+		if err := s.writes.Finish(sl.network, account, p.Key, store.WriteNotDone, nil); err != nil {
+			return nil, err
+		}
+	default:
+		// Outcome unknown: the key stays started, which reads as unsure.
+	}
+	w, err = s.writes.Get(sl.network, account, p.Key)
+	if err != nil {
+		return nil, err
+	}
+	return writeStatus(w), nil
+}
