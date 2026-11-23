@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/mautrix-meta/pkg/igconnector"
 	"go.mau.fi/util/configupgrade"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
@@ -572,5 +573,19 @@ func TestTwoInstagramAccountsInOneProgram(t *testing.T) {
 	got, _ := call("messages.get", map[string]any{"chat": ownChat, "id": msg["id"]})
 	if m := got["message"].(map[string]any); m["text"] != "fixture edit" {
 		t.Errorf("the edit was not stored: %v", m)
+	}
+}
+
+// The connector's example leaves the fetch of older Chats off, which kept an
+// account to its inbox's first page (15 of 53 Chats on 2026-11-23). It is on,
+// for 20 pages at most, one every 2 seconds.
+func TestInstagramFetchesOlderChatsUpToTwentyPages(t *testing.T) {
+	built, err := Instagram{}.Connector()
+	if err != nil {
+		t.Fatal(err)
+	}
+	backfill := built.(*igconnector.IGConnector).Config.ThreadBackfill
+	if !backfill.Enabled() || backfill.BatchCount != 20 || backfill.BatchDelay != 2*time.Second {
+		t.Errorf("older Chats: %+v", backfill)
 	}
 }

@@ -44,6 +44,10 @@ runs it as a separate program and links none of its code.
   its own folder.
 - Asks the phone for full history at sign-in, stores Chats and messages, and
   fetches older pages on request.
+- On Instagram, fetches older Chats after the inbox's first page, at most 20
+  pages of them, one every 2 seconds, since Instagram can lock an account it
+  reads as automated (the Owner's decision of 2026-11-23). A login that
+  hasn't finished resumes at its next connect. The connector leaves this off.
 - On WhatsApp, sends, replies, sends files, reacts and marks read in any Chat
   the account is in, one-to-one or group, and starts new ones
   (`contacts.check`, `chats.create`). This is the Owner's decision of

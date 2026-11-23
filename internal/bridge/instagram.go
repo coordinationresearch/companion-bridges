@@ -37,11 +37,23 @@ func (Instagram) Flows() []core.Flow {
 	return listedFlows((&igconnector.IGConnector{}).GetLoginFlows(), igconnector.FlowIDCookies)
 }
 
+// Instagram's connector leaves the fetch of older Chats off in its example,
+// so only the inbox's first page would ever arrive. The Owner decided on
+// 2026-11-23 to fetch up to this many pages, the first among them, one every
+// instagramThreadDelay: Instagram can lock an account it reads as automated.
+// A login that hasn't finished the fetch resumes it at its next connect.
+const (
+	instagramThreadPages = 20
+	instagramThreadDelay = 2 * time.Second
+)
+
 func (Instagram) Connector() (bridgev2.NetworkConnector, error) {
 	conn := &igconnector.IGConnector{}
 	if err := exampleConfig(igconnector.ExampleConfig, "", &conn.Config); err != nil {
 		return nil, err
 	}
+	conn.Config.ThreadBackfill.BatchCount = instagramThreadPages
+	conn.Config.ThreadBackfill.BatchDelay = instagramThreadDelay
 	return conn, nil
 }
 
