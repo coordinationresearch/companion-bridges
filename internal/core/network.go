@@ -319,6 +319,14 @@ func (k *KeptSession) File(_ context.Context, m store.Message, dir string) (stri
 	return "", ErrSignedOut
 }
 
+// OwnMessageReactor is a Session whose Network has no own Chat and whose
+// account may still react, and take its reaction back, on a message the
+// account itself sent, in any Chat. It widens the gate for react and
+// unreact on such a message and for nothing else.
+type OwnMessageReactor interface {
+	ReactsOnOwnMessages() bool
+}
+
 // Session is one account folder's live connection.
 type Session interface {
 	// Account is the Network's own account name, or "" before sign-in.

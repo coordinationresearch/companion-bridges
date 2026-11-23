@@ -607,9 +607,11 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 //
 // It is the only call that hands bridgev2 something to send, so it repeats
 // the gate in core: an event for any room but the account's own Chat is
-// refused here, whatever the caller checked.
+// refused here, whatever the caller checked. The one exception is
+// ownMessageReaction's.
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
-	if key, ok := portalKeyFor(evt.RoomID); !ok || !s.ad.IsOwnChat(login, key.ID) {
+	key, ok := portalKeyFor(evt.RoomID)
+	if !ok || (!s.ad.IsOwnChat(login, key.ID) && !s.ownMessageReaction(ctx, login, key, evt)) {
 		return core.NotSent(errNotOwnChat)
 	}
 	res := s.br.QueueMatrixEvent(ctx, evt)
@@ -627,6 +629,47 @@ func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *e
 		return errors.New("the bridge reported no success")
 	}
 	return nil
+}
+
+// ownMessageReactions is an Adapter whose Network has no own Chat and lets
+// the account react on its own messages in any Chat.
+type ownMessageReactions interface {
+	ReactsOnOwnMessages() bool
+}
+
+// ReactsOnOwnMessages implements core.OwnMessageReactor with the Adapter's answer.
+func (s *Session) ReactsOnOwnMessages() bool {
+	r, ok := s.ad.(ownMessageReactions)
+	return ok && r.ReactsOnOwnMessages()
+}
+
+// ownMessageReaction reports whether evt is a reaction, or the removal of
+// the account's own reaction, on a message in the room keyed key that
+// bridgev2's own record says the account sent, on a Network whose Adapter
+// allows that. It reads bridgev2's record, not Companion's store, so a
+// wrong row in messages.db cannot open it.
+func (s *Session) ownMessageReaction(ctx context.Context, login *bridgev2.UserLogin, key networkid.PortalKey, evt *event.Event) bool {
+	if !s.ReactsOnOwnMessages() || login == nil || login.Client == nil || s.br == nil {
+		return false
+	}
+	var target *database.Message
+	switch evt.Type {
+	case event.EventReaction:
+		content, ok := evt.Content.Parsed.(*event.ReactionEventContent)
+		if !ok || content.RelatesTo.Type != event.RelAnnotation || content.RelatesTo.EventID == "" {
+			return false
+		}
+		target, _ = s.br.DB.Message.GetPartByMXID(ctx, content.RelatesTo.EventID)
+	case event.EventRedaction:
+		reaction, _ := s.br.DB.Reaction.GetByMXID(ctx, evt.Redacts)
+		if reaction == nil || reaction.Room != key || !login.Client.IsThisUser(ctx, reaction.SenderID) {
+			return false
+		}
+		target, _ = s.br.DB.Message.GetPartByID(ctx, reaction.Room.Receiver, reaction.MessageID, reaction.MessagePartID)
+	default:
+		return false
+	}
+	return target != nil && target.Room == key && login.Client.IsThisUser(ctx, target.SenderID)
 }
 
 func (s *Session) ready() (*bridgev2.UserLogin, error) {

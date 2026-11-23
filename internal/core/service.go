@@ -2058,6 +2058,24 @@ func guardOwnChat(sess Session, chat string) error {
 	return nil
 }
 
+// guardReaction is the gate for react and unreact. Past the own Chat it lets
+// through one thing: a reaction on a message the account itself sent, on a
+// Network whose Session says its account may react there. A message that is
+// not stored, or that someone else sent, answers not_own_chat.
+func guardReaction(sl *slot, chat, message string, part *string) error {
+	if err := guardOwnChat(sl.sess, chat); err == nil {
+		return nil
+	}
+	if r, ok := sl.sess.(OwnMessageReactor); !ok || !r.ReactsOnOwnMessages() || chat == "" || message == "" {
+		return protocol.Err(protocol.CodeNotOwnChat)
+	}
+	target, err := sl.part(chat, message, part)
+	if err != nil || target == nil || !target.FromMe {
+		return protocol.Err(protocol.CodeNotOwnChat)
+	}
+	return nil
+}
+
 // Write statuses, as send and send.status report them.
 const (
 	StatusNeverStarted = "never_started"
@@ -2092,6 +2110,11 @@ func writeStatus(w *store.Write) map[string]any {
 // that was seen before is never run again. check, when given, runs after the
 // gate and before the key is used, and its error refuses the write.
 func (s *Service) write(method, chatParam, key string, check func(sl *slot, chat string) error, run func(sl *slot, chat string) (any, error)) (any, error) {
+	return s.gatedWrite(method, chatParam, key, nil, check, run)
+}
+
+// gatedWrite is write with its gate named. A nil gate is guardOwnChat.
+func (s *Service) gatedWrite(method, chatParam, key string, gate, check func(sl *slot, chat string) error, run func(sl *slot, chat string) (any, error)) (any, error) {
 	sl, chat, err := s.slotForChat(chatParam)
 	if err != nil {
 		return nil, err
@@ -2100,7 +2123,10 @@ func (s *Service) write(method, chatParam, key string, check func(sl *slot, chat
 		// Signed out with its history kept: nothing can reach the Network.
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
-	if err := guardOwnChat(sl.sess, chat); err != nil {
+	if gate == nil {
+		gate = func(sl *slot, chat string) error { return guardOwnChat(sl.sess, chat) }
+	}
+	if err := gate(sl, chat); err != nil {
 		return nil, err
 	}
 	if key == "" {
@@ -2241,7 +2267,8 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 	if p.Message == "" || p.Emoji == "" {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	return s.write("react", p.Chat, p.Key, nil, func(sl *slot, chat string) (any, error) {
+	gate := func(sl *slot, chat string) error { return guardReaction(sl, chat, p.Message, p.Part) }
+	return s.gatedWrite("react", p.Chat, p.Key, gate, nil, func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))
@@ -2280,7 +2307,8 @@ func (s *Service) unreact(ctx context.Context, params json.RawMessage) (any, err
 	if network, account, _, ok := parseChatID(p.Chat); ok && p.Account != "" && p.Account != accountID(network, account) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	return s.write("unreact", p.Chat, p.Key, nil, func(sl *slot, chat string) (any, error) {
+	gate := func(sl *slot, chat string) error { return guardReaction(sl, chat, p.Message, p.Part) }
+	return s.gatedWrite("unreact", p.Chat, p.Key, gate, nil, func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))
