@@ -42,7 +42,7 @@ func (s *Session) IsOwnMessage(ctx context.Context, chat string, target store.Me
 	}
 	key := networkid.PortalKey{ID: networkid.PortalID(chat), Receiver: networkid.UserLoginID(c.Receiver)}
 	row, err := s.br.DB.Message.GetPartByID(ctx, login.ID, networkid.MessageID(target.ID), networkid.PartID(target.Part))
-	return err == nil && ownMessageRow(ctx, login, key, row)
+	return err == nil && ownMessageRow(ctx, login, key, row) && !s.messageRequest(ctx, key)
 }
 
 // ownMessageRow reports whether row is a message in the portal key that the

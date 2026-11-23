@@ -358,10 +358,30 @@ func (s *Session) OwnChats() []string {
 	return append(known, unknown...)
 }
 
-// IsOwnChat implements core.Session.
+// IsOwnChat implements core.Session. A Chat the Network holds as a message
+// request is never own: a write there would accept the request first.
 func (s *Session) IsOwnChat(chat string) bool {
 	login := s.login()
-	return login != nil && chat != "" && s.ad.IsOwnChat(login, networkid.PortalID(chat))
+	if login == nil || chat == "" || !s.ad.IsOwnChat(login, networkid.PortalID(chat)) {
+		return false
+	}
+	key := networkid.PortalKey{ID: networkid.PortalID(chat), Receiver: login.ID}
+	if c, _ := s.st.GetChat(chat); c != nil {
+		key.Receiver = networkid.UserLoginID(c.Receiver)
+	}
+	return !s.messageRequest(context.Background(), key)
+}
+
+// messageRequest reports whether bridgev2 holds the portal keyed key as a
+// message request. bridgev2 accepts such a request before it hands the
+// connector a message or a reaction there (autoAcceptMessageRequest), so no
+// write may go to one. A portal it cannot read counts as one.
+func (s *Session) messageRequest(ctx context.Context, key networkid.PortalKey) bool {
+	if s.br == nil {
+		return true
+	}
+	portal, err := s.br.GetExistingPortalByKey(ctx, key)
+	return err != nil || (portal != nil && portal.MessageRequest)
 }
 
 // ---------- sign-in ----------
@@ -623,9 +643,10 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 // It is the only call that hands bridgev2 something to send, so it repeats
 // the gate in core: an event for any room but the account's own Chat is
 // refused here, whatever the caller checked. The one exception is
-// reactionOnOwnMessage's, on a Network whose Adapter opts in.
+// reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that
+// is a message request is refused whatever else holds.
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
-	if key, ok := portalKeyFor(evt.RoomID); !ok || !(s.ad.IsOwnChat(login, key.ID) || s.reactionOnOwnMessage(ctx, login, key, evt)) {
+	if key, ok := portalKeyFor(evt.RoomID); !ok || !(s.ad.IsOwnChat(login, key.ID) || s.reactionOnOwnMessage(ctx, login, key, evt)) || s.messageRequest(ctx, key) {
 		return core.NotSent(errNotOwnChat)
 	}
 	res := s.br.QueueMatrixEvent(ctx, evt)

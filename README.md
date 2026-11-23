@@ -524,6 +524,11 @@ write names a part as such a string, not as a number.
   a word or two emoji among them, answers `bad_request` before the gate and
   the key, on every Network, because X sends the string end to end.
   `deliver` checks the reaction's key again on LinkedIn and X.
+- No write goes to a Chat the Network holds as a message request, since
+  bridgev2 accepts the request before it sends a message or a reaction
+  there. Such a Chat is not own, a message in it is not the account's for
+  `react` and `unreact`, which answer `not_own_chat`, and `deliver` refuses
+  any event for it. LinkedIn, Instagram and X all mark message requests.
 - `send` takes an optional `reply_to` and `reply_to_part`, with the same rule.
 - `unreact` takes `message`, an optional `part` and an optional `account`,
   which must be the Chat's account or the answer is `bad_request`. It takes
