@@ -433,8 +433,12 @@ func (s *Session) LoginSubmit(ctx context.Context, fields map[string]string) (*c
 	return s.step(step)
 }
 
-// inputFields passes an input step's fields on whole, except the connector's
-// own check, which stays with the connector.
+// inputFields passes an input step's fields on, with two left out. Validate
+// is a function, and bridgev2 runs it only in its commands package, never in
+// SubmitUserInput, so no one runs it here: Companion checks pattern,
+// min_length and max_length itself. DefaultValue is dropped: a step's
+// events are kept in events.db and a default can be the Owner's own value,
+// such as a username, and none of the flows the program lists sets one.
 func inputFields(in []bridgev2.LoginInputDataField) []core.Field {
 	out := make([]core.Field, 0, len(in))
 	for _, f := range in {

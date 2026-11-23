@@ -70,6 +70,8 @@ var fixturePasscode = bridgev2.LoginInputDataField{
 	Name:           "Passcode",
 	Description:    "Four digits. Too many wrong tries lock the fixture.",
 	Placeholder:    "0000",
+	// The program drops a default, so TestInputStepRoundTrips sees none.
+	DefaultValue:   "fixture-default-555",
 	Pattern:        `^\d{4}$`,
 	MinLength:      4,
 	MaxLength:      4,

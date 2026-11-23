@@ -182,6 +182,9 @@ Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
   as `2fa_code` for X's passcode) and, when set, `description`,
   `placeholder`, `pattern`, `min_length`, `max_length`, `optional`, `options`
   and `autofill_domain`. Companion sends them in `login.submit` as `fields`.
+  The program checks none of them and the connector may not either, so
+  Companion checks `pattern`, `min_length` and `max_length` itself before it
+  sends. A connector's default value for a field is not passed on.
 - `complete`: `account` is the account's ID.
 - `failed`: the sign-in ended.
 
