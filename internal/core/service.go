@@ -1172,6 +1172,10 @@ func decode(params json.RawMessage, into any) error {
 	return nil
 }
 
+// Methods is every method Handle answers, in hello, so Companion can tell what
+// this build can do before it asks.
+var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "markRead", "contacts.check", "chats.create", "file.get", "events.since", "shutdown"}
+
 // Handle answers one request.
 func (s *Service) Handle(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
@@ -1241,7 +1245,7 @@ func (s *Service) hello() (any, error) {
 	return map[string]any{
 		"program": "companion-bridges", "protocol": protocol.Version,
 		"version": s.build.Version, "commit": s.build.Commit, "source": s.build.Source,
-		"networks": nets, "seq": latest, "instance": s.journal.Instance(),
+		"networks": nets, "methods": Methods, "seq": latest, "instance": s.journal.Instance(),
 		// A changed value means writes.db was made new and every key from
 		// before it is unknown, not never started.
 		"writes_instance": s.writes.Instance(),

@@ -171,12 +171,13 @@ reach: `any_chat` for `whatsapp`, and `own_chat_only` for `instagram`,
 `linkedin` and `x`. `contacts.check` and `chats.create` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
-no difference but the `writes` value.
+no difference but the `writes` value and the `methods` list.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
 `send.status`, `react`, `unreact`, `edit`, `markRead`, `contacts.check`, `chats.create`, `file.get`,
-`events.since`, `shutdown`.
+`events.since`, `shutdown`. `hello` lists them in `methods`, so a caller can tell
+whether this build answers `contacts.check` and `chats.create` before it asks.
 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
