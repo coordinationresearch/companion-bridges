@@ -607,9 +607,10 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 //
 // It is the only call that hands bridgev2 something to send, so it repeats
 // the gate in core: an event for any room but the account's own Chat is
-// refused here, whatever the caller checked.
+// refused here, whatever the caller checked. The one exception is
+// reactionOnOwnMessage's, on a Network whose Adapter opts in.
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
-	if key, ok := portalKeyFor(evt.RoomID); !ok || !s.ad.IsOwnChat(login, key.ID) {
+	if key, ok := portalKeyFor(evt.RoomID); !ok || !(s.ad.IsOwnChat(login, key.ID) || s.reactionOnOwnMessage(ctx, login, key, evt)) {
 		return core.NotSent(errNotOwnChat)
 	}
 	res := s.br.QueueMatrixEvent(ctx, evt)

@@ -12,10 +12,10 @@ the Matrix side and no homeserver. LinkedIn
 ([mautrix-linkedin](https://github.com/mautrix/linkedin)), Instagram
 ([mautrix-meta](https://github.com/mautrix/meta)'s Instagram connector) and X
 ([mautrix-twitter](https://github.com/mautrix/twitter)) run the same way. For
-these three the program so far adds only the sign-in. Once signed in, each
+Instagram and X the program so far adds only the sign-in. Once signed in, each
 connector connects, and the Chats and history it brings in are stored in the
-account's folder as WhatsApp's are. Every write on them is refused: none of
-the three has an own Chat yet.
+account's folder as WhatsApp's are. Every write on them is refused: neither
+has an own Chat yet. LinkedIn has a full adapter; see "LinkedIn" below.
 
 ## Licence
 
@@ -31,12 +31,15 @@ runs it as a separate program and links none of its code.
 - Signs in to LinkedIn, Instagram and X through a window Companion opens on
   the site's own sign-in page, and never by password. X then asks for its
   Chat passcode. After sign-in each one connects and its Chats and history
-  are stored, and every write on them is refused.
+  are stored. Every write on Instagram and X is refused, and on LinkedIn
+  every write but a reaction on the account's own message.
 - Asks the phone for full history at sign-in, stores Chats and messages, and
   fetches older pages on request.
 - Sends, reacts, sends files and marks read **only in the account's own
   "message yourself" Chat**. Every write passes one gate, `guardOwnChat` in
-  `internal/core/service.go`, and no flag or setting opens it.
+  `internal/core/service.go`, and no flag or setting opens it. On LinkedIn,
+  which has no such Chat, the one write let through is a reaction, or its
+  removal, on a message the account sent itself (`guardReaction`).
 - Never sends the same request twice: each write carries a key, and
   `send.status` says whether a key never started, is done, is not done, or is
   unsure. Keys are kept per Network and account in `writes.db`, which signing
@@ -545,6 +548,30 @@ IDs:
 - message: the connector's own ID, opaque, and only unique inside its Chat
 
 The error codes are the constants in `internal/protocol/protocol.go`.
+
+### LinkedIn
+
+A LinkedIn Chat's ID is the conversation's URN as LinkedIn gives it, case
+kept: `linkedin##<account>##urn:li:msg_conversation:(...)`. The account is
+its profile ID, and every person's Handle is a `network_id` with their
+profile ID. The program lists every conversation the connector syncs; the
+connector's own default of 10 is lifted.
+
+No LinkedIn Chat is own. `react` and `unreact` work in any Chat on a message
+the account sent itself, and on nothing else. Whose message it is comes from
+bridgev2's record of the message, the sender the Network gave, never from
+the store's `from_me`. Every other write in a LinkedIn Chat, `send` with or
+without `reply_to` or a file, `markRead`, and a reaction on someone else's
+message or on a message the store does not hold, answers `not_own_chat` and
+leaves no key. `deliver` holds the same rule: of the events it hands
+bridgev2 in a LinkedIn Chat, only such a reaction and the removal of the
+account's own reaction on such a message pass. The protocol has no edit or
+delete method, so neither can be asked for; edits and removals LinkedIn
+sends are stored as for WhatsApp.
+
+`messages.page` answers `start: true` once the Chat's history task is done,
+which the connector marks when LinkedIn answers a request for older messages
+with none.
 
 ## Build and test
 
