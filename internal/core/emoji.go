@@ -66,10 +66,14 @@ const (
 
 // isEmojiBase is a symbol an emoji starts from. Most are in Unicode's "other
 // symbol" class; arrows and play buttons are math symbols past ASCII, and a
-// few emoji are in neither class.
+// few emoji are in neither class. The pictographic blocks count whole, so an
+// emoji newer than Go's Unicode tables still reads as one.
 func isEmojiBase(r rune) bool {
 	switch r {
 	case 0x203c, 0x2049, 0x2139, 0x3030, 0x303d:
+		return true
+	}
+	if r >= 0x1f000 && r <= 0x1faff {
 		return true
 	}
 	return unicode.Is(unicode.So, r) || (r >= 0x2000 && unicode.Is(unicode.Sm, r))

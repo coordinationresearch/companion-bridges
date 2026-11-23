@@ -10,6 +10,8 @@ import (
 func TestIsReactionEmoji(t *testing.T) {
 	for _, s := range []string{
 		"👍", "❤️", "❤", "😂", "👍🏽", "👨‍👩‍👧‍👦", "🏳️‍🌈", "🏴‍☠️", "🇺🇸", "1️⃣", "#⃣", "‼️", "ℹ️", "▶️", "↔️", "🧑🏻‍❤️‍💋‍🧑🏼", "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
+		// Emoji newer than Go's Unicode tables: the pictographic blocks count whole.
+		"\U0001FADD", "\U0001F6D9", "\U0001FAEA\U0001F3FD",
 	} {
 		if !IsReactionEmoji(s) {
 			t.Errorf("%q (%d bytes) is one emoji", s, len(s))
