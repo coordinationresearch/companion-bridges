@@ -319,6 +319,16 @@ func (k *KeptSession) File(_ context.Context, m store.Message, dir string) (stri
 	return "", ErrSignedOut
 }
 
+// OwnMessages is a Session on a Network where the account owns no Chat but
+// may react to a message it sent itself, such as LinkedIn and X. A reaction
+// and its removal on such a message are the only writes it lets out of the
+// own Chat: guardReaction asks it, and every other write stays refused.
+type OwnMessages interface {
+	// IsOwnMessage reports whether one stored part is a message the account
+	// itself sent in chat, by the Network's own record and not the store's.
+	IsOwnMessage(ctx context.Context, chat string, target store.Message) bool
+}
+
 // Session is one account folder's live connection.
 type Session interface {
 	// Account is the Network's own account name, or "" before sign-in.
