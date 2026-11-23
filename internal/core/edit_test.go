@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -60,5 +61,48 @@ func TestEdit(t *testing.T) {
 	}
 	if res := h.ok("send.status", map[string]any{"account": accountKey, "key": "E4"}); res["status"] != StatusNeverStarted {
 		t.Errorf("a refused edit stored its key: %v", res)
+	}
+}
+
+// TakesEdits is true on the fake, as on Instagram.
+func (s *fakeSess) TakesEdits() bool { return true }
+
+// noEditNet is the fake as WhatsApp, LinkedIn and X are: its Session has an
+// Edit, as every bridge Session does, but the Network takes no edits.
+type noEditNet struct{ *fakeNet }
+
+type noEditSess struct{ *fakeSess }
+
+func (noEditSess) TakesEdits() bool { return false }
+
+func (n noEditNet) Open(ctx context.Context, dir string, st *store.Store, sink Sink) (Session, error) {
+	s, err := n.fakeNet.Open(ctx, dir, st, sink)
+	if err != nil {
+		return nil, err
+	}
+	return noEditSess{s.(*fakeSess)}, nil
+}
+
+// On a Network that takes no edits, edit in the own Chat answers
+// unsupported before its key is used, and nothing reaches the Network.
+func TestEditOnANetworkThatTakesNoneIsUnsupported(t *testing.T) {
+	dir, fake := signedIn(t)
+	svc, err := New(dir, Build{Version: "test", Commit: "abc", Source: "https://example.invalid"}, protocol.NewWriter(&bytes.Buffer{}), nil, noEditNet{fake})
+	must(t, err)
+	must(t, svc.Start(context.Background()))
+	t.Cleanup(svc.Close)
+	h := &harness{t: t, dir: dir, fake: fake, svc: svc, out: &bytes.Buffer{}}
+	st := svc.slotFor("fake", fakeAccount).st
+	must(t, st.EnsureChat(fakeOwnChat, "", "dm"))
+	_, err = st.InsertMessages([]store.Message{{Chat: fakeOwnChat, ID: "m2", Ref: "$2", Sender: fakeAccount, FromMe: true, TS: 2000, Kind: "text", Text: "fixture two"}}, false)
+	must(t, err)
+	if _, code := h.call("edit", map[string]any{"chat": ownChatID, "key": "NE1", "message": "m2", "text": "fixture"}); code != protocol.CodeUnsupported {
+		t.Errorf("edit on a Network that takes none answered %q, want %s", code, protocol.CodeUnsupported)
+	}
+	if fake.called("edit") != 0 {
+		t.Errorf("the edit reached the Network: %v", fake.calls)
+	}
+	if res := h.ok("send.status", map[string]any{"account": accountKey, "key": "NE1"}); res["status"] != StatusNeverStarted {
+		t.Errorf("the refused edit used its key: %v", res)
 	}
 }

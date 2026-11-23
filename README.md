@@ -531,7 +531,8 @@ write names a part as such a string, not as a number.
   limits takes it, Instagram so far: within 15 minutes of the send and at
   most 5 edits of one message, both checked in bridgev2's record before
   anything goes to the Network. Any other Network answers `unsupported`
-  after the own-Chat gate and before the key is used. A message the account
+  after the own-Chat gate and before the key is used: WhatsApp in its own
+  Chat, while LinkedIn and X, with no own Chat, answer `not_own_chat`. A message the account
   did not send, one not stored, one past the limits, or one the bridge has
   no record of answers `not_done`. A `done` edit stores the new text and
   sends `message.changed`.

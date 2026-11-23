@@ -365,8 +365,11 @@ type Session interface {
 	Close()
 }
 
-// Editor is a Session whose Network can change the text of a message the
-// account sent. A Session that is not one answers edit with unsupported.
+// Editor is a Session that may change the text of a message the account
+// sent. Every bridge Session has Edit, so TakesEdits says whether its
+// Network takes edits at all. A Session that is not one, or whose
+// TakesEdits is false, answers edit with unsupported before the key is used.
 type Editor interface {
+	TakesEdits() bool
 	Edit(ctx context.Context, chat string, target store.Message, text string) error
 }

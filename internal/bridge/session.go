@@ -791,6 +791,13 @@ type editLimiter interface {
 	EditLimits() (maxAge time.Duration, maxCount int)
 }
 
+// TakesEdits implements core.Editor: only a Network whose Adapter sets edit
+// limits takes edits.
+func (s *Session) TakesEdits() bool {
+	_, ok := s.ad.(editLimiter)
+	return ok
+}
+
 // Edit implements core.Editor. It checks the Network's limits in bridgev2's
 // record of the message before anything goes to the Network, and then hands
 // over a replacement of it as the Owner's.

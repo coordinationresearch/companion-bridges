@@ -2339,7 +2339,7 @@ func (s *Service) edit(ctx context.Context, params json.RawMessage) (any, error)
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
 	check := func(sl *slot, chat string) error {
-		if _, ok := sl.sess.(Editor); !ok {
+		if ed, ok := sl.sess.(Editor); !ok || !ed.TakesEdits() {
 			return protocol.Err(protocol.CodeUnsupported)
 		}
 		return nil
