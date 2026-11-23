@@ -284,15 +284,17 @@ func TestLinkedInDeliverRefusesEverythingButAReactionOnTheAccountsMessage(t *tes
 }
 
 // With no adapter that opts in, the bridge's reaction rule lets nothing
-// through: WhatsApp keeps its own-Chat gate alone.
-func TestOwnMessageReactionsAreLinkedInsAlone(t *testing.T) {
-	for _, ad := range []Adapter{WhatsApp{}, Instagram{}, X{}} {
+// through: WhatsApp keeps its own-Chat gate alone. LinkedIn and X opt in.
+func TestOwnMessageReactionsAreLinkedInsAndXsAlone(t *testing.T) {
+	for _, ad := range []Adapter{WhatsApp{}, Instagram{}} {
 		if reactsOnOwnMessages(ad) {
 			t.Errorf("%s reacts outside its own Chat", ad.Name())
 		}
 	}
-	if !reactsOnOwnMessages(LinkedIn{}) {
-		t.Error("LinkedIn does not react on its own messages")
+	for _, ad := range []Adapter{LinkedIn{}, X{}} {
+		if !reactsOnOwnMessages(ad) {
+			t.Errorf("%s does not react on its own messages", ad.Name())
+		}
 	}
 	s := &Session{ad: WhatsApp{}}
 	if s.IsOwnMessage(context.Background(), liChat, store.Message{ID: liMine, Sender: liAccount, FromMe: true}) {

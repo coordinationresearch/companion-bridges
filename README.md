@@ -46,8 +46,8 @@ runs it as a separate program and links none of its code.
   fetches older pages on request.
 - Sends, reacts, sends files and marks read **only in the account's own
   "message yourself" Chat**. Every write passes one gate, `guardOwnChat` in
-  `internal/core/service.go`, and no flag or setting opens it. On LinkedIn,
-  which has no such Chat, the one write let through is a reaction, or its
+  `internal/core/service.go`, and no flag or setting opens it. On LinkedIn
+  and X, which have no such Chat, the one write let through is a reaction, or its
   removal, on a message the account sent itself (`guardReaction`).
 - Never sends the same request twice: each write carries a key, and
   `send.status` says whether a key never started, is done, is not done, or is
@@ -544,6 +544,20 @@ write names a part as such a string, not as a number.
   `read_up_to` leaves `read_up_to` where it is, and the unread count counts
   from it. With no `up_to` it marks through the newest message, as before.
 
+X has no own Chat: the Owner chose to treat none as own, though the connector
+knows a Chat of the account with itself. `react` and `unreact` pass the gate
+in any X Chat when the message is one the account sent, by the same rule as
+LinkedIn's below: bridgev2's own record must say the account sent it, in the
+room the reaction goes to. Every other write on X, `send` with text, a reply
+or a file, `markRead`, `edit`, and a reaction on someone else's message,
+answers `not_own_chat` and stores no key. The program sends no deletion on any
+Network. X's Chat ID is the connector's portal ID: a one-to-one Chat's two
+user IDs joined by `-` in the order X gives them, such as
+`x##5550000001##5550000001-5550000002`, and a group's ID with its leading `g`,
+such as `x##5550000001##g5550000099`. Companion's `chat-match.ts` sorts the
+first and drops the `g` itself. `start` on `messages.page` is never true on X:
+the connector says "no more" also when a page held nothing it could read.
+
 A `send` that is `done` answers `result.message`. When the Network took the
 message and the program could not write its row to `messages.db`, the answer
 is still `done`, because the send happened, and `result.stored` is `false`.
@@ -583,9 +597,9 @@ without `reply_to` or a file, `markRead`, and a reaction on someone else's
 message or on a message the store does not hold, answers `not_own_chat` and
 leaves no key. `deliver` holds the same rule: of the events it hands
 bridgev2 in a LinkedIn Chat, only such a reaction and the removal of the
-account's own reaction on such a message pass. The protocol has no edit or
-delete method, so neither can be asked for; edits and removals LinkedIn
-sends are stored as for WhatsApp.
+account's own reaction on such a message pass. LinkedIn takes no `edit`, and
+the protocol has no delete method; edits and removals LinkedIn sends are
+stored as for WhatsApp.
 
 `messages.page` answers `start: true` once the Chat's history task is done,
 which the connector marks when LinkedIn answers a request for older messages
