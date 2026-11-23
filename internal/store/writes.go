@@ -54,6 +54,19 @@ func OpenWrites(path string) (*Writes, error) {
 		db.Close()
 		return nil, err
 	}
+	// checks holds when an account sent numbers to its Network to ask which
+	// have an account, and how many, so the hourly limit on that holds across
+	// a restart or a crash. It holds no number and no user ID.
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS checks (
+		network TEXT NOT NULL,
+		account TEXT NOT NULL,
+		ts INTEGER NOT NULL,
+		n INTEGER NOT NULL
+	)`)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	// The instance ID is made once, with the file. A file that was lost and
 	// made new answers never_started for every old key, and only a changed
 	// ID tells a caller that this is a lost record and not a key that never
@@ -76,6 +89,33 @@ func OpenWrites(path string) (*Writes, error) {
 		return nil, err
 	}
 	return &Writes{db: db, instance: instance}, nil
+}
+
+// ReserveChecks counts n numbers sent at now against an account, when the
+// numbers it sent in the window before now and these n come to at most max.
+// It reports false, counting nothing, when they would pass max. Times from
+// before the window are dropped as it goes.
+func (w *Writes) ReserveChecks(network, account string, n int, now time.Time, window time.Duration, max int) (bool, error) {
+	tx, err := w.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	since := now.Add(-window).UnixMilli()
+	if _, err := tx.Exec(`DELETE FROM checks WHERE ts <= ?`, since); err != nil {
+		return false, err
+	}
+	var sent int
+	if err := tx.QueryRow(`SELECT COALESCE(SUM(n), 0) FROM checks WHERE network = ? AND account = ?`, network, account).Scan(&sent); err != nil {
+		return false, err
+	}
+	if sent+n > max {
+		return false, nil
+	}
+	if _, err := tx.Exec(`INSERT INTO checks (network, account, ts, n) VALUES (?, ?, ?, ?)`, network, account, now.UnixMilli(), n); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // Instance names this writes.db. It stays the same across restarts and

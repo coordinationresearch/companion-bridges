@@ -619,8 +619,11 @@ folder, and sends nothing anyone sees.
   send at most 60 numbers to WhatsApp in any rolling hour, counting the
   numbers `chats.create` checks. A call that would pass that answers
   `rate_limited` and sends nothing. A number checked within the hour is
-  answered from that first answer and does not count. The count and the
-  answers are kept in memory only, so they start again with the program.
+  answered from that first answer and does not count. When numbers went out,
+  and how many, is kept in `writes.db`, times and counts only and dropped
+  after the hour, so the limit holds across a restart or a crash. The
+  answers and user IDs are kept in memory only and start again with the
+  program, so after a restart a number counts again when asked again.
 - A failure at WhatsApp answers `network_error`; its numbers stay counted.
 
 `chats.create` makes or finds a Chat, under a write key like every write.
@@ -642,7 +645,9 @@ folder, and sends nothing anyone sees.
   true since the program started, or a number in E.164, which the program
   checks then under the same limit. Anything else, and a number not on
   WhatsApp, answers `bad_request`. A user ID no check answered is refused
-  before any number goes out.
+  before any number goes out. After a restart no user ID is known, so a
+  caller passes the number, or checks it again, and either counts against
+  the hour. A key seen before the restart still answers what it did.
 - `result.chat` is the Chat ID every other method takes, so `send` can follow.
 - The key answers as `send`'s does in `send.status`. A key seen before
   answers what it did and checks and makes nothing, so a retry never makes

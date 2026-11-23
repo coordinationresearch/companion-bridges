@@ -214,3 +214,76 @@ func TestChatsCreateOutcomes(t *testing.T) {
 		t.Errorf("an unchecked user ID answered %q", code)
 	}
 }
+
+// The hour's count is on disk, so a restart, or a crash, does not start it
+// again: 60 numbers before a restart leave none for the rest of the hour.
+func TestCheckLimitHoldsAcrossARestart(t *testing.T) {
+	m := &fakeMaker{}
+	net := anyChatNet{writes: WritesAnyChat, maker: m}
+	h := anyChatHarness(t, net)
+	phones := func(from, n int) []string {
+		var out []string
+		for i := 0; i < n; i++ {
+			out = append(out, "+1555557"+strconv.Itoa(1000+from+i))
+		}
+		return out
+	}
+	for i := 0; i < MaxChecksPerWindow/MaxCheckPhones; i++ {
+		h.ok("contacts.check", map[string]any{"account": "fake:" + fakeAccount, "phones": phones(i*MaxCheckPhones, MaxCheckPhones)})
+	}
+	h.svc.Close()
+	net.fakeNet = h.fake
+	again, _ := otherChatWithOwnMessage(t, net, h.fake, h.dir)
+	if _, code := again.call("contacts.check", map[string]any{"account": "fake:" + fakeAccount, "phones": phones(100, 1)}); code != protocol.CodeRateLimited {
+		t.Fatalf("after a restart at the limit: %q", code)
+	}
+	// A number answered before the restart is not known after it, so it
+	// counts again and is refused too.
+	if _, code := again.call("contacts.check", map[string]any{"account": "fake:" + fakeAccount, "phones": phones(0, 1)}); code != protocol.CodeRateLimited {
+		t.Fatalf("an answer from before the restart: %q", code)
+	}
+	if m.asked != MaxChecksPerWindow {
+		t.Errorf("the Network was asked about %d numbers", m.asked)
+	}
+	// The hour ends after the restart too.
+	again.svc.checks.now = func() time.Time { return time.Now().Add(CheckWindow) }
+	again.ok("contacts.check", map[string]any{"account": "fake:" + fakeAccount, "phones": phones(100, 1)})
+}
+
+// A chats.create key used again with other members or another name answers
+// key_reused, and makes nothing; the same request in another order answers
+// what it did.
+func TestChatsCreateKeyReusedForAnotherGroup(t *testing.T) {
+	m := &fakeMaker{}
+	h := anyChatHarness(t, anyChatNet{writes: WritesAnyChat, maker: m})
+	create := func(members []string, name *string) (map[string]any, string) {
+		p := map[string]any{"account": "fake:" + fakeAccount, "key": "g", "members": members}
+		if name != nil {
+			p["name"] = *name
+		}
+		return h.call("chats.create", p)
+	}
+	group, other := "Test Group", "Other Group"
+	if res, code := create([]string{"+15555550131", "+15555550132"}, &group); code != "" || res["status"] != StatusDone {
+		t.Fatalf("first: %v %q", res, code)
+	}
+	if res, code := create([]string{"+15555550132", "+15555550131", "+15555550131"}, &group); code != "" || res["status"] != StatusDone {
+		t.Errorf("the same members in another order: %v %q", res, code)
+	}
+	for name, c := range map[string]struct {
+		members []string
+		name    *string
+	}{
+		"another member": {[]string{"+15555550131", "+15555550133"}, &group},
+		"a member fewer": {[]string{"+15555550131"}, &group},
+		"another name":   {[]string{"+15555550131", "+15555550132"}, &other},
+		"no name":        {[]string{"+15555550131"}, nil},
+	} {
+		if _, code := create(c.members, c.name); code != protocol.CodeKeyReused {
+			t.Errorf("%s answered %q, want key_reused", name, code)
+		}
+	}
+	if m.made != 1 {
+		t.Errorf("made %d groups", m.made)
+	}
+}

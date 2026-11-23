@@ -139,6 +139,7 @@ func New(dataDir string, build Build, out *protocol.Writer, logw io.Writer, netw
 	}
 	s := &Service{
 		dataDir: dataDir, build: build, journal: journal, writes: writes, out: out, log: logw,
+		checks:   checkBook{writes: writes},
 		networks: map[string]Network{}, logins: map[string]*slot{}, starting: map[string]bool{}, opening: map[string]bool{}, turns: map[string]*sync.Mutex{}, stop: make(chan struct{}),
 	}
 	for _, n := range networks {

@@ -84,18 +84,20 @@ func IsE164(s string) bool {
 }
 
 // checkBook keeps, per account, what the program has asked the Network
-// about phone numbers. It is held in memory only and starts empty with the
-// program, so its numbers and IDs are written to no file.
+// about phone numbers. When numbers went out, and how many, is in writes.db,
+// so the hourly limit holds across a restart or a crash. The answers and the
+// user IDs are held in memory only and start empty with the program, so no
+// number or ID is written to a file.
 type checkBook struct {
 	mu       sync.Mutex
 	accounts map[string]*accountChecks
+	// writes keeps the times numbers went out.
+	writes *store.Writes
 	// now is time.Now, or a test's clock.
 	now func() time.Time
 }
 
 type accountChecks struct {
-	// sent holds when each number went to the Network, oldest first.
-	sent []time.Time
 	// answers is the Network's answer about each number, and when it came.
 	answers map[string]checkAnswer
 	// users holds every user ID a check answered as on the Network. Only
@@ -128,17 +130,14 @@ func (b *checkBook) account(id string) *accountChecks {
 }
 
 // reserve splits phones into those answered within CheckWindow and those to
-// send, and counts the ones to send against the account. It refuses the
-// whole call as rate_limited, counting nothing, when they would take the
-// account past MaxChecksPerWindow.
-func (b *checkBook) reserve(id string, phones []string) (known map[string]Contact, send []string, err error) {
+// send, and counts the ones to send against the account in writes.db before
+// any goes out. It refuses the whole call as rate_limited, counting nothing,
+// when they would take the account past MaxChecksPerWindow.
+func (b *checkBook) reserve(network, account string, phones []string) (known map[string]Contact, send []string, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.clock()
-	a := b.account(id)
-	for len(a.sent) > 0 && now.Sub(a.sent[0]) >= CheckWindow {
-		a.sent = a.sent[1:]
-	}
+	a := b.account(accountID(network, account))
 	known = map[string]Contact{}
 	for _, p := range phones {
 		if ans, ok := a.answers[p]; ok && now.Sub(ans.at) < CheckWindow {
@@ -147,11 +146,15 @@ func (b *checkBook) reserve(id string, phones []string) (known map[string]Contac
 			send = append(send, p)
 		}
 	}
-	if len(a.sent)+len(send) > MaxChecksPerWindow {
-		return nil, nil, protocol.Err(protocol.CodeRateLimited)
+	if len(send) == 0 {
+		return known, nil, nil
 	}
-	for range send {
-		a.sent = append(a.sent, now)
+	ok, err := b.writes.ReserveChecks(network, account, len(send), now, CheckWindow, MaxChecksPerWindow)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !ok {
+		return nil, nil, protocol.Err(protocol.CodeRateLimited)
 	}
 	return known, send, nil
 }
@@ -179,8 +182,9 @@ func (b *checkBook) checked(id, user string) bool {
 // check answers phones, all valid E.164 and none repeated, for the account
 // of sl: from the book where it can, and from the Network for the rest.
 func (s *Service) check(ctx context.Context, sl *slot, cc ContactChecker, phones []string) ([]Contact, error) {
-	id := accountID(sl.network, sl.accountName())
-	known, send, err := s.checks.reserve(id, phones)
+	account := sl.accountName()
+	id := accountID(sl.network, account)
+	known, send, err := s.checks.reserve(sl.network, account, phones)
 	if err != nil {
 		return nil, err
 	}
