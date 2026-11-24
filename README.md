@@ -56,8 +56,9 @@ runs it as a separate program and links none of its code.
 - On LinkedIn, reads and lists the account's 200 most recent Chats at
   sign-in, about 10 pages of 20, with no pause between pages (the Owner's
   decision of 2026-11-23). Each new Chat's last messages are read when it
-  arrives. Later syncs bring only Chats with activity since the last one
-  that finished, so an older Chat arrives once it has a new message.
+  arrives, and its history follows as any Chat's does. Later syncs bring
+  only Chats with activity since the last one that finished, so an older
+  Chat arrives once it has new activity (see LinkedIn below).
 - On WhatsApp, sends, replies, sends files, reacts and marks read in any Chat
   the account is in, one-to-one or group, and starts new ones
   (`contacts.check`, `chats.create`). This is the Owner's decision of
@@ -692,8 +693,14 @@ The error codes are the constants in `internal/protocol/protocol.go`.
 A LinkedIn Chat's ID is the conversation's URN as LinkedIn gives it, case
 kept: `linkedin##<account>##urn:li:msg_conversation:(...)`. The account is
 its profile ID, and every person's Handle is a `network_id` with their
-profile ID. The program lists every conversation the connector syncs; the
-connector's own default of 10 is lifted.
+profile ID. The program lists the 200 most recent conversations at sign-in,
+and an older one once LinkedIn sends an event for the conversation itself
+with new activity, or the next connect's sync finds it. A lone message in
+an unknown conversation is not enough: the connector has no Chat details to
+give for it, and bridgev2 drops the message, which the Chat's first read
+fetches again once it exists. Each sync also stops at 200, so if more than
+200 conversations change while the program is off, the rest wait for their
+next activity.
 
 No LinkedIn Chat is own. `react` and `unreact` work in any Chat on a message
 the account sent itself, and on nothing else. Whose message it is comes from

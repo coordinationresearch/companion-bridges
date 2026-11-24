@@ -50,7 +50,9 @@ func (LinkedIn) Connector() (bridgev2.NetworkConnector, error) {
 // pages, with no added pause. When a sync ends the connector saves when it
 // started and later syncs stop at conversations older than that, so an older
 // conversation arrives only once it has new activity. A sync cut off before
-// it ends saves nothing, and the next starts from the newest again.
+// it ends saves nothing, and the next starts from the newest again. The
+// limit holds per sync, so past 200 conversations changed while the program
+// was off, the rest wait for their next activity.
 const linkedinChats = 200
 
 // OwnChats is empty: LinkedIn has no Chat of the account with itself.

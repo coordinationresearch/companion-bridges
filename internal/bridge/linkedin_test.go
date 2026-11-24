@@ -302,8 +302,8 @@ func TestOwnMessageReactionsAreLinkedInsAndXsAlone(t *testing.T) {
 	}
 }
 
-// LinkedIn's connector settings: a person's name comes alone, a user ID is never a phone number, and the
-// account's own ID is its login ID.
+// LinkedIn's connector settings: a person's name comes alone, a user ID is
+// never a phone number, and the account's own ID is its login ID.
 func TestLinkedInSettings(t *testing.T) {
 	built, err := LinkedIn{}.Connector()
 	if err != nil {
