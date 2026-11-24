@@ -37,12 +37,21 @@ func (LinkedIn) Connector() (bridgev2.NetworkConnector, error) {
 	if err := exampleConfig(linkedin.ExampleConfig, ` (LinkedIn)`, &conn.Config); err != nil {
 		return nil, err
 	}
-	// The example config makes Chats for the 10 most recent conversations
-	// only. Companion lists every one.
-	conn.Config.Sync.CreateLimit = 0
-	conn.Config.Sync.UpdateLimit = 0
+	conn.Config.Sync.CreateLimit = linkedinChats
+	conn.Config.Sync.UpdateLimit = linkedinChats
 	return conn, nil
 }
+
+// The connector reads the inbox 20 conversations a page, newest first, with
+// no pause between pages, and stops at the inbox's end or after UpdateLimit
+// conversations (chatsync.go syncConversations). Its example makes Chats for
+// the first 10 only but still reads every page. The Owner decided on
+// 2026-11-23 that a sign-in reads and lists the 200 most recent, about 10
+// pages, with no added pause. When a sync ends the connector saves when it
+// started and later syncs stop at conversations older than that, so an older
+// conversation arrives only once it has new activity. A sync cut off before
+// it ends saves nothing, and the next starts from the newest again.
+const linkedinChats = 200
 
 // OwnChats is empty: LinkedIn has no Chat of the account with itself.
 func (LinkedIn) OwnChats(*bridgev2.UserLogin) []networkid.PortalID { return nil }

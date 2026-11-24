@@ -302,8 +302,7 @@ func TestOwnMessageReactionsAreLinkedInsAndXsAlone(t *testing.T) {
 	}
 }
 
-// LinkedIn's connector settings: every conversation becomes a Chat, a
-// person's name comes alone, a user ID is never a phone number, and the
+// LinkedIn's connector settings: a person's name comes alone, a user ID is never a phone number, and the
 // account's own ID is its login ID.
 func TestLinkedInSettings(t *testing.T) {
 	built, err := LinkedIn{}.Connector()
@@ -311,9 +310,6 @@ func TestLinkedInSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := built.(*linkedin.LinkedInConnector)
-	if conn.Config.Sync.CreateLimit != 0 || conn.Config.Sync.UpdateLimit != 0 {
-		t.Errorf("sync limits: %+v", conn.Config.Sync)
-	}
 	if name := conn.Config.FormatDisplayname(linkedin.DisplaynameParams{FirstName: "Test", LastName: "Person"}); name != "Test Person" {
 		t.Errorf("a person's name: %q", name)
 	}
@@ -325,5 +321,18 @@ func TestLinkedInSettings(t *testing.T) {
 	}
 	if (LinkedIn{}).Self(nil) != "" {
 		t.Error("Self of no login")
+	}
+}
+
+// The connector reads every inbox page when its limit is 0. A sign-in reads
+// and lists the 200 most recent conversations, the Owner's cap of 2026-11-23.
+func TestLinkedInReadsTheTwoHundredMostRecentChats(t *testing.T) {
+	built, err := LinkedIn{}.Connector()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sync := built.(*linkedin.LinkedInConnector).Config.Sync
+	if sync.UpdateLimit != 200 || sync.CreateLimit != 200 {
+		t.Errorf("sync limits: %+v", sync)
 	}
 }

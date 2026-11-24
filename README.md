@@ -53,6 +53,11 @@ runs it as a separate program and links none of its code.
   resumes at its next connect, and a resumed run counts its pages from the
   start again, so the cap holds per run, not per login. The connector leaves
   this fetch off.
+- On LinkedIn, reads and lists the account's 200 most recent Chats at
+  sign-in, about 10 pages of 20, with no pause between pages (the Owner's
+  decision of 2026-11-23). Each new Chat's last messages are read when it
+  arrives. Later syncs bring only Chats with activity since the last one
+  that finished, so an older Chat arrives once it has a new message.
 - On WhatsApp, sends, replies, sends files, reacts and marks read in any Chat
   the account is in, one-to-one or group, and starts new ones
   (`contacts.check`, `chats.create`). This is the Owner's decision of
