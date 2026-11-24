@@ -1175,7 +1175,7 @@ func decode(params json.RawMessage, into any) error {
 
 // Methods is every method Handle answers, in hello, so Companion can tell what
 // this build can do before it asks.
-var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "markRead", "contacts.check", "chats.create", "file.get", "events.since", "shutdown"}
+var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "markRead", "contacts.check", "network.read", "chats.create", "file.get", "events.since", "shutdown"}
 
 // Handle answers one request.
 func (s *Service) Handle(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -1216,6 +1216,8 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 		return s.markRead(ctx, params)
 	case "contacts.check":
 		return s.contactsCheck(ctx, params)
+	case "network.read":
+		return s.networkRead(ctx, params)
 	case "chats.create":
 		return s.chatsCreate(ctx, params)
 	case "file.get":

@@ -183,16 +183,16 @@ and `x` (`cookies`). `login.start` with a flow the list does not name gets
 
 Each Network in `hello` also carries `writes`, which Chats its writes may
 reach: `any_chat` for `whatsapp`, and `own_chat_only` for `instagram`,
-`linkedin` and `x`. `contacts.check` and `chats.create` came after protocol 3
+`linkedin` and `x`. `contacts.check`, `chats.create` and `network.read` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
 no difference but the `writes` value and the `methods` list.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
-`send.status`, `react`, `unreact`, `edit`, `markRead`, `contacts.check`, `chats.create`, `file.get`,
+`send.status`, `react`, `unreact`, `edit`, `markRead`, `contacts.check`, `network.read`, `chats.create`, `file.get`,
 `events.since`, `shutdown`. `hello` lists them in `methods`, so a caller can tell
-whether this build answers `contacts.check` and `chats.create` before it asks.
+whether this build answers `contacts.check`, `network.read` and `chats.create` before it asks.
 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
@@ -611,6 +611,38 @@ is still `done`, because the send happened, and `result.stored` is `false`.
 The field is absent when the row was written. A caller that sees
 `stored: false` keeps `result.message` as its only copy: `messages.page` will
 not show that send, and the message must not be sent again under a new key.
+
+### Reading LinkedIn's site
+
+Only LinkedIn answers this. Instagram, X and WhatsApp answer `unsupported`.
+
+`network.read` makes one GET on LinkedIn's own site with the account's own
+session: the cookie jar the connector's client holds, so a cookie LinkedIn
+sets reaches both, and the browser headers the account signed in with.
+LinkedIn sees the one client the account signed in with. Companion reads New
+chat's people search and link lookup, a Person's mutual connections and the
+birthdays page this way, not through a window with a sign-in of its own
+(Companion's ADR 0713). The program parses nothing and keeps nothing it read.
+
+    request   {"method": "network.read", "params": {"account": "linkedin:ACoAAFixture",
+               "path": "/voyager/api/identity/dash/profiles?q=memberIdentity&memberIdentity=fixture-person"}}
+    answer    {"status": 200, "type": "application/vnd.linkedin.normalized+json+2.1", "body": "{...}"}
+
+- `path` is one of four, each a read that changes nothing
+  (`linkedinReads` in `internal/bridge/linkedin_read.go`): a profile by its
+  `/in/` name; the people search's GraphQL query
+  (`voyagerSearchDashClusters.<hash>`, whose hash LinkedIn changes with its
+  deploys); the people search page, where that hash is found again; and the
+  birthdays page, which has no API. Any other path, or one with a space,
+  control character, backslash, fragment or non-ASCII byte, or past 4,096
+  bytes, answers `bad_request` before anything goes out.
+- A redirect is never followed. One to a security check answers
+  `checkpoint`, one to a sign-in page or LinkedIn's wall `not_signed_in`. A
+  revoked `li_at` or a 401 answers `cookies_rejected`, a 429 or LinkedIn's
+  999 `rate_limited`. Any other answer, another redirect or a 404 included,
+  comes back as itself.
+- A body past 4 MiB answers `too_large`. A read gives up after 30 seconds.
+  A failure on the way answers `network_error`.
 
 ### New Chats
 
