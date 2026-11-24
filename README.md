@@ -636,11 +636,19 @@ birthdays page this way, not through a window with a sign-in of its own
   birthdays page, which has no API. Any other path, or one with a space,
   control character, backslash, fragment or non-ASCII byte, or past 4,096
   bytes, answers `bad_request` before anything goes out.
+- `path` names its read once: a query that gives `q`, `memberIdentity` or
+  `queryId` twice, an escape or a dot segment in the path is refused.
+- Nothing goes out without the account's `li_at` and `JSESSIONID`.
 - A redirect is never followed. One to a security check answers
-  `checkpoint`, one to a sign-in page or LinkedIn's wall `not_signed_in`. A
-  revoked `li_at` or a 401 answers `cookies_rejected`, a 429 or LinkedIn's
-  999 `rate_limited`. Any other answer, another redirect or a 404 included,
-  comes back as itself.
+  `checkpoint`, one to a sign-in page, LinkedIn's wall, its front page or
+  another site `not_signed_in`. A 403 or LinkedIn's 999 answers `checkpoint`,
+  as the connector reads them at sign-in. A deleted `li_at` or a 401 answers
+  `cookies_rejected`, a 429 `rate_limited`. Any other answer, another
+  redirect or a 404 included, comes back as itself.
+- A cookie LinkedIn sets reaches the connector's jar host-only, as the jar
+  is saved, so it replaces the one of that name. A read that changed
+  `li_at` or `JSESSIONID` saves the login, so a restart keeps them. A
+  cookie answered after the connector cleared the jar is dropped.
 - A body past 4 MiB answers `too_large`. A read gives up after 30 seconds.
   A failure on the way answers `network_error`.
 
