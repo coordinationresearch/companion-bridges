@@ -2,18 +2,21 @@ package bridge
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	twitter "go.mau.fi/mautrix-twitter/pkg/connector"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
@@ -102,16 +105,20 @@ func xRead(t *testing.T, answer http.HandlerFunc) *xReadSite {
 		}
 	}))
 	t.Cleanup(s.srv.Close)
-	site, scripts, transport, queries := xSite, xScriptSite, xTransport, xQueries
-	xSite, xScriptSite, xQueries = s.srv.URL, s.srv.URL, &xQueryCache{}
+	site, scripts, transport, queries, live := xSite, xScriptSite, xTransport, xQueries, xLive
+	xSite, xScriptSite, xQueries, xLive = s.srv.URL, s.srv.URL, &xQueryCache{}, &sync.Map{}
 	xTransport = func() http.RoundTripper { return http.DefaultTransport }
-	t.Cleanup(func() { xSite, xScriptSite, xTransport, xQueries = site, scripts, transport, queries })
+	t.Cleanup(func() { xSite, xScriptSite, xTransport, xQueries, xLive = site, scripts, transport, queries, live })
 	return s
 }
 
 func xReadLogin(cookies string, browser *twittermeow.BrowserHeaders, session *twittermeow.CachedSession) *bridgev2.UserLogin {
+	return xReadLoginAs(xAccount, cookies, browser, session)
+}
+
+func xReadLoginAs(id networkid.UserLoginID, cookies string, browser *twittermeow.BrowserHeaders, session *twittermeow.CachedSession) *bridgev2.UserLogin {
 	meta := &twitter.UserLoginMetadata{Cookies: cookies, BrowserHeaders: browser, Session: session}
-	return &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: xAccount, Metadata: meta}}
+	return &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: id, Metadata: meta}}
 }
 
 // apiSeen is the requests that reached X's API, past the page and scripts.
@@ -164,6 +171,82 @@ func TestXReadSendsTheAccountsOwnSession(t *testing.T) {
 	}
 	if r.Header.Get("X-Client-Transaction-Id") == "" {
 		t.Error("no client transaction ID")
+	}
+}
+
+// With the session's tokens, the client transaction ID is signed, as the
+// connector signs its own calls, not the fallback it sends without them.
+func TestXReadSignsTheClientTransaction(t *testing.T) {
+	site := xRead(t, answerStatus(http.StatusOK))
+	verification := base64.StdEncoding.EncodeToString([]byte("fixture-verification-token"))
+	login := xReadLogin(xReadCookies, nil, &twittermeow.CachedSession{VerificationToken: verification, AnimationToken: "fixture-animation"})
+	if _, err := (X{}).ReadPage(context.Background(), login, xTypeahead); err != nil {
+		t.Fatal(err)
+	}
+	id := site.seen[0].Header.Get("X-Client-Transaction-Id")
+	raw, err := base64.RawStdEncoding.DecodeString(id)
+	if err != nil || id == base64.RawStdEncoding.EncodeToString([]byte("e:")) || len(raw) < 1+len("fixture-verification-token")+16 {
+		t.Fatalf("transaction ID %q (%d bytes, %v)", id, len(raw), err)
+	}
+}
+
+// A cookie X sets on a read, a rotated ct0 here, goes with the next read,
+// in the cookie and the CSRF token alike; a sign-in that saved other cookies
+// starts again from those.
+func TestXReadKeepsTheCookiesXSets(t *testing.T) {
+	site := xRead(t, func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "ct0", Value: "fixture-rotated", Path: "/"})
+		w.WriteHeader(http.StatusOK)
+	})
+	login := xReadLogin(xReadCookies, nil, nil)
+	for range 2 {
+		if _, err := (X{}).ReadPage(context.Background(), login, xTypeahead); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := site.seen[1].Header.Get("X-Csrf-Token"); got != "fixture-rotated" {
+		t.Fatalf("CSRF token %q", got)
+	}
+	if c, err := site.seen[1].Cookie("ct0"); err != nil || c.Value != "fixture-rotated" {
+		t.Fatalf("cookie %v", site.seen[1].Header.Get("Cookie"))
+	}
+	again := xReadLogin("auth_token=fixture-auth-2; ct0=fixture-csrf-2", nil, nil)
+	if _, err := (X{}).ReadPage(context.Background(), again, xTypeahead); err != nil {
+		t.Fatal(err)
+	}
+	if got := site.seen[2].Header.Get("X-Csrf-Token"); got != "fixture-csrf-2" {
+		t.Fatalf("after a new sign-in, CSRF token %q", got)
+	}
+}
+
+// Each account sends the feature values its own page gives, never another
+// account's kept from an earlier read.
+func TestXReadKeepsFeaturesPerAccount(t *testing.T) {
+	site := xRead(t, answerStatus(http.StatusOK))
+	inner := site.srv.Config.Handler
+	site.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("auth_token"); r.URL.Path == "/home" && err == nil && c.Value == "fixture-auth-b" {
+			site.seen = append(site.seen, r)
+			_, _ = w.Write([]byte(strings.Replace(xHomePage, `"user":{"config":{"fixture_on":{"value":true}}}`, `"user":{"config":{"fixture_on":{"value":false}}}`, 1)))
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})
+	a := xReadLoginAs("5550000001", xReadCookies, nil, nil)
+	b := xReadLoginAs("5550000002", "auth_token=fixture-auth-b; ct0=fixture-csrf-b", nil, nil)
+	for _, login := range []*bridgev2.UserLogin{a, b} {
+		if _, err := (X{}).ReadPage(context.Background(), login, xByName); err != nil {
+			t.Fatal(err)
+		}
+	}
+	api := site.apiSeen()
+	on := func(r *http.Request) bool {
+		var f map[string]bool
+		_ = json.Unmarshal([]byte(r.URL.Query().Get("features")), &f)
+		return f["fixture_on"]
+	}
+	if len(api) != 2 || !on(api[0]) || on(api[1]) {
+		t.Fatalf("features: first %v, second %v", on(api[0]), on(api[1]))
 	}
 }
 

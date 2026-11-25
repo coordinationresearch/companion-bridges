@@ -21,6 +21,7 @@ import (
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/crypto"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/methods"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
@@ -106,12 +107,38 @@ type xSession struct {
 	session *twittermeow.CachedSession
 }
 
+// xLive is each login's cookies as X last set them on a read. The connector
+// keeps its live cookies in its unexported client and saves only the ones it
+// signed in with (saveUserLoginState saves the session alone), so a read
+// starts from those and keeps every cookie X sets on its own answers, a
+// rotated ct0 included, for the next read. A sign-in that saves other
+// cookies starts the copy again. Tests replace it.
+var xLive = &sync.Map{}
+
+type xLiveCookies struct {
+	seed    string
+	cookies *xcookies.Cookies
+}
+
+func xCookiesOf(id networkid.UserLoginID, seed string) *xcookies.Cookies {
+	if v, ok := xLive.Load(id); ok && v.(*xLiveCookies).seed == seed {
+		return v.(*xLiveCookies).cookies
+	}
+	l := &xLiveCookies{seed: seed, cookies: xcookies.NewCookiesFromString(seed)}
+	v, _ := xLive.LoadOrStore(id, l)
+	if v.(*xLiveCookies).seed != seed {
+		xLive.Store(id, l)
+		return l.cookies
+	}
+	return v.(*xLiveCookies).cookies
+}
+
 func xSessionOf(login *bridgev2.UserLogin) (*xSession, error) {
 	meta, ok := login.Metadata.(*twitter.UserLoginMetadata)
 	if !ok || meta.Cookies == "" {
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
-	c := xcookies.NewCookiesFromString(meta.Cookies)
+	c := xCookiesOf(login.ID, meta.Cookies)
 	if c.IsCookieEmpty(xcookies.XAuthToken) || c.IsCookieEmpty(xcookies.XCt0) {
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
@@ -219,7 +246,7 @@ func (X) ReadPage(ctx context.Context, login *bridgev2.UserLogin, path string) (
 	op := strings.TrimPrefix(p, xGraphQLPrefix)
 	graphql := strings.HasPrefix(p, xGraphQLPrefix) && xOperations[op]
 	if graphql {
-		q, err := xQueries.get(ctx, s, op)
+		q, err := xQueries.get(ctx, string(login.ID), s, op)
 		if err != nil {
 			if errors.Is(err, errNoQuery) {
 				login.Log.Warn().Str("operation", op).Msg("X's client script names no query for a read")
@@ -238,6 +265,7 @@ func (X) ReadPage(ctx context.Context, login *bridgev2.UserLogin, path string) (
 		return nil, err
 	}
 	defer resp.Body.Close()
+	s.cookies.UpdateFromResponse(resp)
 	if code := xRefusal(resp, time.Now()); code != "" {
 		return nil, protocol.Err(code)
 	}
@@ -251,7 +279,7 @@ func (X) ReadPage(ctx context.Context, login *bridgev2.UserLogin, path string) (
 	// A query ID X no longer knows, or features it now asks for, answer 404
 	// or 400: the next read reads the client script again.
 	if graphql && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest) {
-		xQueries.drop()
+		xQueries.drop(string(login.ID))
 	}
 	return &core.Page{Status: resp.StatusCode, Type: resp.Header.Get("Content-Type"), Body: string(body)}, nil
 }
@@ -339,11 +367,15 @@ func onX(host string) bool {
 // script carries.
 type xQuery struct{ id, features, bearer string }
 
-// xQueryCache keeps the operations' query IDs from X's client script for a
-// day, or until X answers one with 404 or 400. Every account reads the same
-// script, so one cache serves them all.
+// xQueryCache keeps each login's operations from X's client script for a
+// day, or until X answers one with 404 or 400. It is kept per login, since
+// the feature values come from that account's own page.
 type xQueryCache struct {
-	mu   sync.Mutex
+	mu      sync.Mutex
+	byLogin map[string]xQueryRead
+}
+
+type xQueryRead struct {
 	ops  map[string]xQuery
 	read time.Time
 }
@@ -354,23 +386,28 @@ const xQueryAge = 24 * time.Hour
 
 var errNoQuery = errors.New("no query in X's client script")
 
-func (c *xQueryCache) drop() {
+func (c *xQueryCache) drop(login string) {
 	c.mu.Lock()
-	c.ops = nil
+	delete(c.byLogin, login)
 	c.mu.Unlock()
 }
 
-func (c *xQueryCache) get(ctx context.Context, s *xSession, op string) (xQuery, error) {
+func (c *xQueryCache) get(ctx context.Context, login string, s *xSession, op string) (xQuery, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if q, ok := c.ops[op]; ok && time.Since(c.read) < xQueryAge {
-		return q, nil
+	if r, ok := c.byLogin[login]; ok && time.Since(r.read) < xQueryAge {
+		if q, ok := r.ops[op]; ok {
+			return q, nil
+		}
 	}
 	ops, err := readXQueries(ctx, s)
 	if err != nil {
 		return xQuery{}, err
 	}
-	c.ops, c.read = ops, time.Now()
+	if c.byLogin == nil {
+		c.byLogin = map[string]xQueryRead{}
+	}
+	c.byLogin[login] = xQueryRead{ops: ops, read: time.Now()}
 	q, ok := ops[op]
 	if !ok {
 		return xQuery{}, errNoQuery
@@ -399,7 +436,7 @@ const xScriptMost = 16 << 20
 // each operation's query ID and features. The page's own feature values
 // give each feature its value, false when the page names none.
 func readXQueries(ctx context.Context, s *xSession) (map[string]xQuery, error) {
-	page, err := xFetch(ctx, xSite+"/home", s.pageHeaders(), true)
+	page, err := xFetch(ctx, xSite+"/home", s.pageHeaders(), s.cookies)
 	if err != nil {
 		return nil, err
 	}
@@ -407,7 +444,7 @@ func readXQueries(ctx context.Context, s *xSession) (map[string]xQuery, error) {
 	if m == nil {
 		return nil, errNoQuery
 	}
-	main, err := xFetch(ctx, xScriptSite+m[1], s.scriptHeaders(), false)
+	main, err := xFetch(ctx, xScriptSite+m[1], s.scriptHeaders(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -428,15 +465,16 @@ func readXQueries(ctx context.Context, s *xSession) (map[string]xQuery, error) {
 		if len(ops) == len(xOperations) {
 			break
 		}
-		if script, err := xFetch(ctx, xScriptSite+chunk, s.scriptHeaders(), false); err == nil {
+		if script, err := xFetch(ctx, xScriptSite+chunk, s.scriptHeaders(), nil); err == nil {
 			find(script)
 		}
 	}
 	return ops, nil
 }
 
-// xFetch GETs a page or a script, refused as a read is.
-func xFetch(ctx context.Context, target string, h http.Header, page bool) (string, error) {
+// xFetch GETs a script, or with keep the account's page, refused as a read
+// is and keeping the cookies X sets on it.
+func xFetch(ctx context.Context, target string, h http.Header, keep *xcookies.Cookies) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, xReadTimeout)
 	defer cancel()
 	resp, err := xGet(ctx, target, h)
@@ -444,7 +482,8 @@ func xFetch(ctx context.Context, target string, h http.Header, page bool) (strin
 		return "", err
 	}
 	defer resp.Body.Close()
-	if page {
+	if keep != nil {
+		keep.UpdateFromResponse(resp)
 		if code := xRefusal(resp, time.Now()); code != "" {
 			return "", protocol.Err(code)
 		}

@@ -684,10 +684,15 @@ followers you know this way (Companion's ADR 0713, OS-4).
   cookies), and up to six of the client's user-page chunks for an
   operation the main script lacks. Each operation's ID comes with the
   feature switches it lists, sent with the values the page gives them,
-  false where it gives none. What it found is kept for a day, or until X
-  answers a GraphQL read 404 or 400. A script that names no ID for the
+  false where it gives none. What it found is kept for each account for a
+  day, since the values are that account's, or until X answers a GraphQL
+  read 404 or 400. A script that names no ID for the
   operation fails the read (`network_error`), and X's API hears nothing.
 - Nothing goes out without the account's `auth_token` and `ct0`.
+- The connector keeps its live cookies in its own client and saves only
+  the ones the account signed in with, so reads start from those and keep
+  every cookie X sets on their own answers, a rotated `ct0` included, for
+  the next read. A sign-in that saves other cookies starts again from them.
 - A redirect is never followed. One to `/account/access` or
   `/account/suspended` answers `checkpoint`, one to a sign-in page, the
   front page or another site `not_signed_in`. A deleted `auth_token`, a
