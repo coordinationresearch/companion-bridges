@@ -3,6 +3,7 @@ module github.com/coordinationresearch/companion-bridges
 go 1.27.4
 
 require (
+	github.com/imroc/req/v3 v3.56.0
 	github.com/mdp/qrterminal/v3 v3.2.1
 	github.com/rs/zerolog v1.35.1
 	go.mau.fi/mautrix-linkedin v0.2611.1-0.20261120174201-6a016fbdf6e3
@@ -41,7 +42,6 @@ require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gtank/ristretto255 v0.2.0 // indirect
 	github.com/icholy/digest v1.2.0 // indirect
-	github.com/imroc/req/v3 v3.56.0 // indirect
 	github.com/klauspost/compress v1.20.0 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/lib/pq v1.12.3 // indirect

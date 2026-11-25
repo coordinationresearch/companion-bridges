@@ -622,7 +622,8 @@ not show that send, and the message must not be sent again under a new key.
 
 ### Reading LinkedIn's site
 
-Only LinkedIn answers this. Instagram, X and WhatsApp answer `unsupported`.
+LinkedIn and X answer this (X's below). Instagram and WhatsApp answer
+`unsupported`.
 
 `network.read` makes one GET on LinkedIn's own site with the account's own
 session: the cookie jar the connector's client holds, so a cookie LinkedIn
@@ -659,6 +660,42 @@ birthdays page this way, not through a window with a sign-in of its own
   cookie answered after the connector cleared the jar is dropped.
 - A body past 4 MiB answers `too_large`. A read gives up after 30 seconds.
   A failure on the way answers `network_error`.
+
+### Reading X's site
+
+`network.read` on an X account makes one GET on X's API as the account: its
+cookies, the bearer, `x-csrf-token` from `ct0`, X's own headers, a client
+transaction ID signed with the session the connector cached, the browser
+headers it signed in with, and the connector's Chrome TLS stack. Companion
+reads New chat's people search and username lookup and a Person's
+followers you know this way (Companion's ADR 0713, OS-4).
+
+- `path` is one of three (`xReads` in `internal/bridge/x_read.go`): the
+  typeahead the connector's own search uses
+  (`/i/api/1.1/search/typeahead.json`, with `q` of 1 to 100 bytes,
+  `result_type=users` and nothing else but `src`), and the GraphQL
+  operations `UserByScreenName` and `FollowersYouKnow`, named without a
+  query ID (`/i/api/graphql/UserByScreenName?variables={...}`), with
+  `variables` and nothing else. Any other path answers `bad_request`
+  before anything goes out.
+- X changes its GraphQL query IDs as it ships its web client, so the
+  program finds them: it reads X's signed-in page `/home` as the account,
+  the client's main script it names on `abs.twimg.com` (without X's
+  cookies), and up to six of the client's user-page chunks for an
+  operation the main script lacks. Each operation's ID comes with the
+  feature switches it lists, sent with the values the page gives them,
+  false where it gives none. What it found is kept for a day, or until X
+  answers a GraphQL read 404 or 400. A script that names no ID for the
+  operation fails the read (`network_error`), and X's API hears nothing.
+- Nothing goes out without the account's `auth_token` and `ct0`.
+- A redirect is never followed. One to `/account/access` or
+  `/account/suspended` answers `checkpoint`, one to a sign-in page, the
+  front page or another site `not_signed_in`. A deleted `auth_token`, a
+  401 or a 403 with X's code 32, 89 or 353 answers `cookies_rejected`. Any
+  other 403, 326's locked account included, answers `checkpoint`. A 429
+  answers `rate_limited`. Any other answer comes back as itself.
+- A body past 4 MiB answers `too_large`. Each request gives up after 30
+  seconds.
 
 ### New Chats
 

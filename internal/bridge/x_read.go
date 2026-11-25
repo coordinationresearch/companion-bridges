@@ -1,0 +1,534 @@
+package bridge
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/imroc/req/v3"
+	twitter "go.mau.fi/mautrix-twitter/pkg/connector"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow"
+	xcookies "go.mau.fi/mautrix-twitter/pkg/twittermeow/cookies"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/crypto"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/methods"
+	"maunium.net/go/mautrix/bridgev2"
+
+	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
+)
+
+// xSite is where X's reads go, and xScriptSite where X's client scripts
+// come from. Tests point both at their own server.
+var (
+	xSite       = "https://x.com"
+	xScriptSite = "https://abs.twimg.com"
+)
+
+// xTransport is the TLS stack the connector's own client uses (twittermeow's
+// NewClient: req's Chrome impersonation, no HTTP/3), so X sees one client.
+// Tests replace it.
+var xTransport = sync.OnceValue(func() http.RoundTripper {
+	return req.NewClient().ImpersonateChrome().DisableHTTP3().GetTransport()
+})
+
+// xOperations are the GraphQL queries Companion reads, by operation name:
+// one user by username, for New chat's exact-username lookup and the user ID
+// mutuals take, and the followers of a user whom the account follows (X's
+// "Followers you know"), for Read mutuals.
+var xOperations = map[string]bool{"UserByScreenName": true, "FollowersYouKnow": true}
+
+// xReads are the paths Companion reads on X, each a GET that changes nothing
+// (Companion's ADR 0713):
+//   - the people typeahead the connector's own search uses, for New chat's
+//     search, users only;
+//   - each operation in xOperations, named without its query ID, which X
+//     changes as it ships its client. The program adds the ID and the
+//     features the operation asks for, read from X's own client script
+//     (xQueries), so Companion gives only `variables`.
+var xReads = map[string]func(url.Values) bool{
+	"/i/api/1.1/search/typeahead.json": func(q url.Values) bool {
+		for key := range q {
+			if key != "q" && key != "result_type" && key != "src" {
+				return false
+			}
+		}
+		words := one(q, "q")
+		return words != "" && len(words) <= 100 && one(q, "result_type") == "users"
+	},
+}
+
+func init() {
+	for op := range xOperations {
+		xReads[xGraphQLPrefix+op] = func(q url.Values) bool {
+			if len(q) != 1 {
+				return false
+			}
+			var vars map[string]any
+			return json.Unmarshal([]byte(one(q, "variables")), &vars) == nil && vars != nil
+		}
+	}
+}
+
+const xGraphQLPrefix = "/i/api/graphql/"
+
+// ReadsPath implements PageReader. The path before "?" must be one listed,
+// as written.
+func (X) ReadsPath(path string) bool {
+	p, raw, _ := strings.Cut(path, "?")
+	listed, ok := xReads[p]
+	if !ok {
+		return false
+	}
+	q, err := url.ParseQuery(raw)
+	return err == nil && listed(q)
+}
+
+// xReadTimeout bounds each request of a read.
+const xReadTimeout = 30 * time.Second
+
+// xSession is what a read sends as the account: its cookies, the browser
+// fingerprint it signed in with, and the session tokens the connector
+// cached. The connector keeps its twittermeow client unexported, so the
+// read takes the same values from the login's metadata, which the connector
+// loads its client from.
+type xSession struct {
+	cookies *xcookies.Cookies
+	browser twittermeow.BrowserHeaders
+	session *twittermeow.CachedSession
+}
+
+func xSessionOf(login *bridgev2.UserLogin) (*xSession, error) {
+	meta, ok := login.Metadata.(*twitter.UserLoginMetadata)
+	if !ok || meta.Cookies == "" {
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
+	}
+	c := xcookies.NewCookiesFromString(meta.Cookies)
+	if c.IsCookieEmpty(xcookies.XAuthToken) || c.IsCookieEmpty(xcookies.XCt0) {
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
+	}
+	s := &xSession{cookies: c, session: meta.Session}
+	if meta.BrowserHeaders != nil {
+		s.browser = *meta.BrowserHeaders
+	}
+	return s, nil
+}
+
+// base is twittermeow's own base headers with the browser the account signed
+// in with (Client.GetBaseHeaders).
+func (s *xSession) base() http.Header {
+	h := twittermeow.BaseHeaders.Clone()
+	if s.browser.UserAgent == "" {
+		return h
+	}
+	h.Set("User-Agent", s.browser.UserAgent)
+	for name, value := range map[string]string{"Sec-Ch-Ua": s.browser.SecCHUserAgent, "Sec-Ch-Ua-Platform": s.browser.SecCHPlatform, "Sec-Ch-Ua-Mobile": s.browser.SecCHMobile} {
+		if value == "" {
+			h.Del(name)
+		} else {
+			h.Set(name, value)
+		}
+	}
+	return h
+}
+
+// apiHeaders are an API call's, as twittermeow's makeAPIRequest sends them:
+// the bearer, the CSRF token from ct0, X's own headers and a client
+// transaction ID signed with the session's tokens.
+func (s *xSession) apiHeaders(target, bearer, referer string) http.Header {
+	h := s.base()
+	h.Set("Cookie", s.cookies.String())
+	h.Set("Authorization", bearer)
+	h.Set("X-Csrf-Token", s.cookies.Get(xcookies.XCt0))
+	h.Set("X-Twitter-Auth-Type", "OAuth2Session")
+	h.Set("X-Twitter-Active-User", "yes")
+	h.Set("X-Twitter-Client-Language", "en")
+	h.Set("Accept", "*/*")
+	h.Set("Sec-Fetch-Dest", "empty")
+	h.Set("Sec-Fetch-Mode", "cors")
+	h.Set("Sec-Fetch-Site", "same-origin")
+	h.Set("Referer", referer)
+	id := base64.RawStdEncoding.EncodeToString([]byte("e:"))
+	if s.session != nil {
+		if s.session.ClientUUID != "" {
+			h.Set("X-Client-Uuid", s.session.ClientUUID)
+		}
+		if signed, err := crypto.SignTransaction(s.session.AnimationToken, s.session.VerificationToken, target, http.MethodGet); err == nil {
+			id = signed
+		}
+	}
+	h.Set("X-Client-Transaction-Id", id)
+	return h
+}
+
+// pageHeaders are a page load's, as twittermeow's loadPage sends them.
+func (s *xSession) pageHeaders() http.Header {
+	h := s.base()
+	h.Set("Cookie", s.cookies.String())
+	h.Set("Upgrade-Insecure-Requests", "1")
+	h.Set("Sec-Fetch-Site", "none")
+	h.Set("Sec-Fetch-User", "?1")
+	h.Set("Sec-Fetch-Dest", "document")
+	h.Set("Sec-Fetch-Mode", "navigate")
+	return h
+}
+
+// scriptHeaders are a client script's, as twittermeow's fetchScript sends
+// them: no cookies, since the script is on another site.
+func (s *xSession) scriptHeaders() http.Header {
+	h := s.base()
+	h.Set("Accept", "*/*")
+	h.Set("Sec-Fetch-Site", "cross-site")
+	h.Set("Sec-Fetch-Mode", "cors")
+	h.Set("Sec-Fetch-Dest", "script")
+	h.Set("Origin", xSite)
+	h.Set("Referer", xSite+"/")
+	return h
+}
+
+// xGet makes one GET and never follows a redirect.
+func xGet(ctx context.Context, target string, h http.Header) (*http.Response, error) {
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	r.Header = h
+	client := &http.Client{Transport: xTransport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return client.Do(r)
+}
+
+// ReadPage implements PageReader: one GET on X with the account's own
+// session. A GraphQL read gets the operation's current query ID and its
+// features first (xQueries). A redirect is never followed.
+func (X) ReadPage(ctx context.Context, login *bridgev2.UserLogin, path string) (*core.Page, error) {
+	s, err := xSessionOf(login)
+	if err != nil {
+		return nil, err
+	}
+	p, raw, _ := strings.Cut(path, "?")
+	target, referer := xSite+path, xSite+"/messages/compose"
+	bearer := twittermeow.BearerToken
+	op := strings.TrimPrefix(p, xGraphQLPrefix)
+	graphql := strings.HasPrefix(p, xGraphQLPrefix) && xOperations[op]
+	if graphql {
+		q, err := xQueries.get(ctx, s, op)
+		if err != nil {
+			if errors.Is(err, errNoQuery) {
+				login.Log.Warn().Str("operation", op).Msg("X's client script names no query for a read")
+			}
+			return nil, err
+		}
+		vars, _ := url.ParseQuery(raw)
+		target = fmt.Sprintf("%s%s%s/%s?variables=%s&features=%s", xSite, xGraphQLPrefix, q.id, op, url.QueryEscape(one(vars, "variables")), url.QueryEscape(q.features))
+		referer = xSite + "/"
+		bearer = q.bearer
+	}
+	ctx, cancel := context.WithTimeout(ctx, xReadTimeout)
+	defer cancel()
+	resp, err := xGet(ctx, target, s.apiHeaders(target, bearer, referer))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if code := xRefusal(resp, time.Now()); code != "" {
+		return nil, protocol.Err(code)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, core.MaxReadBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > core.MaxReadBody {
+		return nil, protocol.Err(protocol.CodeTooLarge)
+	}
+	// A query ID X no longer knows, or features it now asks for, answer 404
+	// or 400: the next read reads the client script again.
+	if graphql && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest) {
+		xQueries.drop()
+	}
+	return &core.Page{Status: resp.StatusCode, Type: resp.Header.Get("Content-Type"), Body: string(body)}, nil
+}
+
+// xErrorCodes are X's own error codes in a refusal's body.
+type xErrorCodes struct {
+	Errors []struct {
+		Code int `json:"code"`
+	} `json:"errors"`
+}
+
+// xRefusal is the refusal code for an answer that is no page: a deleted
+// auth_token, a session X no longer takes, a locked or suspended account, a
+// redirect to a sign-in or security page, or a rate limit. "" for a page
+// Companion reads.
+func xRefusal(resp *http.Response, now time.Time) string {
+	for _, c := range resp.Cookies() {
+		if c.Name == string(xcookies.XAuthToken) && cookieDeleted(c, now) {
+			return protocol.CodeCookiesRejected
+		}
+	}
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return protocol.CodeCookiesRejected
+	case http.StatusForbidden:
+		return xForbidden(resp)
+	case http.StatusTooManyRequests:
+		return protocol.CodeRateLimited
+	}
+	if resp.StatusCode/100 == 3 {
+		if to, err := resp.Location(); err == nil {
+			return xRedirect(to)
+		}
+	}
+	return ""
+}
+
+// xForbidden reads a 403 by X's own code, as twittermeow's errors do: 32
+// and 89 are a session X no longer takes, 353 a CSRF token that doesn't match
+// the cookie's; anything else, 326's locked account included, is a check
+// only a person clears.
+func xForbidden(resp *http.Response) string {
+	var codes xErrorCodes
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if json.Unmarshal(body, &codes) == nil {
+		for _, e := range codes.Errors {
+			switch e.Code {
+			case 32, 89, 353:
+				return protocol.CodeCookiesRejected
+			}
+		}
+	}
+	return protocol.CodeCheckpoint
+}
+
+var xSignIn = regexp.MustCompile(`^/(?:i/flow/(?:login|signup)|login|logout|signup)(?:/|$)`)
+
+// xRedirect names the refusal a redirect to u means, as Companion's window
+// reader read the page it landed on (mutuals-pages.ts blockedBy and
+// offPage): a security check or a locked account, a sign-in page, and X's
+// front page or another site, which is where it sends the signed out.
+func xRedirect(u *url.URL) string {
+	path := strings.ToLower(u.Path)
+	switch {
+	case !onX(u.Hostname()):
+		return protocol.CodeNotSignedIn
+	case strings.HasPrefix(path, "/account/access") || strings.HasPrefix(path, "/account/suspended") || securityPage.MatchString(path):
+		return protocol.CodeCheckpoint
+	case path == "" || path == "/" || xSignIn.MatchString(path):
+		return protocol.CodeNotSignedIn
+	}
+	return ""
+}
+
+func onX(host string) bool {
+	host = strings.ToLower(host)
+	if site, err := url.Parse(xSite); err == nil && host == strings.ToLower(site.Hostname()) {
+		return true
+	}
+	return host == "x.com" || strings.HasSuffix(host, ".x.com") || host == "twitter.com" || strings.HasSuffix(host, ".twitter.com")
+}
+
+// xQuery is one GraphQL operation as X's client script names it: its
+// query ID, the features it asks for with their values, and the bearer the
+// script carries.
+type xQuery struct{ id, features, bearer string }
+
+// xQueryCache keeps the operations' query IDs from X's client script for a
+// day, or until X answers one with 404 or 400. Every account reads the same
+// script, so one cache serves them all.
+type xQueryCache struct {
+	mu   sync.Mutex
+	ops  map[string]xQuery
+	read time.Time
+}
+
+var xQueries = &xQueryCache{}
+
+const xQueryAge = 24 * time.Hour
+
+var errNoQuery = errors.New("no query in X's client script")
+
+func (c *xQueryCache) drop() {
+	c.mu.Lock()
+	c.ops = nil
+	c.mu.Unlock()
+}
+
+func (c *xQueryCache) get(ctx context.Context, s *xSession, op string) (xQuery, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if q, ok := c.ops[op]; ok && time.Since(c.read) < xQueryAge {
+		return q, nil
+	}
+	ops, err := readXQueries(ctx, s)
+	if err != nil {
+		return xQuery{}, err
+	}
+	c.ops, c.read = ops, time.Now()
+	q, ok := ops[op]
+	if !ok {
+		return xQuery{}, errNoQuery
+	}
+	return q, nil
+}
+
+var (
+	// The client's main script, as the signed-in page names it
+	// (twittermeow's mainScriptURLRegex, on X's script host only).
+	xMainScript = regexp.MustCompile(`https://abs\.twimg\.com(/responsive-web/client-web/main\.[0-9A-Za-z]+\.js)`)
+	// A chunk of the client by name ("bundle.UserFollowers"), as the main
+	// script maps names to IDs and IDs to hashes.
+	xChunkName = regexp.MustCompile(`(\d+):"(bundle\.User[A-Za-z]*)"`)
+	// The most chunks one read of the script looks in for an operation the
+	// main script lacks.
+	xChunksMost = 6
+)
+
+// xScriptMost is the longest client script read. X's main script runs to a
+// few MiB; the program reads it and hands Companion nothing of it.
+const xScriptMost = 16 << 20
+
+// readXQueries reads X's signed-in page for its client script, and the
+// script, and a chunk of it for an operation the main script lacks, for
+// each operation's query ID and features. The page's own feature values
+// give each feature its value, false when the page names none.
+func readXQueries(ctx context.Context, s *xSession) (map[string]xQuery, error) {
+	page, err := xFetch(ctx, xSite+"/home", s.pageHeaders(), true)
+	if err != nil {
+		return nil, err
+	}
+	m := xMainScript.FindStringSubmatch(page)
+	if m == nil {
+		return nil, errNoQuery
+	}
+	main, err := xFetch(ctx, xScriptSite+m[1], s.scriptHeaders(), false)
+	if err != nil {
+		return nil, err
+	}
+	bearer := xBearer([]byte(main))
+	ops := map[string]xQuery{}
+	find := func(script string) {
+		for op := range xOperations {
+			if _, ok := ops[op]; ok {
+				continue
+			}
+			if id, names, ok := xOperationIn(script, op); ok {
+				ops[op] = xQuery{id: id, features: xFeatures(page, names), bearer: bearer}
+			}
+		}
+	}
+	find(main)
+	for _, chunk := range xChunks(main) {
+		if len(ops) == len(xOperations) {
+			break
+		}
+		if script, err := xFetch(ctx, xScriptSite+chunk, s.scriptHeaders(), false); err == nil {
+			find(script)
+		}
+	}
+	return ops, nil
+}
+
+// xFetch GETs a page or a script, refused as a read is.
+func xFetch(ctx context.Context, target string, h http.Header, page bool) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, xReadTimeout)
+	defer cancel()
+	resp, err := xGet(ctx, target, h)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if page {
+		if code := xRefusal(resp, time.Now()); code != "" {
+			return "", protocol.Err(code)
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("x client page: HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, xScriptMost+1))
+	if err != nil {
+		return "", err
+	}
+	// Past it is no script X serves, and no page Companion asked for, so it
+	// reads as a failed read and not as too_large.
+	if len(body) > xScriptMost {
+		return "", fmt.Errorf("x client page past %d bytes", xScriptMost)
+	}
+	return string(body), nil
+}
+
+// xOperationIn finds op in a client script: its query ID and the feature
+// switches its metadata lists, which X asks every call to send.
+func xOperationIn(script, op string) (string, []string, bool) {
+	re := regexp.MustCompile(`queryId:"([A-Za-z0-9_-]{8,64})",operationName:"` + regexp.QuoteMeta(op) + `"`)
+	at := re.FindStringSubmatchIndex(script)
+	if at == nil {
+		return "", nil, false
+	}
+	id := script[at[2]:at[3]]
+	rest := script[at[1]:min(len(script), at[1]+8000)]
+	// The metadata belongs to this operation only up to the next one's.
+	if next := strings.Index(rest, "queryId:"); next >= 0 {
+		rest = rest[:next]
+	}
+	var names []string
+	if f := regexp.MustCompile(`featureSwitches:\[([^\]]*)\]`).FindStringSubmatch(rest); f != nil {
+		for _, n := range regexp.MustCompile(`"([A-Za-z0-9_]+)"`).FindAllStringSubmatch(f[1], -1) {
+			names = append(names, n[1])
+		}
+	}
+	return id, names, true
+}
+
+// xFeatures is the features JSON for names, each with the value the page's
+// own feature switches give it (the user's own value, which comes after the
+// default), else false.
+func xFeatures(page string, names []string) string {
+	features := map[string]bool{}
+	for _, name := range names {
+		all := regexp.MustCompile(`"`+regexp.QuoteMeta(name)+`":\{"value":(true|false)`).FindAllStringSubmatch(page, -1)
+		features[name] = len(all) > 0 && all[len(all)-1][1] == "true"
+	}
+	out, _ := json.Marshal(features)
+	return string(out)
+}
+
+// xBearer is the bearer the client script carries, as twittermeow's
+// fetchAndParseMainScript picks it, else twittermeow's own.
+func xBearer(script []byte) string {
+	found := methods.ParseBearerToken(script)
+	for _, t := range found {
+		if string(t) == twittermeow.BearerToken {
+			return twittermeow.BearerToken
+		}
+	}
+	if len(found) > 0 {
+		return string(found[0])
+	}
+	return twittermeow.BearerToken
+}
+
+// xChunks are the paths of the client's user-page chunks the main script
+// names, for an operation it lacks.
+func xChunks(main string) []string {
+	var paths []string
+	for _, m := range xChunkName.FindAllStringSubmatchIndex(main, -1) {
+		if len(paths) == xChunksMost {
+			break
+		}
+		id, name := main[m[2]:m[3]], main[m[4]:m[5]]
+		hash := regexp.MustCompile(`(?:^|[,{])` + id + `:"([0-9a-f]+)"`).FindStringSubmatch(main[m[1]:])
+		if hash == nil {
+			continue
+		}
+		paths = append(paths, "/responsive-web/client-web/"+name+"."+hash[1]+"a.js")
+	}
+	return paths
+}
