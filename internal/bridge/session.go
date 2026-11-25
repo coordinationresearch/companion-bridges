@@ -404,6 +404,16 @@ func (s *Session) Profile(ctx context.Context) core.Profile {
 	if out.Name == "" && out.Username == "" && out.Phone == "" && out.Email == "" {
 		out.Name = saved.RemoteName
 	}
+	// Instagram's connector keeps the account's picture on its own ghost and
+	// copies it to the login only in memory, so the saved login has none. The
+	// account's own ghost, as the Adapter names it, stands in.
+	if out.Avatar == "" {
+		if self := s.ad.Self(login); self != "" {
+			if ghost, err := s.br.DB.Ghost.GetByID(ctx, self); err == nil && ghost != nil {
+				out.Avatar = string(ghost.AvatarMXC)
+			}
+		}
+	}
 	return out
 }
 
