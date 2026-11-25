@@ -314,6 +314,25 @@ this list and never a library's own text:
 | `error` | `temporarily_banned` | no retry: the Network has banned the account for a time. The sign-in is still good, so do not ask for a new one. The account stays in this state until the program starts again after the ban ends |
 | `error` | `folder_did_not_open` | no retry until the program starts again; the account answers `unknown_account` meanwhile, and a sign-in to it is refused |
 
+A signed-in account's row in `accounts` also carries its own profile, as its
+Network gave it at sign-in or since, each field absent when empty. These are
+optional additions to protocol 3, and an older binary leaves them out:
+
+- `name`, the account's display name. Before a Network names the account,
+  the login's own remote name stands in.
+- `username`, its handle without `@`: Instagram's and X's. WhatsApp and
+  LinkedIn give none.
+- `phone` and `email`, when the Network gives them: WhatsApp gives its
+  number as `+` and digits.
+- `avatar` names the account's own picture. It is opaque and changes when the
+  picture does. `file.get` with `account` and `avatar`, and no `chat`,
+  fetches it to a local file in the account's `files/` and answers `path`,
+  `mime` and `size`, as a Chat's avatar does; an `avatar` the account no
+  longer has answers `no_file`. The Network's own link never leaves the
+  program.
+
+The profile is what the connector last saved on its login in `bridge.db`.
+
 An account name comes from the Network. A sign-in fails, with the code
 `login_failed` or a `login.step` of type `failed`, when the name is empty,
 starts with `.`, or holds `#`, `/`, a backslash or a control character. One sign-in runs per Network at a time, and a second

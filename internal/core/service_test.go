@@ -48,6 +48,9 @@ type fakeNet struct {
 	// logoutGate, when set, holds the next Logout until it closes, after
 	// sending on logoutEntered.
 	logoutGate, logoutEntered chan struct{}
+	// profile is what every signed-in Session gives as its account's own
+	// profile. Zero gives none.
+	profile Profile
 }
 
 func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4), targets: map[string]string{}} }
@@ -170,7 +173,7 @@ func (s *fakeSess) LoginWait(ctx context.Context) (*Step, error) {
 func (s *fakeSess) LoginSubmit(ctx context.Context, fields map[string]string) (*Step, error) {
 	return nil, errors.New("no input steps")
 }
-func (s *fakeSess) LoginCancel()                     { s.net.note("cancel") }
+func (s *fakeSess) LoginCancel() { s.net.note("cancel") }
 func (s *fakeSess) Logout(ctx context.Context) error {
 	s.net.note("logout")
 	if _, err := os.Stat(filepath.Join(s.dir, markerFile)); err == nil && strings.HasPrefix(filepath.Base(s.dir), pendingPrefix) {
@@ -234,6 +237,16 @@ func (s *fakeSess) Handle(user string) Handle {
 		}
 	}
 	return Handle{Kind: HandlePhone, Value: "+" + user}
+}
+
+// Profile gives the fake Network's profile once the account has signed in.
+func (s *fakeSess) Profile(ctx context.Context) Profile {
+	if s.account == "" {
+		return Profile{}
+	}
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	return s.net.profile
 }
 
 // The fake Network holds a file for every URI that starts "fixture:".

@@ -386,6 +386,27 @@ func (s *Session) Account() string {
 	return ""
 }
 
+// Profile implements core.Profiler: the account's own profile as the
+// connector last saved it on the login, read from bridge.db, since a
+// connector changes the login's copy in memory from its own goroutines.
+// Before a connector names the account, its RemoteName stands in as the name.
+func (s *Session) Profile(ctx context.Context) core.Profile {
+	login := s.login()
+	if login == nil {
+		return core.Profile{}
+	}
+	saved, err := s.br.DB.UserLogin.GetByID(ctx, login.ID)
+	if err != nil || saved == nil {
+		return core.Profile{}
+	}
+	p := saved.RemoteProfile
+	out := core.Profile{Name: p.Name, Username: p.Username, Phone: p.Phone, Email: p.Email, Avatar: string(p.Avatar)}
+	if out.Name == "" && out.Username == "" && out.Phone == "" && out.Email == "" {
+		out.Name = saved.RemoteName
+	}
+	return out
+}
+
 // OwnChats implements core.Session. A Chat the store already knows comes first.
 func (s *Session) OwnChats() []string {
 	login := s.login()

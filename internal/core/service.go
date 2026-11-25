@@ -1189,7 +1189,7 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 	case "hello":
 		return s.hello()
 	case "accounts":
-		return s.accounts()
+		return s.accounts(ctx)
 	case "login.start":
 		return s.loginStart(ctx, params)
 	case "login.submit":
@@ -1273,9 +1273,18 @@ type accountOut struct {
 	Messages int    `json:"messages"`
 	// History is true for an account that signed out and kept its history.
 	History bool `json:"history,omitempty"`
+	// The account's own profile, when its Network gave one (Profile): its
+	// name, username, phone number and email, and Avatar, its picture's
+	// opaque name for file.get with account and avatar. Each is absent when
+	// empty, and all are on a signed-in account only.
+	Name     string `json:"name,omitempty"`
+	Username string `json:"username,omitempty"`
+	Phone    string `json:"phone,omitempty"`
+	Email    string `json:"email,omitempty"`
+	Avatar   string `json:"avatar,omitempty"`
 }
 
-func (sl *slot) accountOut() accountOut {
+func (sl *slot) accountOut(ctx context.Context) accountOut {
 	sl.mu.Lock()
 	out := accountOut{ID: accountID(sl.network, sl.account), Network: sl.network, Account: sl.account, State: sl.state, Code: sl.code, Folder: sl.dir, History: sl.kept}
 	sl.mu.Unlock()
@@ -1283,10 +1292,17 @@ func (sl *slot) accountOut() accountOut {
 		out.OwnChat = chatID(sl.network, out.Account, own[0])
 	}
 	out.Chats, out.Messages, _ = sl.st.Counts()
+	if p, ok := sl.sess.(Profiler); ok && out.State != StateSignedOut {
+		profile := p.Profile(ctx)
+		out.Name, out.Username, out.Phone, out.Email = profile.Name, profile.Username, profile.Phone, profile.Email
+		if profile.Avatar != "" {
+			out.Avatar = avatarName(profile.Avatar)
+		}
+	}
 	return out
 }
 
-func (s *Service) accounts() (any, error) {
+func (s *Service) accounts(ctx context.Context) (any, error) {
 	s.mu.Lock()
 	slots := append([]*slot(nil), s.slots...)
 	failed := append([]failedFolder(nil), s.failed...)
@@ -1298,7 +1314,7 @@ func (s *Service) accounts() (any, error) {
 		if sl.accountName() == "" {
 			continue
 		}
-		out = append(out, sl.accountOut())
+		out = append(out, sl.accountOut(ctx))
 	}
 	for _, f := range failed {
 		if s.slotFor(f.network, f.account) != nil {
@@ -2461,9 +2477,20 @@ func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, er
 }
 
 func (s *Service) fileGet(ctx context.Context, params json.RawMessage) (any, error) {
-	var p struct{ Chat, ID, Part, Avatar string }
+	var p struct{ Chat, ID, Part, Avatar, Account string }
 	if err := decode(params, &p); err != nil {
 		return nil, err
+	}
+	// The account's own picture: by the account, with no Chat.
+	if p.Account != "" && p.Chat == "" {
+		if p.Avatar == "" {
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+		sl, err := s.slotForAccountID(p.Account)
+		if err != nil {
+			return nil, err
+		}
+		return s.ownAvatarGet(ctx, sl, p.Avatar)
 	}
 	sl, chat, err := s.slotForChat(p.Chat)
 	if err != nil {
@@ -2515,11 +2542,32 @@ func (s *Service) avatarGet(ctx context.Context, sl *slot, chat, name string) (a
 	if c.Avatar == "" || avatarName(c.Avatar) != name {
 		return nil, protocol.Err(protocol.CodeNoFile)
 	}
+	return fetchAvatar(ctx, sl, chat, c.Avatar)
+}
+
+// ownAvatarGet fetches the account's own picture to a local file. name is the
+// avatar accounts gave, and a name the account no longer has answers no_file,
+// as a Chat's does.
+func (s *Service) ownAvatarGet(ctx context.Context, sl *slot, name string) (any, error) {
+	p, ok := sl.sess.(Profiler)
+	if !ok {
+		return nil, protocol.Err(protocol.CodeNoFile)
+	}
+	uri := p.Profile(ctx).Avatar
+	if uri == "" || avatarName(uri) != name {
+		return nil, protocol.Err(protocol.CodeNoFile)
+	}
+	return fetchAvatar(ctx, sl, "", uri)
+}
+
+// fetchAvatar puts a picture's bytes in the account's files folder and
+// answers its path, its type read from its first bytes, and its size.
+func fetchAvatar(ctx context.Context, sl *slot, chat, uri string) (any, error) {
 	dir := filepath.Join(sl.dir, "files")
 	if err := store.EnsureDir(dir); err != nil {
 		return nil, err
 	}
-	path, err := sl.sess.File(ctx, store.Message{Chat: chat, File: &store.File{URI: c.Avatar}}, dir)
+	path, err := sl.sess.File(ctx, store.Message{Chat: chat, File: &store.File{URI: uri}}, dir)
 	if errors.Is(err, ErrSignedOut) {
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}

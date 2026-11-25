@@ -387,6 +387,26 @@ type OwnMessages interface {
 	IsOwnMessage(ctx context.Context, chat string, target store.Message) bool
 }
 
+// Profile is the account's own name, handle and picture as its Network gave
+// them, at sign-in or since. Any field may be empty: WhatsApp gives a phone
+// number and no username, LinkedIn a name and no username.
+type Profile struct {
+	Name     string
+	Username string
+	Phone    string
+	Email    string
+	// Avatar is the picture's content URI, which File fetches. It never
+	// leaves the program: accounts gives only its opaque name.
+	Avatar string
+}
+
+// Profiler is a Session that knows its account's own profile. A Session that
+// is not one, such as a KeptSession, has none, and accounts leaves its
+// fields out.
+type Profiler interface {
+	Profile(ctx context.Context) Profile
+}
+
 // Session is one account folder's live connection.
 type Session interface {
 	// Account is the Network's own account name, or "" before sign-in.
