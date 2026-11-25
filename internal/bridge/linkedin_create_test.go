@@ -1,0 +1,258 @@
+package bridge
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"go.mau.fi/util/ptr"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/simplevent"
+
+	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
+)
+
+// LinkedIn fixtures: invented profile IDs in the connector's shape.
+const (
+	liNew       = "ACoAAInventedNew00000000000000000000000"
+	liExisting  = "ACoAAInventedOld00000000000000000000000"
+	liQuiet     = "ACoAAInventedQuiet000000000000000000000"
+	liFailing   = "ACoAAInventedFail0000000000000000000000"
+	liDMChat    = "linkedin##" + xAccount + "##" + xDM
+	liAccountID = "linkedin:" + xAccount
+)
+
+// liFake is the LinkedIn Adapter on the fake X connector: every rule the
+// real Adapter opts in to comes from the embedded LinkedIn, and only what
+// needs a real LinkedIn client is replaced.
+type liFake struct {
+	LinkedIn
+	conn *xConn
+}
+
+func (a liFake) Flows() []core.Flow                            { return X{}.Flows() }
+func (a liFake) Connector() (bridgev2.NetworkConnector, error) { return a.conn, nil }
+func (liFake) Self(*bridgev2.UserLogin) networkid.UserID       { return xAccount }
+
+// liMaker is the fake client with LinkedIn's start of a one-to-one Chat. A
+// member with no conversation gets a new one, and its "New chat" reaches the
+// account a moment after the call answers, as LinkedIn's realtime event
+// does. liExisting has the fixture's one-to-one Chat. liQuiet gets a new
+// conversation whose opening never arrives, and liFailing an error after
+// the connector may have sent.
+type liMaker struct {
+	*xClient
+}
+
+func (c *liMaker) ResolveIdentifier(context.Context, string, bool) (*bridgev2.ResolveIdentifierResponse, error) {
+	return nil, errors.New("the program resolves no identifier")
+}
+
+func (c *liMaker) CreateChatWithGhost(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.CreateChatResponse, error) {
+	c.conn.wrote("start " + string(ghost.ID))
+	switch ghost.ID {
+	case liExisting:
+		return &bridgev2.CreateChatResponse{PortalKey: xDMKey}, nil
+	case liFailing:
+		return nil, errors.New("fixture timeout")
+	}
+	key := networkid.PortalKey{ID: networkid.PortalID("urn:li:msg_conversation:" + string(ghost.ID)), Receiver: xAccount}
+	if ghost.ID == liNew {
+		c.conn.mu.Lock()
+		login := c.conn.login
+		c.conn.mu.Unlock()
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			login.QueueRemoteEvent(&simplevent.Message[*bridgev2.ConvertedMessage]{
+				EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventMessage, PortalKey: key, Sender: c.sender(xAccount), Timestamp: time.Now()},
+				ID:        "li-opening-1", Data: textMessage("New chat"),
+				ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data *bridgev2.ConvertedMessage) (*bridgev2.ConvertedMessage, error) {
+					return data, nil
+				},
+			})
+		}()
+	}
+	return &bridgev2.CreateChatResponse{
+		PortalKey: key,
+		PortalInfo: &bridgev2.ChatInfo{Type: ptr.Ptr(database.RoomTypeDM), Members: &bridgev2.ChatMemberList{
+			IsFull: true, OtherUserID: ghost.ID,
+			MemberMap: bridgev2.ChatMemberMap{xAccount: c.member(xAccount), ghost.ID: c.member(ghost.ID)},
+		}},
+	}, nil
+}
+
+func (c *liMaker) CreateGroup(ctx context.Context, params *bridgev2.GroupCreateParams) (*bridgev2.CreateChatResponse, error) {
+	c.conn.wrote("group " + params.Name.Name)
+	return nil, errors.New("the test makes no group")
+}
+
+func liSignedIn(t *testing.T) *xHarness {
+	t.Helper()
+	h := startFake(t, "linkedin", func(conn *xConn) Adapter {
+		conn.wrap = func(c *xClient) bridgev2.NetworkAPI { return &liMaker{xClient: c} }
+		return liFake{conn: conn}
+	})
+	t.Cleanup(h.svc.Close)
+	h.signIn()
+	now := time.Now()
+	h.message(xDMKey, "li-dm-1", xOther, textMessage("fixture from them"), now.Add(-2*time.Minute))
+	h.message(xDMKey, "li-dm-2", xAccount, textMessage("fixture from me"), now.Add(-time.Minute))
+	return h
+}
+
+func (h *xHarness) countWritten(prefix string) int {
+	n := 0
+	for _, w := range h.conn.written() {
+		if strings.HasPrefix(w, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// LinkedIn's chats.create starts the one-to-one Chat with one profile ID,
+// deletes the connector's "New chat" for everyone, and opens the gate for
+// that Chat alone: a send, a reaction and a read mark go there, and every
+// other Chat keeps the own Chat rule.
+func TestLinkedInChatsCreate(t *testing.T) {
+	h := liSignedIn(t)
+	oldWait := openingWait
+	openingWait = 2 * time.Second
+	t.Cleanup(func() { openingWait = oldWait })
+
+	if got := h.ok("hello", nil)["networks"].([]any)[0].(map[string]any)["writes"]; got != core.WritesCreatedChats {
+		t.Fatalf("hello says LinkedIn writes %v", got)
+	}
+	// Before any create, the Chat with them is not the program's to write in.
+	if _, code := h.call("send", map[string]any{"chat": liDMChat, "key": "before", "text": "fixture"}); code != protocol.CodeNotOwnChat {
+		t.Fatalf("a send before any create answered %q", code)
+	}
+
+	// Numbers, groups, two people, a malformed ID and the account itself are
+	// refused before anything reaches LinkedIn.
+	for _, c := range []struct {
+		members []string
+		name    any
+	}{
+		{[]string{"+15555550102"}, nil},
+		{[]string{liNew}, "Test Group"},
+		{[]string{liNew, liExisting}, nil},
+		{[]string{"ACoAAshort"}, nil},
+		{[]string{"ACoAAInvented/0000000000000000000000000"}, nil},
+		{[]string{"BCoAAInventedNew00000000000000000000000"}, nil},
+		{[]string{xAccount}, nil},
+	} {
+		params := map[string]any{"account": liAccountID, "key": "refused", "members": c.members}
+		if c.name != nil {
+			params["name"] = c.name
+		}
+		if _, code := h.call("chats.create", params); code != protocol.CodeBadRequest {
+			t.Errorf("%v %v answered %q", c.members, c.name, code)
+		}
+	}
+	if st := h.ok("send.status", map[string]any{"account": liAccountID, "key": "refused"}); st["status"] != core.StatusNeverStarted {
+		t.Errorf("a refused create stored its key: %v", st)
+	}
+	if w := h.conn.written(); len(w) != 0 {
+		t.Fatalf("a refused create reached LinkedIn: %v", w)
+	}
+
+	// A new conversation: the Chat, and its opening deleted for everyone.
+	res := h.ok("chats.create", map[string]any{"account": liAccountID, "key": "new", "members": []string{liNew}})
+	if res["status"] != core.StatusDone {
+		t.Fatalf("create: %v", res)
+	}
+	result := res["result"].(map[string]any)
+	chat := result["chat"].(string)
+	if chat != "linkedin##"+xAccount+"##urn:li:msg_conversation:"+liNew {
+		t.Fatalf("new Chat %q", chat)
+	}
+	opening, _ := result["opening"].(map[string]any)
+	if opening == nil || opening["message"] != "li-opening-1" || opening["deleted"] != true {
+		t.Fatalf("opening %v", result["opening"])
+	}
+	if h.countWritten("delete urn:li:msg_conversation:"+liNew) != 1 {
+		t.Fatalf("the opening was deleted %v", h.conn.written())
+	}
+	if res := h.ok("send", map[string]any{"chat": chat, "key": "new-send", "text": "fixture"}); res["status"] != core.StatusDone {
+		t.Fatalf("send to the new Chat: %v", res)
+	}
+	h.ok("markRead", map[string]any{"chat": chat, "key": "new-read", "up_to": "li-opening-1"})
+
+	// The same key answers the same Chat and starts nothing more.
+	again := h.ok("chats.create", map[string]any{"account": liAccountID, "key": "new", "members": []string{liNew}})
+	if again["result"].(map[string]any)["chat"] != chat || h.countWritten("start ") != 1 {
+		t.Fatalf("the retried key: %v, %v", again, h.conn.written())
+	}
+
+	// Only that Chat is open: the one-to-one Chat with someone else is not.
+	if _, code := h.call("send", map[string]any{"chat": liDMChat, "key": "still-shut", "text": "fixture"}); code != protocol.CodeNotOwnChat {
+		t.Fatalf("a Chat no create gave answered %q", code)
+	}
+	created := map[string]bool{}
+	for _, c := range h.ok("chats.list", map[string]any{"account": liAccountID})["chats"].([]any) {
+		row := c.(map[string]any)
+		created[row["id"].(string)], _ = row["created_chat"].(bool)
+	}
+	if !created[chat] || created[liDMChat] {
+		t.Fatalf("created_chat in chats.list: %v", created)
+	}
+
+	// A conversation that was there: its Chat, with no opening to delete, and
+	// the gate opens for it too, since a create gave it.
+	res = h.ok("chats.create", map[string]any{"account": liAccountID, "key": "old", "members": []string{liExisting}})
+	if res["status"] != core.StatusDone || res["result"].(map[string]any)["chat"] != liDMChat || res["result"].(map[string]any)["opening"] != nil {
+		t.Fatalf("the existing Chat: %v", res)
+	}
+	if h.countWritten("delete ") != 1 {
+		t.Fatalf("a Chat that was there had something deleted: %v", h.conn.written())
+	}
+	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "old-send", "text": "fixture"}); res["status"] != core.StatusDone {
+		t.Fatalf("send to the Chat a create gave: %v", res)
+	}
+	if res := h.ok("react", map[string]any{"chat": liDMChat, "key": "old-react", "message": "li-dm-1", "emoji": "👍"}); res["status"] != core.StatusDone {
+		t.Fatalf("react in the Chat a create gave: %v", res)
+	}
+
+	// No opening came in time: the Chat is still given, with nothing deleted.
+	res = h.ok("chats.create", map[string]any{"account": liAccountID, "key": "quiet", "members": []string{liQuiet}})
+	if res["status"] != core.StatusDone || res["result"].(map[string]any)["opening"] != nil || h.countWritten("delete ") != 1 {
+		t.Fatalf("a create whose opening never came: %v %v", res, h.conn.written())
+	}
+
+	// A failure after the connector may have sent is unsure, never not done.
+	if res := h.ok("chats.create", map[string]any{"account": liAccountID, "key": "failing", "members": []string{liFailing}}); res["status"] != core.StatusUnsure {
+		t.Fatalf("a failed start: %v", res)
+	}
+	if h.countWritten("group ") != 0 {
+		t.Fatalf("a group was asked for: %v", h.conn.written())
+	}
+}
+
+// The store keeps the record of a Chat a create gave, and the Chat's
+// removal takes it away.
+func TestLinkedInCreatedChatGoesWithItsHistory(t *testing.T) {
+	h := liSignedIn(t)
+	oldWait := openingWait
+	openingWait = 200 * time.Millisecond
+	t.Cleanup(func() { openingWait = oldWait })
+	h.ok("chats.create", map[string]any{"account": liAccountID, "key": "old", "members": []string{liExisting}})
+	sess := h.session()
+	if !sess.IsCreatedChat(xDM) {
+		t.Fatal("the Chat a create gave is not recorded")
+	}
+	if !sess.st.IsCreated(xDM) {
+		t.Fatal("the store holds no record")
+	}
+	if err := sess.st.DeleteChat(xDM); err != nil {
+		t.Fatal(err)
+	}
+	if sess.IsCreatedChat(xDM) || sess.st.IsCreated(xDM) {
+		t.Fatal("removing the Chat kept the record")
+	}
+}

@@ -942,6 +942,9 @@ type chatOut struct {
 	Account string `json:"account"`
 	store.Chat
 	OwnChat bool `json:"own_chat"`
+	// CreatedChat is true for a Chat a chats.create on the account gave,
+	// which writes reach on a Network whose writes say created_chats.
+	CreatedChat bool `json:"created_chat,omitempty"`
 	// NameSource says where name came from, so an empty name is never
 	// mistaken for a name that has not loaded.
 	NameSource  string `json:"name_source"`
@@ -1031,6 +1034,9 @@ func (sl *slot) memberOut(m store.Member) memberOut {
 func (sl *slot) chatOut(c store.Chat) chatOut {
 	account := sl.accountName()
 	out := chatOut{ID: chatID(sl.network, account, c.ID), Account: accountID(sl.network, account), Chat: c, OwnChat: sl.sess != nil && sl.sess.IsOwnChat(c.ID)}
+	if cc, ok := sl.sess.(CreatedChats); ok && !out.OwnChat && WritesOf(sl.svc.networks[sl.network]) == WritesCreatedChats {
+		out.CreatedChat = cc.IsCreatedChat(c.ID)
+	}
 	out.MemberCount, _ = sl.st.MemberCount(c.ID)
 	out.MemberNames, _ = sl.st.MemberNames(c.ID, 4)
 	if c.Avatar != "" {
@@ -2067,9 +2073,11 @@ func (s *Service) messagesGet(params json.RawMessage) (any, error) {
 // guardChat is the one gate every write passes before anything is stored
 // or sent. A write may go to the signed-in account's own "message yourself"
 // Chat. On a Network whose code says WritesAnyChat (WhatsApp) it may also go
-// to any Chat the Session's CanWrite allows. Every other Network keeps the
-// own Chat only, with one exception that guardReaction holds. No flag,
-// setting or parameter opens it.
+// to any Chat the Session's CanWrite allows. On one whose code says
+// WritesCreatedChats (LinkedIn) it may also go to a Chat a chats.create on
+// the account gave, as the Session's IsCreatedChat says. Every other Chat
+// keeps the own Chat rule, with one exception that guardReaction holds. No
+// flag, setting or parameter opens it.
 func (s *Service) guardChat(sl *slot, chat string) error {
 	if chat == "" {
 		return protocol.Err(protocol.CodeNotOwnChat)
@@ -2077,8 +2085,13 @@ func (s *Service) guardChat(sl *slot, chat string) error {
 	if sl.sess.IsOwnChat(chat) {
 		return nil
 	}
-	if WritesOf(s.networks[sl.network]) == WritesAnyChat {
+	switch WritesOf(s.networks[sl.network]) {
+	case WritesAnyChat:
 		if cw, ok := sl.sess.(ChatWriter); ok && cw.CanWrite(chat) {
+			return nil
+		}
+	case WritesCreatedChats:
+		if cc, ok := sl.sess.(CreatedChats); ok && cc.IsCreatedChat(chat) {
 			return nil
 		}
 	}

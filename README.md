@@ -15,8 +15,9 @@ the Matrix side and no homeserver. LinkedIn
 each of the three the program has a full adapter. Once signed in, each
 connector connects, and the Chats and history it brings in are stored in the
 account's folder as WhatsApp's are. Instagram has the own Chat it defines
-below. LinkedIn and X have none: the one write each allows is a reaction, and
-its removal, on a message the account itself sent.
+below. LinkedIn and X have none. On X the one write allowed is a reaction, and
+its removal, on a message the account itself sent. LinkedIn allows that too,
+and writes in a one-to-one Chat its `chats.create` gave.
 
 ## Licence
 
@@ -32,8 +33,9 @@ runs it as a separate program and links none of its code.
 - Signs in to LinkedIn, Instagram and X through a window Companion opens on
   the site's own sign-in page, and never by password. X then asks for its
   Chat passcode. After sign-in each one connects and its Chats and history
-  are stored. On LinkedIn and X every write is refused but a reaction, and
-  its removal, on the account's own message.
+  are stored. On X every write is refused but a reaction, and its removal,
+  on the account's own message. LinkedIn also writes in a Chat its
+  `chats.create` gave.
 - On Instagram, an account's own Chat is the one-to-one Chat whose other
   member is another Instagram account signed in to this same program, such
   as the Owner's second account. It is nothing else: not a group, not a
@@ -63,12 +65,16 @@ runs it as a separate program and links none of its code.
   the account is in, one-to-one or group, and starts new ones
   (`contacts.check`, `chats.create`). This is the Owner's decision of
   2026-11-22.
+- On LinkedIn, starts a one-to-one Chat by profile ID (`chats.create`) and
+  sends, reacts, sends files and marks read in a Chat it gave. This is the
+  Owner's decision of 2026-11-24.
 - On Instagram, LinkedIn and X, sends, reacts, sends files and marks read
-  **only in the account's own "message yourself" Chat**. Every write passes
-  one gate, `guardChat` in `internal/core/service.go`, and no flag or setting
-  opens it. On LinkedIn and X, which have no such Chat, the one write let
-  through is a reaction, or its removal, on a message the account sent
-  itself (`guardReaction`).
+  **only in the account's own "message yourself" Chat**, apart from
+  LinkedIn's Chats above. Every write passes one gate, `guardChat` in
+  `internal/core/service.go`, and no flag or setting opens it. On LinkedIn
+  and X, which have no such Chat, the one other write let through is a
+  reaction, or its removal, on a message the account sent itself
+  (`guardReaction`).
 - Never sends the same request twice: each write carries a key, and
   `send.status` says whether a key never started, is done, is not done, or is
   unsure. Keys are kept per Network and account in `writes.db`, which signing
@@ -182,8 +188,10 @@ and `x` (`cookies`). `login.start` with a flow the list does not name gets
 `bad_request`.
 
 Each Network in `hello` also carries `writes`, which Chats its writes may
-reach: `any_chat` for `whatsapp`, and `own_chat_only` for `instagram`,
-`linkedin` and `x`. `contacts.check`, `chats.create` and `network.read` came after protocol 3
+reach: `any_chat` for `whatsapp`, `created_chats` for `linkedin`, and
+`own_chat_only` for `instagram` and `x`. A Chat `chats.list` and `chats.get`
+give carries `created_chat: true` when writes reach it as one a
+`chats.create` gave. `contacts.check`, `chats.create` and `network.read` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
 no difference but the `writes` value and the `methods` list.
@@ -654,7 +662,8 @@ birthdays page this way, not through a window with a sign-in of its own
 
 ### New Chats
 
-Only WhatsApp answers these. Instagram, LinkedIn and X answer `unsupported`.
+Only WhatsApp answers `contacts.check`, and only WhatsApp and LinkedIn answer
+`chats.create` (LinkedIn's is below). Instagram and X answer `unsupported`.
 
 `contacts.check` asks WhatsApp which phone numbers have an account, through
 whatsmeow's `IsOnWhatsApp`. It opens no Chat, stores nothing in the account's
@@ -741,6 +750,37 @@ give for it, and bridgev2 drops the message, which the Chat's first read
 fetches again once it exists. Each sync also stops at 200, so if more than
 200 conversations change while the program is off, the rest wait for their
 next activity.
+
+`chats.create` on LinkedIn starts the one-to-one Chat with one person, by
+their profile ID, through the connector's own start (`CreateChatWithGhost`),
+the Owner's decision of 2026-11-24.
+
+    request   {"method": "chats.create", "params": {"account": "linkedin:ACoAA...",
+               "key": "k-3", "members": ["ACoAA..."]}}
+    answer    {"method": "chats.create", "status": "done",
+               "result": {"chat": "linkedin##ACoAA...##urn:li:msg_conversation:(...)",
+                          "opening": {"message": "...", "deleted": true}}}
+
+- The one member is a profile ID in the connector's shape: `ACoAA` and 39
+  characters in all, letters, digits, `-` and `_`, and never the account's
+  own. A number, a `name`, two members or any other ID answers `bad_request`
+  before anything goes out. LinkedIn checks no numbers, so there is no
+  `contacts.check` and no hourly count.
+- It finds the conversation the account already has with them, or makes
+  one. LinkedIn makes a conversation only by sending into it, so the
+  connector then sends "New chat" as the account. The program waits up to 6
+  seconds for that message, deletes it for everyone as soon as it arrives,
+  and names it in `result.opening`: its `message` and `part`, and `deleted`,
+  false when the delete failed. They may have seen it, or may see that a
+  message was deleted. No `opening` means none arrived in time, as for a
+  conversation that was there before.
+- From the call on, a failure is `unsure`, never `not_done`, since the
+  connector may have sent.
+- The Chat it gives is recorded in the account's `messages.db` as one a
+  `chats.create` gave, and `send`, `react`, `unreact` and `markRead` reach
+  it after that, whether the conversation was new or not. Every other
+  LinkedIn Chat keeps the own-Chat rule. Signing out removes the record with
+  the folder, and a Chat the Network deletes loses it.
 
 No LinkedIn Chat is own. `react` and `unreact` work in any Chat on a message
 the account sent itself, and on nothing else. Whose message it is comes from

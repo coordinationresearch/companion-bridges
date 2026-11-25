@@ -426,7 +426,8 @@ func TestWhatsAppChatsCreate(t *testing.T) {
 	}
 }
 
-// Instagram, LinkedIn and X check no numbers and make no Chats.
+// Instagram, LinkedIn and X check no numbers, and X makes no Chats.
+// LinkedIn's chats.create is TestLinkedInChatsCreate's.
 func TestOnlyWhatsAppChecksAndCreates(t *testing.T) {
 	h := xSignedInWithChats(t)
 	if _, code := h.call("contacts.check", map[string]any{"account": xAccountID, "phones": []string{"+15555550102"}}); code != protocol.CodeUnsupported {
@@ -445,13 +446,13 @@ func TestOnlyWhatsAppChecksAndCreates(t *testing.T) {
 	}
 }
 
-// hello says what each Network lets out: WhatsApp any Chat, the others only
-// the own Chat as before.
+// hello says what each Network lets out: WhatsApp any Chat, LinkedIn the
+// Chats chats.create gave, the others only the own Chat as before.
 func TestHelloSaysWhatEachNetworkWrites(t *testing.T) {
 	for _, c := range []struct {
 		ad   Adapter
 		want string
-	}{{WhatsApp{}, "any_chat"}, {NewInstagram(), "own_chat_only"}, {LinkedIn{}, "own_chat_only"}, {X{}, "own_chat_only"}} {
+	}{{WhatsApp{}, "any_chat"}, {NewInstagram(), "own_chat_only"}, {LinkedIn{}, "created_chats"}, {X{}, "own_chat_only"}} {
 		n := &Network{Adapter: c.ad}
 		if got := core.WritesOf(n); got != c.want {
 			t.Errorf("%s writes %q, want %q", c.ad.Name(), got, c.want)

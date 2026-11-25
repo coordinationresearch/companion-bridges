@@ -105,12 +105,12 @@ const (
 
 // Step is one stage of a sign-in.
 type Step struct {
-	Type         string  `json:"type"`
-	StepID       string  `json:"step_id,omitempty"`
-	Instructions string  `json:"instructions,omitempty"`
-	QR           string  `json:"qr,omitempty"`
-	Code         string  `json:"code,omitempty"`
-	ExpiresAt    int64   `json:"expires_at,omitempty"`
+	Type         string `json:"type"`
+	StepID       string `json:"step_id,omitempty"`
+	Instructions string `json:"instructions,omitempty"`
+	QR           string `json:"qr,omitempty"`
+	Code         string `json:"code,omitempty"`
+	ExpiresAt    int64  `json:"expires_at,omitempty"`
 	// Fields are an input step's fields.
 	Fields []Field `json:"fields,omitempty"`
 	// Cookies is a cookies step's whole request of the sign-in window.
@@ -327,21 +327,46 @@ const (
 	// WritesAnyChat: any Chat the account is in that the Network has sent,
 	// and that is not a message request.
 	WritesAnyChat = "any_chat"
+	// WritesCreatedChats: the own Chat, and each Chat a chats.create on the
+	// account gave that is not a message request, with OwnMessages's one
+	// exception everywhere else (LinkedIn, decision 39 of 2026-11-24).
+	WritesCreatedChats = "created_chats"
 )
 
 // WriteScope is a Network that says which Chats its writes may reach. A
-// Network that is not one, or that says anything but WritesAnyChat, writes
-// to the own Chat only.
+// Network that is not one, or that says anything but WritesAnyChat or
+// WritesCreatedChats, writes to the own Chat only.
 type WriteScope interface {
 	Writes() string
 }
 
 // WritesOf is what hello says n's writes may reach.
 func WritesOf(n Network) string {
-	if ws, ok := n.(WriteScope); ok && ws.Writes() == WritesAnyChat {
-		return WritesAnyChat
+	if ws, ok := n.(WriteScope); ok {
+		switch w := ws.Writes(); w {
+		case WritesAnyChat, WritesCreatedChats:
+			return w
+		}
 	}
 	return WritesOwnChatOnly
+}
+
+// CreatedChats is a Session on a Network whose writes reach the Chats
+// chats.create gave. The gate asks it only when the Network says
+// WritesCreatedChats.
+type CreatedChats interface {
+	// IsCreatedChat reports whether a chats.create on the account gave chat,
+	// the store still holds it, and it is not a message request.
+	IsCreatedChat(chat string) bool
+}
+
+// MemberChecker is a Session that says which user IDs chats.create may take
+// on a Network whose writes reach the Chats it gave. Those Networks check no
+// phone numbers, so this is the only check on a member before the Network
+// is asked. A Session that is not one answers chats.create there with
+// unsupported.
+type MemberChecker interface {
+	ValidMember(user string) bool
 }
 
 // ChatWriter is a Session on a Network whose writes may reach any Chat.

@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	linkedin "go.mau.fi/mautrix-linkedin/pkg/connector"
@@ -20,7 +21,8 @@ import (
 // the bare profile ID from their URN, and the account's own is its login ID.
 //
 // LinkedIn has no Chat of the account with itself, so no Chat is own. The
-// one write the gate lets through is a reaction, or its removal, on a
+// gate lets writes into a one-to-one Chat chats.create gave (decision 39,
+// WritesCreatedChats), and elsewhere only a reaction, or its removal, on a
 // message the account sent itself (OwnMessageReactions).
 type LinkedIn struct{}
 
@@ -63,6 +65,33 @@ func (LinkedIn) IsOwnChat(*bridgev2.UserLogin, networkid.PortalID) bool { return
 
 // ReactsOnOwnMessages lets a reaction on the account's own message through.
 func (LinkedIn) ReactsOnOwnMessages() bool { return true }
+
+// WritesCreatedChats is the Owner's decision of 2026-11-24 (decision 39): on
+// LinkedIn the program may start a one-to-one Chat (chats.create) and send,
+// react and mark read in a Chat it gave. Every other LinkedIn Chat keeps the
+// own Chat rule.
+func (LinkedIn) WritesCreatedChats() bool { return true }
+
+// ValidMember takes a profile ID as the connector does (ValidateUserID):
+// "ACoAA" and 39 characters in all, and nothing but letters, digits, "-" and
+// "_", which the connector itself doesn't check.
+func (LinkedIn) ValidMember(user networkid.UserID) bool {
+	id := string(user)
+	if len(id) != 39 || !strings.HasPrefix(id, "ACoAA") {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// OpeningText is what the connector sends as the account to make a
+// conversation that did not exist: LinkedIn makes one only by sending into
+// it, and linkedingo's NewChat sends these words.
+func (LinkedIn) OpeningText() string { return "New chat" }
 
 // Self is the account's profile ID, which the connector uses as both its
 // login ID and the sender ID of its own messages.

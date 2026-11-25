@@ -81,15 +81,15 @@ func (s makerSess) CheckPhones(_ context.Context, phones []string) ([]Contact, e
 	return out, nil
 }
 
-func (s makerSess) CreateChat(_ context.Context, members []string, name string) (string, error) {
+func (s makerSess) CreateChat(_ context.Context, members []string, name string) (Created, error) {
 	s.m.mu.Lock()
 	defer s.m.mu.Unlock()
 	s.m.made++
 	if s.m.makeErr != nil {
-		return "", s.m.makeErr
+		return Created{}, s.m.makeErr
 	}
 	chat := "group-" + strconv.Itoa(s.m.made) + "@fake"
-	return chat, s.m.st.EnsureChat(chat, "", "group")
+	return Created{Chat: chat}, s.m.st.EnsureChat(chat, "", "group")
 }
 
 func anyChatHarness(t *testing.T, net anyChatNet) *harness {
@@ -113,6 +113,9 @@ func TestAnyChatNeedsTheNetworkAndTheSession(t *testing.T) {
 		{"network only", WritesAnyChat, false, false},
 		{"session only", WritesOwnChatOnly, true, false},
 		{"unknown value", "everything", true, false},
+		// created_chats asks IsCreatedChat, never CanWrite, and this Session
+		// records no Chat a create gave.
+		{"created chats", WritesCreatedChats, true, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -126,8 +129,8 @@ func TestAnyChatNeedsTheNetworkAndTheSession(t *testing.T) {
 			}
 			hello := h.ok("hello", nil)
 			want := WritesOwnChatOnly
-			if c.writes == WritesAnyChat {
-				want = WritesAnyChat
+			if c.writes == WritesAnyChat || c.writes == WritesCreatedChats {
+				want = c.writes
 			}
 			if got := hello["networks"].([]any)[0].(map[string]any)["writes"]; got != want {
 				t.Errorf("hello writes %v, want %s", got, want)
@@ -285,5 +288,18 @@ func TestChatsCreateKeyReusedForAnotherGroup(t *testing.T) {
 	}
 	if m.made != 1 {
 		t.Errorf("made %d groups", m.made)
+	}
+}
+
+// On a Network whose writes reach the Chats chats.create gave, a Session
+// that says nothing about members starts none.
+func TestCreatedChatsNeedsAMemberCheck(t *testing.T) {
+	m := &fakeMaker{}
+	h := anyChatHarness(t, anyChatNet{writes: WritesCreatedChats, maker: m})
+	if _, code := h.call("chats.create", map[string]any{"account": "fake:" + fakeAccount, "key": "k", "members": []string{"someone"}}); code != protocol.CodeUnsupported {
+		t.Fatalf("chats.create answered %q", code)
+	}
+	if m.made != 0 || m.asked != 0 {
+		t.Fatalf("the Network was asked: %d made, %d checked", m.made, m.asked)
 	}
 }

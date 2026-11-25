@@ -113,10 +113,35 @@ func writesAnyChat(ad Adapter) bool {
 	return ok && w.WritesAnyChat()
 }
 
+// CreatedChatWriter is an Adapter whose Network lets writes reach, besides
+// the own Chat, a one-to-one Chat chats.create gave (decision 39 of
+// 2026-11-24). LinkedIn is one.
+type CreatedChatWriter interface {
+	WritesCreatedChats() bool
+	// ValidMember reports whether chats.create may take user as its one
+	// member: a user ID in the Network's own shape.
+	ValidMember(user networkid.UserID) bool
+	// OpeningText is the text the connector sends as the account when it
+	// opens a conversation that did not exist, which the program deletes for
+	// everyone before anything else goes, or "" when it sends none.
+	OpeningText() string
+}
+
+func writesCreatedChats(ad Adapter) (CreatedChatWriter, bool) {
+	w, ok := ad.(CreatedChatWriter)
+	if !ok || !w.WritesCreatedChats() || writesAnyChat(ad) {
+		return nil, false
+	}
+	return w, true
+}
+
 // Writes implements core.WriteScope.
 func (n *Network) Writes() string {
 	if writesAnyChat(n.Adapter) {
 		return core.WritesAnyChat
+	}
+	if _, ok := writesCreatedChats(n.Adapter); ok {
+		return core.WritesCreatedChats
 	}
 	return core.WritesOwnChatOnly
 }
@@ -402,6 +427,37 @@ func (s *Session) CanWrite(chat string) bool {
 	}
 	key, ok := s.storedKey(chat)
 	return ok && s.anyChat(login, key) && !s.messageRequest(context.Background(), key)
+}
+
+// IsCreatedChat implements core.CreatedChats. On a Network whose Adapter
+// writes to the Chats chats.create gave, a write may go to a Chat the store
+// holds and records as one a chats.create gave (Store.MarkCreated), unless
+// bridgev2 holds it as a message request.
+func (s *Session) IsCreatedChat(chat string) bool {
+	login := s.login()
+	if login == nil || chat == "" {
+		return false
+	}
+	key, ok := s.storedKey(chat)
+	return ok && s.createdChat(login, key) && !s.messageRequest(context.Background(), key)
+}
+
+// createdChat is deliver's half of IsCreatedChat: the Adapter writes to the
+// Chats chats.create gave, an account is signed in, the store holds the
+// portal under the same key, and records it as one a chats.create gave.
+func (s *Session) createdChat(login *bridgev2.UserLogin, key networkid.PortalKey) bool {
+	if _, ok := writesCreatedChats(s.ad); !ok || login == nil || s.st == nil {
+		return false
+	}
+	stored, ok := s.storedKey(string(key.ID))
+	return ok && stored == key && s.st.IsCreated(string(key.ID))
+}
+
+// ValidMember implements core.MemberChecker: a user ID the Adapter takes,
+// never the account's own.
+func (s *Session) ValidMember(user string) bool {
+	w, ok := writesCreatedChats(s.ad)
+	return ok && user != "" && w.ValidMember(networkid.UserID(user)) && !s.isOwnUser(networkid.UserID(user))
 }
 
 // storedKey is the portal key of a Chat the store holds.
@@ -695,11 +751,12 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 // the gate in core: an event for any room but the account's own Chat is
 // refused here, whatever the caller checked. On a Network whose Adapter
 // writes to any Chat (WhatsApp), a room for a Chat the store holds is let
-// through too. The other exception is reactionOnOwnMessage's, on a Network
-// whose Adapter opts in. A room that is a message request is refused
-// whatever else holds.
+// through too, and on one whose Adapter writes to the Chats chats.create
+// gave (LinkedIn), a room for such a Chat. The other exception is
+// reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that is
+// a message request is refused whatever else holds.
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
-	if key, ok := portalKeyFor(evt.RoomID); !ok || s.messageRequest(ctx, key) || !(s.ad.IsOwnChat(login, key.ID) || s.anyChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt)) {
+	if key, ok := portalKeyFor(evt.RoomID); !ok || s.messageRequest(ctx, key) || !(s.ad.IsOwnChat(login, key.ID) || s.anyChat(login, key) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt)) {
 		return core.NotSent(errNotOwnChat)
 	}
 	res := s.br.QueueMatrixEvent(ctx, evt)
@@ -1056,40 +1113,59 @@ func (s *Session) CheckPhones(ctx context.Context, phones []string) ([]core.Cont
 }
 
 // CreatesChats implements core.ChatCreator: only a Network whose writes
-// reach any Chat starts new ones.
-func (s *Session) CreatesChats() bool { return writesAnyChat(s.ad) }
+// reach any Chat, or the Chats chats.create gave, starts new ones.
+func (s *Session) CreatesChats() bool {
+	_, created := writesCreatedChats(s.ad)
+	return writesAnyChat(s.ad) || created
+}
 
 // CreateChat implements core.ChatCreator through the connector's own calls
 // for a new Chat, as bridgev2's provisioning makes one: CreateChatWithGhost
 // for the one-to-one Chat, which sends nothing anyone sees, and CreateGroup
 // for a group. The portal gets its room, which puts the Chat in the store.
-func (s *Session) CreateChat(ctx context.Context, members []string, name string) (string, error) {
-	if !writesAnyChat(s.ad) {
-		return "", core.NotSent(errNotOwnChat)
+//
+// On a Network whose writes reach the Chats chats.create gave (LinkedIn) it
+// makes only the one-to-one Chat. The connector there may send a message as
+// the account to open the conversation, so every failure from the call on is
+// unsure. Once the store holds the Chat it is recorded as one chats.create
+// gave, and the connector's opening message is deleted for everyone
+// (clearOpening).
+func (s *Session) CreateChat(ctx context.Context, members []string, name string) (core.Created, error) {
+	created, onCreated := writesCreatedChats(s.ad)
+	if !writesAnyChat(s.ad) && !onCreated {
+		return core.Created{}, core.NotSent(errNotOwnChat)
+	}
+	group := name != "" || len(members) != 1
+	if onCreated && group {
+		return core.Created{}, core.NotSent(errors.New("the program makes no group on this Network"))
 	}
 	login, err := s.ready()
 	if err != nil {
-		return "", err
+		return core.Created{}, err
 	}
+	began := time.Now()
 	var resp *bridgev2.CreateChatResponse
-	group := name != "" || len(members) != 1
 	if !group {
 		api, ok := login.Client.(bridgev2.GhostDMCreatingNetworkAPI)
 		if !ok {
-			return "", core.NotSent(errors.New("the connector starts no one-to-one Chat"))
+			return core.Created{}, core.NotSent(errors.New("the connector starts no one-to-one Chat"))
 		}
 		ghost, err := s.br.GetGhostByID(ctx, networkid.UserID(members[0]))
 		if err != nil || ghost == nil {
-			return "", core.NotSent(errors.New("no ghost for the member"))
+			return core.Created{}, core.NotSent(errors.New("no ghost for the member"))
 		}
 		resp, err = api.CreateChatWithGhost(ctx, ghost)
 		if err != nil {
-			return "", core.NotSent(err)
+			if onCreated {
+				// The connector may have sent its opening message first.
+				return core.Created{}, err
+			}
+			return core.Created{}, core.NotSent(err)
 		}
 	} else {
 		api, ok := login.Client.(bridgev2.GroupCreatingNetworkAPI)
 		if !ok {
-			return "", core.NotSent(errors.New("the connector makes no group"))
+			return core.Created{}, core.NotSent(errors.New("the connector makes no group"))
 		}
 		ids := make([]networkid.UserID, len(members))
 		for i, m := range members {
@@ -1098,32 +1174,98 @@ func (s *Session) CreateChat(ctx context.Context, members []string, name string)
 		resp, err = api.CreateGroup(ctx, &bridgev2.GroupCreateParams{Name: &event.RoomNameEventContent{Name: name}, Participants: ids})
 		if err != nil {
 			// The Network may have made the group before it failed.
-			return "", err
+			return core.Created{}, err
 		}
 	}
-	// Past a group's making, a failure leaves a group that exists, so it is unsure.
-	fail := func(err error) error {
-		if group {
-			return err
+	// Past a group's making, a failure leaves a group that exists, so it is
+	// unsure, and so is any failure where the connector may have sent its
+	// opening message.
+	fail := func(err error) (core.Created, error) {
+		if group || onCreated {
+			return core.Created{}, err
 		}
-		return core.NotSent(err)
+		return core.Created{}, core.NotSent(err)
 	}
 	if resp == nil {
-		return "", fail(errors.New("the connector answered nothing"))
+		return fail(errors.New("the connector answered nothing"))
 	}
 	portal := resp.Portal
 	if portal == nil {
 		if portal, err = s.br.GetPortalByKey(ctx, resp.PortalKey); err != nil || portal == nil {
-			return "", fail(errors.New("no portal for the new Chat"))
+			return fail(errors.New("no portal for the new Chat"))
 		}
 	}
 	if portal.MXID == "" {
 		if err := portal.CreateMatrixRoom(ctx, login, resp.PortalInfo); err != nil {
-			return "", fail(err)
+			return fail(err)
 		}
 	}
-	if c, err := s.st.GetChat(string(portal.ID)); err != nil || c == nil {
-		return "", fail(errors.New("the new Chat was not stored"))
+	chat := string(portal.ID)
+	if c, err := s.st.GetChat(chat); err != nil || c == nil {
+		return fail(errors.New("the new Chat was not stored"))
 	}
-	return string(portal.ID), nil
+	out := core.Created{Chat: chat}
+	if onCreated {
+		if err := s.st.MarkCreated(chat, began.UnixMilli()); err != nil {
+			return fail(err)
+		}
+		out.Opening = s.clearOpening(ctx, login, portal, created.OpeningText(), began)
+	}
+	return out, nil
+}
+
+// How long clearOpening waits for the connector's opening message to reach
+// the store, and how often it looks. LinkedIn stamps the message with its own
+// clock, so one from up to openingSkew before the create counts as this one.
+var (
+	openingWait  = 6 * time.Second
+	openingPoll  = 200 * time.Millisecond
+	openingSkew  = time.Minute
+	openingFetch = 20
+)
+
+// clearOpening finds the message the connector sent as the account to open a
+// Chat that did not exist, text exactly, sent since began, and deletes it for
+// everyone through the connector, as bridgev2 hands over a redaction. It
+// answers nil when none reached the store in openingWait: the conversation
+// was there before, or the message came late. Only the newest message that
+// matches is deleted, and only in a Chat this create gave.
+func (s *Session) clearOpening(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, text string, began time.Time) *core.Opening {
+	if text == "" {
+		return nil
+	}
+	since := began.Add(-openingSkew).UnixMilli()
+	find := func() *store.Message {
+		msgs, err := s.st.Page(string(portal.ID), nil, openingFetch)
+		if err != nil {
+			return nil
+		}
+		for i := range msgs {
+			m := msgs[i]
+			if m.FromMe && !m.Gone && m.Text == text && m.TS >= since {
+				return &m
+			}
+		}
+		return nil
+	}
+	deadline := time.Now().Add(openingWait)
+	m := find()
+	for m == nil && time.Now().Before(deadline) {
+		time.Sleep(openingPoll)
+		m = find()
+	}
+	if m == nil {
+		return nil
+	}
+	opening := &core.Opening{ID: m.ID, Part: m.Part}
+	if m.Ref == "" {
+		return opening
+	}
+	evt := &event.Event{
+		Type: event.EventRedaction, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
+		Timestamp: time.Now().UnixMilli(), Redacts: id.EventID(m.Ref),
+		Content: event.Content{Parsed: &event.RedactionEventContent{Redacts: id.EventID(m.Ref)}},
+	}
+	opening.Deleted = s.deliver(ctx, login, evt) == nil
+	return opening
 }

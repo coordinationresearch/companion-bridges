@@ -68,7 +68,25 @@ type ChatCreator interface {
 	// otherwise it is a new group named name. It returns the Network's ID of
 	// the Chat, which the store holds by then, so a write can follow. An
 	// error that is not NotSent leaves the outcome unsure.
-	CreateChat(ctx context.Context, members []string, name string) (string, error)
+	CreateChat(ctx context.Context, members []string, name string) (Created, error)
+}
+
+// Created is the Chat a CreateChat made or found.
+type Created struct {
+	// Chat is the Network's ID of the Chat.
+	Chat string
+	// Opening is the message the connector sent as the account to open the
+	// Chat, on a Network that makes a conversation only by sending into it
+	// (LinkedIn's "New chat"), or nil when none showed.
+	Opening *Opening
+}
+
+// Opening is the connector's own message that opened a new Chat.
+type Opening struct {
+	ID, Part string
+	// Deleted is true when the program deleted it for everyone, and false
+	// when it could not, so the message is still there.
+	Deleted bool
 }
 
 // IsE164 reports whether s is a phone number in E.164: "+" and 7 to 15
@@ -323,8 +341,12 @@ func createRequest(members []string, name *string) string {
 }
 
 // chatsCreate makes or finds the one-to-one Chat with one member, or makes a
-// new group with a name, under a write key. Each member is a user ID a
-// contacts.check answered, or a number in E.164 that a check answers now.
+// new group with a name, under a write key. On a Network whose writes reach
+// any Chat (WhatsApp), each member is a user ID a contacts.check answered, or
+// a number in E.164 that a check answers now. On one whose writes reach the
+// Chats chats.create gave (LinkedIn), it is the one-to-one Chat alone, with
+// one user ID the Session's ValidMember takes, and the answer names the
+// connector's opening message when one showed.
 func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		Account, Key string
@@ -371,8 +393,28 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
 	creator, ok := sl.sess.(ChatCreator)
-	checker, ok2 := sl.sess.(ContactChecker)
-	if !ok || !ok2 || !creator.CreatesChats() || !checker.ChecksPhones() || WritesOf(s.networks[sl.network]) != WritesAnyChat {
+	if !ok || !creator.CreatesChats() {
+		return nil, protocol.Err(protocol.CodeUnsupported)
+	}
+	var checker ContactChecker
+	switch WritesOf(s.networks[sl.network]) {
+	case WritesAnyChat:
+		c, ok := sl.sess.(ContactChecker)
+		if !ok || !c.ChecksPhones() {
+			return nil, protocol.Err(protocol.CodeUnsupported)
+		}
+		checker = c
+	case WritesCreatedChats:
+		// One person by their user ID: such a Network checks no numbers, and
+		// the program makes no group on it.
+		mc, ok := sl.sess.(MemberChecker)
+		if !ok {
+			return nil, protocol.Err(protocol.CodeUnsupported)
+		}
+		if p.Name != nil || len(phones) > 0 || !mc.ValidMember(members[0]) {
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+	default:
 		return nil, protocol.Err(protocol.CodeUnsupported)
 	}
 	// A key seen before answers what it did, and checks and makes nothing,
@@ -392,12 +434,12 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 	// A user ID no check answered is refused before any number goes out.
 	id := accountID(sl.network, account)
 	for _, m := range members {
-		if !IsE164(m) && !s.checks.checked(id, m) {
+		if checker != nil && !IsE164(m) && !s.checks.checked(id, m) {
 			return nil, protocol.Err(protocol.CodeBadRequest)
 		}
 	}
 	answers := map[string]Contact{}
-	if len(phones) > 0 {
+	if len(phones) > 0 && checker != nil {
 		got, err := s.check(ctx, sl, checker, phones)
 		if err != nil {
 			return nil, err
@@ -432,10 +474,17 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 	}
 	// The making must not die with the request: once the Network has the
 	// group, its outcome has to be stored.
-	chat, runErr := creator.CreateChat(context.WithoutCancel(ctx), users, name)
+	made, runErr := creator.CreateChat(context.WithoutCancel(ctx), users, name)
 	switch {
 	case runErr == nil:
-		result := map[string]any{"chat": chatID(sl.network, account, chat)}
+		result := map[string]any{"chat": chatID(sl.network, account, made.Chat)}
+		if o := made.Opening; o != nil {
+			opening := map[string]any{"message": o.ID, "deleted": o.Deleted}
+			if o.Part != "" {
+				opening["part"] = o.Part
+			}
+			result["opening"] = opening
+		}
 		if err := s.writes.Finish(sl.network, account, p.Key, store.WriteDone, result); err != nil {
 			return nil, err
 		}

@@ -240,6 +240,13 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// created_chats holds the Chats a chats.create on the account gave
+	// (MarkCreated). It is made here and not in a migration step for the same
+	// reason: an earlier head opens the folder and never reads the table.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS created_chats (chat TEXT PRIMARY KEY, ts INTEGER NOT NULL)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db}, nil
 }
 
@@ -315,12 +322,32 @@ func (s *Store) DeleteChat(id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM chats WHERE id = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`} {
+	for _, q := range []string{`DELETE FROM chats WHERE id = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`, `DELETE FROM created_chats WHERE chat = ?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// MarkCreated records that a chats.create on the account gave chat. Only
+// the Session's CreateChat calls it, once the Network has made or found the
+// Chat and the store holds it. Signing out removes the folder and the
+// record with it, and DeleteChat, when the Network deletes the Chat, removes
+// the record.
+func (s *Store) MarkCreated(chat string, ts int64) error {
+	_, err := s.db.Exec(`INSERT INTO created_chats (chat, ts) VALUES (?, ?) ON CONFLICT (chat) DO NOTHING`, chat, ts)
+	return err
+}
+
+// IsCreated reports whether a chats.create on the account gave chat. A
+// failed read answers false.
+func (s *Store) IsCreated(chat string) bool {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM created_chats WHERE chat = ?`, chat).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
 }
 
 const chatCols = `id, receiver, name, kind, unread, last_ts, muted_until, tag, avatar, read_id, read_ts`
