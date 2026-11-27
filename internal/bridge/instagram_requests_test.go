@@ -1,13 +1,16 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
 	"maunium.net/go/mautrix/bridgev2/networkid"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 )
 
 // An Instagram Chat bridgev2 holds as a message request is shut: no write
@@ -68,5 +71,63 @@ func TestInstagramStoredChatWithNoPortalIsShut(t *testing.T) {
 	}
 	if len(f.written()) != 0 {
 		t.Errorf("a Chat bridgev2 holds no portal for reached the Network: %v", f.written())
+	}
+}
+
+// Through the public API after a restart: chats.get says writable false for
+// a Chat the store holds with no portal and true for one the Network sent,
+// and a send to the first is refused before it reaches the Network.
+func TestInstagramChatWithNoPortalReadsShutThroughTheAPI(t *testing.T) {
+	ctx := context.Background()
+	data := t.TempDir()
+	f := newIGFake()
+	ad := igAdapter{Instagram: NewInstagram(), f: f}
+	sess, st := openIG(t, ad, filepath.Join(data, "instagram", igMain), igMain)
+	addChat(t, sess, igPerson)
+	if err := st.EnsureChat(igPerson2, string(sess.login().ID), ""); err != nil {
+		t.Fatal(err)
+	}
+	sess.Close()
+	st.Close()
+
+	svc, err := core.New(data, core.Build{}, protocol.NewWriter(&bytes.Buffer{}), nil, &Network{Adapter: ad})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	call := func(method string, params map[string]any) (map[string]any, string) {
+		t.Helper()
+		raw, _ := json.Marshal(params)
+		res, err := svc.Handle(ctx, method, raw)
+		if err != nil {
+			return nil, protocol.CodeOf(err)
+		}
+		b, _ := json.Marshal(res)
+		out := map[string]any{}
+		json.Unmarshal(b, &out)
+		return out, ""
+	}
+	writable := func(chat string) any {
+		t.Helper()
+		got, code := call("chats.get", map[string]any{"chat": "instagram##" + igMain + "##" + chat})
+		if code != "" {
+			t.Fatalf("chats.get %s: %s", chat, code)
+		}
+		return got["chat"].(map[string]any)["writable"]
+	}
+	if w := writable(igPerson); w != true {
+		t.Errorf("a Chat the Network sent reads writable %v", w)
+	}
+	if w := writable(igPerson2); w != false {
+		t.Errorf("a Chat with no portal reads writable %v", w)
+	}
+	if _, code := call("send", map[string]any{"chat": "instagram##" + igMain + "##" + igPerson2, "key": "k-noportal", "text": "fixture text"}); code == "" {
+		t.Error("a send to a Chat with no portal was taken")
+	}
+	if got := f.written(); len(got) != 0 {
+		t.Errorf("reached the Network: %v", got)
 	}
 }

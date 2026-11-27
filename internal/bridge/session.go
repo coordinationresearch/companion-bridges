@@ -465,17 +465,18 @@ func (s *Session) IsOwnChat(chat string) bool {
 
 // CanWrite implements core.ChatWriter. On a Network whose Adapter writes to
 // any Chat, a write may go to a Chat the store holds, which only the Network
-// can have sent, and bridgev2 holds a portal for, unless that portal is a
-// message request. A Chat with no portal, such as one a kept history joined
-// into this sign-in that the Network hasn't sent again, is shut: nothing
-// says whether it is a request.
+// can have sent, unless bridgev2 holds it as a message request. On a Network
+// that writes to the Chats it sent (Instagram), bridgev2 must also hold a
+// portal: a Chat with none, such as one a kept history joined into this
+// sign-in that the Network hasn't sent again, is shut, since nothing says
+// whether it is a request.
 func (s *Session) CanWrite(chat string) bool {
 	login := s.login()
 	if login == nil || chat == "" {
 		return false
 	}
 	key, ok := s.storedKey(chat)
-	return ok && s.anyChat(login, key) && s.heldPortal(context.Background(), key) && !s.messageRequest(context.Background(), key)
+	return ok && s.anyChat(login, key) && (!writesExistingChats(s.ad) || s.heldPortal(context.Background(), key)) && !s.messageRequest(context.Background(), key)
 }
 
 // heldPortal reports whether bridgev2 already holds a portal keyed key.
@@ -788,10 +789,13 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 		// Network first, which also settles whether it is keyed per account.
 		return nil, errors.New("the Network has not sent this Chat")
 	}
-	// Only the own Chat gets a portal made here. Any other Chat needs the one
-	// bridgev2 made when the Network sent it: a new portal would read as no
-	// message request whatever the Network holds.
-	if !s.ad.IsOwnChat(login, key.ID) && !s.heldPortal(ctx, key) {
+	// On a Network that writes to the Chats it sent (Instagram), where message
+	// requests are common, only the own Chat gets a portal made here. Any other
+	// Chat needs the one bridgev2 made when the Network sent it: a new portal
+	// would read as no message request whatever the Network holds, and would
+	// open writes to it. WhatsApp, which has no requests, still makes one, so
+	// its older history loads for a Chat a kept history joined.
+	if writesExistingChats(s.ad) && !s.ad.IsOwnChat(login, key.ID) && !s.heldPortal(ctx, key) {
 		return nil, errors.New("the Network has not sent this Chat to this sign-in")
 	}
 	portal, err := s.br.GetPortalByKey(ctx, key)
