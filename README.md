@@ -10,14 +10,16 @@ WhatsApp is the first Network. The program runs
 [mautrix-go](https://github.com/mautrix/go)'s `bridgev2`, with a stand-in for
 the Matrix side and no homeserver. LinkedIn
 ([mautrix-linkedin](https://github.com/mautrix/linkedin)), Instagram
-([mautrix-meta](https://github.com/mautrix/meta)'s Instagram connector) and X
-([mautrix-twitter](https://github.com/mautrix/twitter)) run the same way. For
-each of the three the program has a full adapter. Once signed in, each
+([mautrix-meta](https://github.com/mautrix/meta)'s Instagram connector), X
+([mautrix-twitter](https://github.com/mautrix/twitter)) and Slack
+([mautrix-slack](https://github.com/mautrix/slack)) run the same way. For
+each of the four the program has a full adapter. Once signed in, each
 connector connects, and the Chats and history it brings in are stored in the
 account's folder as WhatsApp's are. Instagram has the own Chat it defines
 below. LinkedIn and X have none. On X the one write allowed is a reaction, and
 its removal, on a message the account itself sent. LinkedIn allows that too,
-and writes in a one-to-one Chat its `chats.create` gave.
+and writes in a one-to-one Chat its `chats.create` gave. On Slack the own Chat
+is the DM with yourself (see Slack below).
 
 ## Licence
 
@@ -25,6 +27,11 @@ AGPL-3.0, because the connectors it links are AGPL-3.0. The source is public so
 that anyone who gets the program can get its source: `companion-bridges --source`
 prints this repository's URL and the commit the binary was built from. Companion
 runs it as a separate program and links none of its code.
+
+mautrix-slack is AGPL-3.0, with the exceptions in its `LICENSE.exceptions`,
+which name Beeper and Element and grant this program nothing. It links
+`github.com/slack-go/slack`, which `go.mod` replaces with Beeper's fork
+`github.com/beeper/slackgo` (BSD-2-Clause, `LICENSE` at its root).
 
 ## What this version does and does not do
 
@@ -36,6 +43,11 @@ runs it as a separate program and links none of its code.
   are stored. On X every write is refused but a reaction, and its removal,
   on the account's own message. LinkedIn also writes in a Chat its
   `chats.create` gave.
+- Signs in to Slack through the same window on slack.com's own sign-in page,
+  which reads the session's `xoxc-` token and its `d` cookie. One sign-in is
+  one workspace. It brings in every DM, group DM and channel the account is
+  in, with history, paced under Slack's limits (decisions 44 and 18 of
+  2026-11-26; see Slack below).
 - On Instagram, an account's own Chat is the one-to-one Chat whose other
   member is another Instagram account signed in to this same program, such
   as the Owner's second account. It is nothing else: not a group, not a
@@ -68,7 +80,7 @@ runs it as a separate program and links none of its code.
 - On LinkedIn, starts a one-to-one Chat by profile ID (`chats.create`) and
   sends, reacts, sends files and marks read in a Chat it gave. This is the
   Owner's decision of 2026-11-24.
-- On Instagram, LinkedIn and X, sends, reacts, sends files and marks read
+- On Instagram, LinkedIn, X and Slack, sends, reacts, sends files and marks read
   **only in the account's own "message yourself" Chat**, apart from
   LinkedIn's Chats above. Every write passes one gate, `guardChat` in
   `internal/core/service.go`, and no flag or setting opens it. On LinkedIn
@@ -183,13 +195,13 @@ Each line is one JSON object.
                "account": "whatsapp:15555550100", "at": 1700000000000, "data": {...}}
 
 `hello` reports `protocol: 3`, and lists each Network with its sign-in flows:
-`whatsapp` (`qr`, `phone`), `instagram` (`instagram`), `linkedin` (`cookies`)
-and `x` (`cookies`). `login.start` with a flow the list does not name gets
+`whatsapp` (`qr`, `phone`), `instagram` (`instagram`), `linkedin` (`cookies`),
+`x` (`cookies`) and `slack` (`token`). `login.start` with a flow the list does not name gets
 `bad_request`.
 
 Each Network in `hello` also carries `writes`, which Chats its writes may
 reach: `any_chat` for `whatsapp`, `created_chats` for `linkedin`, and
-`own_chat_only` for `instagram` and `x`. A Chat `chats.list` and `chats.get`
+`own_chat_only` for `instagram`, `x` and `slack`. A Chat `chats.list` and `chats.get`
 give carries `created_chat: true` when writes reach it as one a
 `chats.create` gave. `contacts.check`, `chats.create` and `network.read` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
@@ -330,6 +342,8 @@ optional additions to protocol 3, and an older binary leaves them out:
   `mime` and `size`, as a Chat's avatar does; an `avatar` the account no
   longer has answers `no_file`. The Network's own link never leaves the
   program.
+- `team_name`, on Slack only, is the name of the workspace the account
+  belongs to.
 
 The profile is what the connector last saved on its login in `bridge.db`.
 
@@ -522,6 +536,13 @@ These fields are all optional additions to protocol 2.
   Chat. `member`: a one-to-one Chat with no name of its own, named after its
   other member's display name. `none`: nothing names the Chat, and `name` is
   empty. The program never makes a name from an ID.
+- `channel: true`, on Slack only, marks a public or private channel. A
+  channel's `kind` is `group`. A group DM is `kind: "group"` without it, and
+  a DM is `kind: "dm"`. A channel that becomes a group DM, or back, sends
+  `chat.changed` with the reason `kind`.
+- `unread_mentions`, on Slack only and on every Slack Chat, counts the Chat's
+  unread messages that mention the account (`mentions_me` below), 0 when
+  none does.
 
 Members are stored only for a Chat the program holds. A member change, a
 new Chat name or a new picture the Network reports for a Chat that was deleted, or never made,
@@ -561,6 +582,12 @@ the start of a poll, and its text is the connector's rendering of the question
 and the options. A vote in a poll is not a message: it makes no row, no event
 and no unread count. `unsupported` is a message the program cannot read. It has
 a sender and a time and no text, so the Chat shows that something arrived.
+
+On Slack a message from someone else carries `mentions_me: true` when it tags
+the account's user, a user group the account is in, or `@here`, `@channel` or
+`@everyone`. It is set when the message is stored and kept on every part of
+it. An edit that adds or removes a mention doesn't change it. On every other
+Network it is absent.
 
 ### Writes
 
@@ -858,6 +885,56 @@ stored as for WhatsApp.
 `messages.page` answers `start: true` once the Chat's history task is done,
 which the connector marks when LinkedIn answers a request for older messages
 with none.
+
+### Slack
+
+One sign-in is one workspace, so two workspaces are two accounts. The IDs
+keep Slack's own upper case:
+
+- account: `slack:<TEAM>-<USER>`, such as `slack:T0INVENTED-U0INVENTED`
+- Chat: `slack##<TEAM>-<USER>##<TEAM>-<CHANNEL>`, such as
+  `slack##T0INVENTED-U0INVENTED##T0INVENTED-C0INVENTED` for a channel and
+  `...##T0INVENTED-D0INVENTED` for a DM. A channel's ID starts with `C`, a DM's
+  with `D`, and a group DM's or older private channel's with `G`; `channel`
+  and `kind` say which it is, not the letter.
+- a person, as `sender` and a member's `id`: `<team>-<user>` in lower case,
+  such as `t0invented-u0invented` for the account itself. Every Handle is a
+  `network_id`.
+
+The sign-in is the `token` flow, one cookies step on `https://slack.com/signin`.
+Its two fields are `auth_token`, the `xoxc-` token, read by the step's script
+(the `special` source `fi.mau.slack.auth_token`) or from the `token` field of
+a request to the workspace's API, and `cookie_token`, the `d` cookie on
+`slack.com`. Submitting them makes the connector's first request to Slack. A
+refused token or cookie answers `cookies_rejected`, Slack's rate limit
+`rate_limited`, and a deactivated account or workspace `account_suspended`.
+
+The connector syncs every DM, group DM and channel the account is in,
+archived channels among them, unmuted, with `dm_only` off. It lists them
+with `users.conversations`, 200 a page, rather than the example's boot
+answer, which holds only the DMs open in Slack's sidebar. Each new Chat's newest 50
+messages come in as it is made, each thread's first 50 replies with them, and
+the rest of its history follows in the background queue, one page per Chat
+at a time. Slack allows about 50 history calls a minute per workspace
+(`conversations.history` and `conversations.replies`, its Tier 3). The
+program spaces those calls 1.5 seconds apart on each Slack host, about 40 a
+minute, and the connector waits out a 429 for its `Retry-After`, up to five
+times per call. Every other call to Slack passes unpaced. A first sign-in to
+a big workspace therefore takes a while: 300 Chats with no threads take
+about 8 minutes before their newest messages are all in.
+
+The workspace's own space is no Chat. A thread reply is stored as a message
+of its Chat whose `reply_to` is the thread's first message.
+
+Slack ends a session with `invalid_auth`, `not_authed`, `token_revoked` or
+`token_expired`, or its socket's invalid-auth event. Each reads as
+`signed_out_by_network`, as do a deactivated account, a disabled workspace
+and removal from the workspace.
+
+The own Chat is the DM with yourself, Slack's "message yourself". Every other
+write is refused with `not_own_chat`. The connector makes that DM's Chat only
+once Slack has a message in it, so a workspace where the account never wrote
+to itself has no own Chat until it does.
 
 ## Build and test
 
