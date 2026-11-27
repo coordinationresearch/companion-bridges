@@ -29,8 +29,8 @@ import (
 //
 // The program brings in every DM, group DM and channel the account is in
 // (decision 44 of 2026-11-26): the connector's full sync with dm_only off.
-// The own Chat is the DM with yourself, which every account has, and every
-// other write stays refused.
+// The own Chat is the DM with yourself, once Slack has sent it (OwnChats),
+// and every other write stays refused.
 type Slack struct{}
 
 func (Slack) Name() string { return "slack" }
