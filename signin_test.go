@@ -66,11 +66,11 @@ var fixtureCookies = &bridgev2.LoginCookiesParams{
 }
 
 var fixturePasscode = bridgev2.LoginInputDataField{
-	Type:           bridgev2.LoginInputFieldType2FACode,
-	ID:             "pin",
-	Name:           l10n.Unlocalized("Passcode"),
-	Description:    l10n.Unlocalized("Four digits. Too many wrong tries lock the fixture."),
-	Placeholder:    l10n.Unlocalized("0000"),
+	Type:        bridgev2.LoginInputFieldType2FACode,
+	ID:          "pin",
+	Name:        l10n.Unlocalized("Passcode"),
+	Description: l10n.Unlocalized("Four digits. Too many wrong tries lock the fixture."),
+	Placeholder: l10n.Unlocalized("0000"),
 	// The program drops a default, so TestInputStepRoundTrips sees none.
 	DefaultValue:   "fixture-default-555",
 	Pattern:        `^\d{4}$`,
@@ -104,7 +104,7 @@ func (c *signinConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities
 	return &bridgev2.NetworkGeneralCapabilities{}
 }
 func (c *signinConnector) GetConfig() (string, any, configupgrade.Upgrader) { return "", nil, nil }
-func (c *signinConnector) GetBridgeInfoVersion() (info, capabilities int) { return 1, 1 }
+func (c *signinConnector) GetBridgeInfoVersion() (info, capabilities int)   { return 1, 1 }
 func (c *signinConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
 	login.Client = signinClient{}
 	return nil
@@ -197,7 +197,7 @@ func (signinAdapter) Name() string { return "fixture" }
 func (a signinAdapter) Flows() []core.Flow {
 	return []core.Flow{{ID: "cookies", Name: "Fixture site"}}
 }
-func (a signinAdapter) Connector() (bridgev2.NetworkConnector, error) { return a.conn, nil }
+func (a signinAdapter) Connector() (bridgev2.NetworkConnector, error)   { return a.conn, nil }
 func (signinAdapter) OwnChats(*bridgev2.UserLogin) []networkid.PortalID { return nil }
 func (signinAdapter) IsOwnChat(*bridgev2.UserLogin, networkid.PortalID) bool {
 	return false
@@ -209,7 +209,7 @@ func (signinAdapter) Handle(user networkid.UserID) core.Handle {
 func (signinAdapter) HistoryComplete(context.Context, *bridgev2.UserLogin, networkid.PortalID) bool {
 	return false
 }
-func (signinAdapter) CodeLifetime(int) time.Duration            { return 0 }
+func (signinAdapter) CodeLifetime(int) time.Duration               { return 0 }
 func (signinAdapter) Watch(*bridgev2.UserLogin, func(percent int)) {}
 
 // signinRun is one Service over the fixture, with every place a value could
@@ -571,7 +571,7 @@ type fixtureSignIn struct {
 	conn *signinConnector
 }
 
-func (a fixtureSignIn) Flows() []core.Flow                             { return signinAdapter{}.Flows() }
+func (a fixtureSignIn) Flows() []core.Flow                            { return signinAdapter{}.Flows() }
 func (a fixtureSignIn) Connector() (bridgev2.NetworkConnector, error) { return a.conn, nil }
 
 // After a sign-in completes, LinkedIn, Instagram and X still refuse every
