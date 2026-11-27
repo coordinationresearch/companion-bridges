@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/simplevent"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
@@ -126,6 +129,38 @@ func TestInstagramChatWithNoPortalReadsShutThroughTheAPI(t *testing.T) {
 	}
 	if _, code := call("send", map[string]any{"chat": "instagram##" + igMain + "##" + igPerson2, "key": "k-noportal", "text": "fixture text"}); code == "" {
 		t.Error("a send to a Chat with no portal was taken")
+	}
+	if got := f.written(); len(got) != 0 {
+		t.Errorf("reached the Network: %v", got)
+	}
+}
+
+// A typing notice from a Chat with no portal leaves a bare portal row, with
+// no room and no message request flag. That row doesn't open writes (second
+// review of agent#6815).
+func TestInstagramBarePortalFromTypingStaysShut(t *testing.T) {
+	ctx := context.Background()
+	f := newIGFake()
+	ad := igAdapter{Instagram: NewInstagram(), f: f}
+	main, _ := openIG(t, ad, filepath.Join(t.TempDir(), igMain), igMain)
+	defer main.Close()
+	login := main.login()
+	if err := main.st.EnsureChat(igPerson2, string(login.ID), ""); err != nil {
+		t.Fatal(err)
+	}
+	key := networkid.PortalKey{ID: networkid.PortalID(igPerson2), Receiver: login.ID}
+	main.br.QueueRemoteEvent(login, &simplevent.Typing{
+		EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventTyping, PortalKey: key, Timestamp: time.Now()},
+		Timeout:   time.Second,
+	})
+	if p, _ := main.br.GetExistingPortalByKey(ctx, key); p == nil || p.MXID != "" {
+		t.Fatalf("fixture: want a bare portal row, got %+v", p)
+	}
+	if main.CanWrite(igPerson2) {
+		t.Error("CanWrite true after only a typing notice")
+	}
+	if _, err := main.Send(ctx, igPerson2, core.Outgoing{Text: "fixture text"}); !core.IsNotSent(err) {
+		t.Errorf("send after only a typing notice: %v", err)
 	}
 	if got := f.written(); len(got) != 0 {
 		t.Errorf("reached the Network: %v", got)

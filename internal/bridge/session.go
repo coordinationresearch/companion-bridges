@@ -479,13 +479,17 @@ func (s *Session) CanWrite(chat string) bool {
 	return ok && s.anyChat(login, key) && (!writesExistingChats(s.ad) || s.heldPortal(context.Background(), key)) && !s.messageRequest(context.Background(), key)
 }
 
-// heldPortal reports whether bridgev2 already holds a portal keyed key.
+// heldPortal reports whether bridgev2 holds a portal keyed key with a room,
+// which it makes when the Network sends the Chat with its info, message
+// request flag included. Any remote event, a typing notice or a receipt
+// among them, leaves a bare portal row with no room and no such flag, so a
+// row alone says nothing.
 func (s *Session) heldPortal(ctx context.Context, key networkid.PortalKey) bool {
 	if s.br == nil {
 		return false
 	}
 	portal, err := s.br.GetExistingPortalByKey(ctx, key)
-	return err == nil && portal != nil
+	return err == nil && portal != nil && portal.MXID != ""
 }
 
 // IsCreatedChat implements core.CreatedChats. On a Network whose Adapter
