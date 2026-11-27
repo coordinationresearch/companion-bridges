@@ -44,17 +44,20 @@ func (LinkedIn) Connector() (bridgev2.NetworkConnector, error) {
 	return conn, nil
 }
 
-// The connector reads the inbox 20 conversations a page, newest first, with
-// no pause between pages, and stops at the inbox's end or after UpdateLimit
-// conversations (chatsync.go syncConversations). Its example makes Chats for
-// the first 10 only but still reads every page. The Owner decided on
-// 2026-11-23 that a sign-in reads and lists the 200 most recent, about 10
-// pages, with no added pause. When a sync ends the connector saves when it
-// started and later syncs stop at conversations older than that, so an older
-// conversation arrives only once it has new activity. A sync cut off before
-// it ends saves nothing, and the next starts from the newest again. The
+// The connector reads the inbox a page at a time by cursor, newest first,
+// with no pause between pages, and stops at the inbox's end or after
+// UpdateLimit conversations (chatsync.go syncConversations). A 429 waits 1,
+// 2, 4, 8 and 16 minutes before it gives up. Its example makes Chats for the
+// first 10 only but still reads every page. The Owner decided on 2026-11-23
+// that a sign-in reads and lists the 200 most recent, about 10 pages, with no
+// added pause. When a sync ends the connector saves when it started and later
+// syncs stop at conversations older than that, so an older conversation
+// arrives only once it has new activity. Since a83107d a sync saves its
+// progress after each page, and one cut off resumes past what it covered. The
 // limit holds per sync, so past 200 conversations changed while the program
-// was off, the rest wait for their next activity.
+// was off, the rest wait for their next activity. That commit renamed the
+// saved boundary, so an account signed in before it reads the newest 200
+// again once.
 const linkedinChats = 200
 
 // OwnChats is empty: LinkedIn has no Chat of the account with itself.

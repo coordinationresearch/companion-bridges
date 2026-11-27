@@ -14,6 +14,7 @@ import (
 
 	twitter "go.mau.fi/mautrix-twitter/pkg/connector"
 	"go.mau.fi/util/configupgrade"
+	"go.mau.fi/util/l10n"
 	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -102,7 +103,7 @@ func (c *xConn) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) er
 	return nil
 }
 func (c *xConn) GetLoginFlows() []bridgev2.LoginFlow {
-	return []bridgev2.LoginFlow{{ID: twitter.LoginFlowIDCookies, Name: "Cookies"}}
+	return []bridgev2.LoginFlow{{ID: twitter.LoginFlowIDCookies, Name: l10n.Unlocalized("Cookies")}}
 }
 func (c *xConn) CreateLogin(ctx context.Context, user *bridgev2.User, flowID string) (bridgev2.LoginProcess, error) {
 	return &xLogin{conn: c, user: user}, nil
@@ -126,9 +127,9 @@ type xLogin struct {
 
 func pinStep(instructions string) *bridgev2.LoginStep {
 	return &bridgev2.LoginStep{
-		Type: bridgev2.LoginStepTypeUserInput, StepID: twitter.LoginStepJuiceboxPIN, Instructions: instructions,
+		Type: bridgev2.LoginStepTypeUserInput, StepID: twitter.LoginStepJuiceboxPIN, Instructions: l10n.Unlocalized(instructions),
 		UserInputParams: &bridgev2.LoginUserInputParams{Fields: []bridgev2.LoginInputDataField{{
-			Type: bridgev2.LoginInputFieldType2FACode, ID: "pin", Name: "Passcode", Pattern: "^[0-9]{4}$", MinLength: 4, MaxLength: 4,
+			Type: bridgev2.LoginInputFieldType2FACode, ID: "pin", Name: l10n.Unlocalized("Passcode"), Pattern: "^[0-9]{4}$", MinLength: 4, MaxLength: 4,
 		}}},
 	}
 }

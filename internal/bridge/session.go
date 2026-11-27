@@ -601,10 +601,25 @@ func inputFields(in []bridgev2.LoginInputDataField) []core.Field {
 	out := make([]core.Field, 0, len(in))
 	for _, f := range in {
 		out = append(out, core.Field{
-			ID: f.ID, Name: f.Name, Type: string(f.Type), Description: f.Description,
-			Placeholder: f.Placeholder, Pattern: f.Pattern, MinLength: f.MinLength, MaxLength: f.MaxLength,
-			Optional: f.Optional, Options: f.Options, AutofillDomain: f.AutofillDomain,
+			ID: f.ID, Name: f.Name.String(), Type: string(f.Type), Description: f.Description.String(),
+			Placeholder: f.Placeholder.String(), Pattern: f.Pattern, MinLength: f.MinLength, MaxLength: f.MaxLength,
+			Optional: f.Optional, Options: optionValues(f.Options), AutofillDomain: f.AutofillDomain,
 		})
+	}
+	return out
+}
+
+// optionValues gives a select field's options as the values Companion
+// submits. bridgev2 gives each option a label besides its value since
+// mautrix-go cd9fbdd; the wire keeps the list of values it always sent, and
+// none of the flows the program lists has a select field.
+func optionValues(in []bridgev2.LoginInputOption) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, o := range in {
+		out[i] = o.Value
 	}
 	return out
 }
@@ -636,7 +651,7 @@ func (s *Session) step(step *bridgev2.LoginStep) (*core.Step, error) {
 	s.mu.Lock()
 	s.lastStep = step.Type
 	s.mu.Unlock()
-	out := &core.Step{StepID: step.StepID, Instructions: step.Instructions}
+	out := &core.Step{StepID: step.StepID, Instructions: step.Instructions.String()}
 	switch step.Type {
 	case bridgev2.LoginStepTypeDisplayAndWait:
 		params := step.DisplayAndWaitParams

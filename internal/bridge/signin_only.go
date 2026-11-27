@@ -50,7 +50,7 @@ func listedFlows(all []bridgev2.LoginFlow, ids ...string) []core.Flow {
 	for _, f := range all {
 		for _, id := range ids {
 			if f.ID == id {
-				out = append(out, core.Flow{ID: f.ID, Name: f.Name, Description: f.Description})
+				out = append(out, core.Flow{ID: f.ID, Name: f.Name.String(), Description: f.Description.String()})
 			}
 		}
 	}

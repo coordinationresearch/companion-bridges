@@ -55,7 +55,7 @@ func (WhatsApp) Name() string { return "whatsapp" }
 func (WhatsApp) Flows() []core.Flow {
 	var out []core.Flow
 	for _, f := range (&connector.WhatsAppConnector{}).GetLoginFlows() {
-		out = append(out, core.Flow{ID: f.ID, Name: f.Name, Description: f.Description})
+		out = append(out, core.Flow{ID: f.ID, Name: f.Name.String(), Description: f.Description.String()})
 	}
 	return out
 }

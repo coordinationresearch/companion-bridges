@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"go.mau.fi/util/configupgrade"
+	"go.mau.fi/util/l10n"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -67,9 +68,9 @@ var fixtureCookies = &bridgev2.LoginCookiesParams{
 var fixturePasscode = bridgev2.LoginInputDataField{
 	Type:           bridgev2.LoginInputFieldType2FACode,
 	ID:             "pin",
-	Name:           "Passcode",
-	Description:    "Four digits. Too many wrong tries lock the fixture.",
-	Placeholder:    "0000",
+	Name:           l10n.Unlocalized("Passcode"),
+	Description:    l10n.Unlocalized("Four digits. Too many wrong tries lock the fixture."),
+	Placeholder:    l10n.Unlocalized("0000"),
 	// The program drops a default, so TestInputStepRoundTrips sees none.
 	DefaultValue:   "fixture-default-555",
 	Pattern:        `^\d{4}$`,
@@ -109,7 +110,7 @@ func (c *signinConnector) LoadUserLogin(ctx context.Context, login *bridgev2.Use
 	return nil
 }
 func (c *signinConnector) GetLoginFlows() []bridgev2.LoginFlow {
-	return []bridgev2.LoginFlow{{ID: "cookies", Name: "Fixture site"}}
+	return []bridgev2.LoginFlow{{ID: "cookies", Name: l10n.Unlocalized("Fixture site")}}
 }
 func (c *signinConnector) CreateLogin(ctx context.Context, user *bridgev2.User, flowID string) (bridgev2.LoginProcess, error) {
 	if flowID != "cookies" {
@@ -125,7 +126,7 @@ type signinProcess struct {
 
 func (p *signinProcess) Cancel() {}
 func (p *signinProcess) Start(context.Context) (*bridgev2.LoginStep, error) {
-	return &bridgev2.LoginStep{Type: bridgev2.LoginStepTypeCookies, StepID: "fixture.cookies", Instructions: "Sign in on the fixture's page.", CookiesParams: fixtureCookies}, nil
+	return &bridgev2.LoginStep{Type: bridgev2.LoginStepTypeCookies, StepID: "fixture.cookies", Instructions: l10n.Unlocalized("Sign in on the fixture's page."), CookiesParams: fixtureCookies}, nil
 }
 
 func (p *signinProcess) SubmitCookies(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
@@ -135,7 +136,7 @@ func (p *signinProcess) SubmitCookies(ctx context.Context, cookies map[string]st
 	// A connector may log what it was given. The program must drop it.
 	p.user.Log.Error().Interface("cookies", cookies).Msg("fixture got cookies")
 	return &bridgev2.LoginStep{
-		Type: bridgev2.LoginStepTypeUserInput, StepID: "fixture.passcode", Instructions: "Enter the passcode.",
+		Type: bridgev2.LoginStepTypeUserInput, StepID: "fixture.passcode", Instructions: l10n.Unlocalized("Enter the passcode."),
 		UserInputParams: &bridgev2.LoginUserInputParams{Fields: []bridgev2.LoginInputDataField{fixturePasscode}},
 	}, nil
 }

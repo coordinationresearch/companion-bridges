@@ -6,14 +6,14 @@ require (
 	github.com/imroc/req/v3 v3.56.0
 	github.com/mdp/qrterminal/v3 v3.2.1
 	github.com/rs/zerolog v1.35.1
-	go.mau.fi/mautrix-linkedin v0.2611.1-0.20261120174201-6a016fbdf6e3
-	go.mau.fi/mautrix-meta v0.2611.1-0.20261120174120-721148544bfb
-	go.mau.fi/mautrix-twitter v0.2609.1-0.20261120174138-77b2290c8537
-	go.mau.fi/mautrix-whatsapp v0.2611.1-0.20261120223127-eecc2538bf7e
-	go.mau.fi/util v0.11.1
-	go.mau.fi/whatsmeow v0.0.0-20261116172437-19d61352436f
+	go.mau.fi/mautrix-linkedin v0.2611.1-0.20261126134637-a83107d828d3
+	go.mau.fi/mautrix-meta v0.2611.1-0.20261126163501-16724d697cdc
+	go.mau.fi/mautrix-twitter v0.2609.1-0.20261126115442-0528b9d44f96
+	go.mau.fi/mautrix-whatsapp v0.2611.1-0.20261126161544-9feca1ad0afe
+	go.mau.fi/util v0.11.2-0.20261124193158-ca7820d78067
+	go.mau.fi/whatsmeow v0.0.0-20261125185702-10b99a98616e
 	gopkg.in/yaml.v3 v3.0.1
-	maunium.net/go/mautrix v0.33.1-0.20261120111454-33abe66d85a0
+	maunium.net/go/mautrix v0.33.1-0.20261125114131-b1b4ee3b87d9
 	modernc.org/sqlite v1.62.0
 )
 
@@ -66,6 +66,7 @@ require (
 	github.com/x448/float16 v0.8.4 // indirect
 	github.com/yuin/goldmark v1.8.7 // indirect
 	go.mau.fi/libsignal v0.2.3 // indirect
+	go.mau.fi/mautrix-slack v0.2611.1-0.20261126200800-a951948d7fdb // indirect
 	go.mau.fi/webp v0.3.0 // indirect
 	go.mau.fi/zeroconfig v0.2.0 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
@@ -85,3 +86,5 @@ require (
 )
 
 replace github.com/imroc/req/v3 => github.com/beeper/req/v3 v3.0.0-20261112020631-42bebc180e13
+
+replace github.com/slack-go/slack => github.com/beeper/slackgo v0.0.0-20261117191942-d0ae74c35f48
