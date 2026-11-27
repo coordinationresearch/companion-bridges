@@ -8,6 +8,7 @@ require (
 	github.com/rs/zerolog v1.35.1
 	go.mau.fi/mautrix-linkedin v0.2611.1-0.20261126134637-a83107d828d3
 	go.mau.fi/mautrix-meta v0.2611.1-0.20261126163501-16724d697cdc
+	go.mau.fi/mautrix-slack v0.2611.1-0.20261126200800-a951948d7fdb
 	go.mau.fi/mautrix-twitter v0.2609.1-0.20261126115442-0528b9d44f96
 	go.mau.fi/mautrix-whatsapp v0.2611.1-0.20261126161544-9feca1ad0afe
 	go.mau.fi/util v0.11.2-0.20261124193158-ca7820d78067
@@ -40,6 +41,7 @@ require (
 	github.com/google/flatbuffers v25.12.19+incompatible // indirect
 	github.com/google/go-querystring v1.2.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/gorilla/websocket v1.5.0 // indirect
 	github.com/gtank/ristretto255 v0.2.0 // indirect
 	github.com/icholy/digest v1.2.0 // indirect
 	github.com/klauspost/compress v1.20.0 // indirect
@@ -56,6 +58,7 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rs/xid v1.6.0 // indirect
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e // indirect
+	github.com/slack-go/slack v0.24.0 // indirect
 	github.com/tidwall/gjson v1.20.0 // indirect
 	github.com/tidwall/match v1.2.0 // indirect
 	github.com/tidwall/pretty v1.3.0 // indirect
@@ -66,7 +69,6 @@ require (
 	github.com/x448/float16 v0.8.4 // indirect
 	github.com/yuin/goldmark v1.8.7 // indirect
 	go.mau.fi/libsignal v0.2.3 // indirect
-	go.mau.fi/mautrix-slack v0.2611.1-0.20261126200800-a951948d7fdb // indirect
 	go.mau.fi/webp v0.3.0 // indirect
 	go.mau.fi/zeroconfig v0.2.0 // indirect
 	golang.org/x/crypto v0.59.0 // indirect

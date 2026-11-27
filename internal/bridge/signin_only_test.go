@@ -27,6 +27,7 @@ func TestSignInOnlyNetworksStartACookiesSignIn(t *testing.T) {
 		{Instagram{}, "instagram", "https://www.instagram.com/accounts/login/", "sessionid"},
 		{LinkedIn{}, "cookies", "https://linkedin.com/login", "fi.mau.linkedin.login.cookie_header"},
 		{X{}, "cookies", "https://x.com/i/flow/login", "auth_token"},
+		{Slack{}, "token", "https://slack.com/signin", "cookie_token"},
 	}
 	for _, c := range cases {
 		t.Run(c.ad.Name(), func(t *testing.T) {
@@ -71,7 +72,7 @@ func TestSignInOnlyNetworksStartACookiesSignIn(t *testing.T) {
 
 // No Chat is the own Chat on these Networks yet, so every write is refused.
 func TestSignInOnlyNetworksOwnNoChat(t *testing.T) {
-	for _, ad := range []Adapter{Instagram{}, LinkedIn{}, X{}} {
+	for _, ad := range []Adapter{Instagram{}, LinkedIn{}, X{}, Slack{}} {
 		for _, chat := range []networkid.PortalID{"", "5555550100", "fixture-chat"} {
 			if ad.IsOwnChat(nil, chat) {
 				t.Errorf("%s: %q is not the own Chat", ad.Name(), chat)

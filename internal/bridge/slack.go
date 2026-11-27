@@ -1,0 +1,147 @@
+package bridge
+
+import (
+	"context"
+	"time"
+
+	slack "go.mau.fi/mautrix-slack/pkg/connector"
+	"go.mau.fi/mautrix-slack/pkg/slackid"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+
+	"github.com/coordinationresearch/companion-bridges/internal/core"
+)
+
+// Slack is the Adapter for mautrix-slack. It signs in through the token
+// flow only, which is a cookies step: Companion's window opens
+// slack.com/signin and reads the xoxc- token from the page's local storage
+// and the d cookie (xoxd-). One sign-in is one workspace, so several
+// workspaces are several accounts.
+//
+// The account's ID is the connector's login ID, "<TEAM>-<USER>" in Slack's
+// own upper case, such as T0INVENTED-U0INVENTED. A Chat's ID is the
+// connector's portal ID, "<TEAM>-<CHANNEL>" in upper case, such as
+// T0INVENTED-C0INVENTED for a channel and T0INVENTED-D0INVENTED for a DM. A
+// person's ID is "<team>-<user>" in lower case, the account's own among
+// them, which is the sender of its own messages.
+//
+// The program brings in every DM, group DM and channel the account is in
+// (decision 44 of 2026-11-26): the connector's full sync with dm_only off.
+// The own Chat is the DM with yourself, which every account has, and every
+// other write stays refused.
+type Slack struct{}
+
+func (Slack) Name() string { return "slack" }
+
+func (Slack) Flows() []core.Flow {
+	return listedFlows((&slack.SlackConnector{}).GetLoginFlows(), slack.LoginFlowIDAuthToken)
+}
+
+func (Slack) Connector() (bridgev2.NetworkConnector, error) {
+	conn := &slack.SlackConnector{}
+	if err := exampleConfig(slack.ExampleConfig, "", &conn.Config); err != nil {
+		return nil, err
+	}
+	// Every DM, group DM and channel, by decision 44.
+	conn.Config.DMOnly = false
+	conn.Config.Backfill.ConversationCount = slackConversations
+	conn.Config.MuteChannelsByDefault = false
+	paceSlack()
+	return conn, nil
+}
+
+// slackConversations is how many conversations a sync lists: all of them.
+// The example's -1 takes the workspace's boot answer as the list, which
+// holds only the DMs open in Slack's sidebar. A positive count lists every
+// channel, private channel, group DM and DM the account is in instead, by
+// users.conversations, 200 a page until Slack's cursor ends (at most 1000
+// pages). Archived channels the account was in are among them.
+const slackConversations = 1 << 30
+
+// slackThreadMessages is how many replies of a thread a run of history
+// brings in with the thread's first message. bridgev2 brings in none by
+// default, and Slack keeps most of a channel's talk in threads. Each thread
+// is one more call to Slack, paced as the history calls are (paceSlack).
+const slackThreadMessages = 50
+
+// TuneBackfill implements BackfillTuner: a run of history also brings in
+// each thread's replies.
+func (Slack) TuneBackfill(cfg *bridgeconfig.BackfillConfig) {
+	cfg.Threads.MaxInitialMessages = slackThreadMessages
+}
+
+// self is the account's own user ID: the login ID in lower case.
+func slackSelf(login *bridgev2.UserLogin) networkid.UserID {
+	if login == nil {
+		return ""
+	}
+	return slackid.UserLoginIDToUserID(login.ID)
+}
+
+// OwnChats lists the account's DM with itself, once the Network has sent it.
+// The connector makes a DM's portal only when Slack has a message in it, so
+// a workspace where the account never wrote to itself has none yet.
+func (Slack) OwnChats(login *bridgev2.UserLogin) []networkid.PortalID {
+	self := slackSelf(login)
+	if self == "" || login.Bridge == nil {
+		return nil
+	}
+	row, err := login.Bridge.DB.Portal.GetDM(context.Background(), login.ID, self)
+	if err != nil || row == nil {
+		return nil
+	}
+	return []networkid.PortalID{row.ID}
+}
+
+// IsOwnChat holds for the account's DM with itself, as the Network sent it:
+// a one-to-one portal of this account whose other member is the account.
+func (Slack) IsOwnChat(login *bridgev2.UserLogin, portal networkid.PortalID) bool {
+	self := slackSelf(login)
+	if self == "" || login.Bridge == nil || portal == "" {
+		return false
+	}
+	row, err := login.Bridge.DB.Portal.GetByKey(context.Background(), networkid.PortalKey{ID: portal, Receiver: login.ID})
+	return err == nil && row != nil && row.RoomType == database.RoomTypeDM && row.OtherUserID == self
+}
+
+// Self is the account's own user ID, which its messages carry as sender.
+func (Slack) Self(login *bridgev2.UserLogin) networkid.UserID { return slackSelf(login) }
+
+// Handle gives every user ID as the Network's own: Slack keys people by its
+// own IDs, never by phone number.
+func (Slack) Handle(user networkid.UserID) core.Handle {
+	return core.NetworkIDHandle(string(user))
+}
+
+// HistoryComplete is true for every Chat: the connector ends a Chat's history
+// task only when Slack's own has_more says nothing older is left, or the
+// channel is gone. Session.ReachedStart also needs that task done.
+func (Slack) HistoryComplete(context.Context, *bridgev2.UserLogin, networkid.PortalID) bool {
+	return true
+}
+
+// CodeLifetime is 0: the cookies sign-in shows no codes.
+func (Slack) CodeLifetime(int) time.Duration { return 0 }
+
+// Watch does nothing: Slack gives no figure for how far history has come.
+func (Slack) Watch(*bridgev2.UserLogin, func(int)) {}
+
+// TeamName implements WorkspaceNetwork: the name of the workspace's own
+// portal, which the connector keeps as the workspace's space and names by
+// its team_name_template, the bare name.
+func (Slack) TeamName(ctx context.Context, login *bridgev2.UserLogin) string {
+	if login == nil || login.Bridge == nil {
+		return ""
+	}
+	team, _ := slackid.ParseUserLoginID(login.ID)
+	if team == "" {
+		return ""
+	}
+	row, err := login.Bridge.DB.Portal.GetByKey(ctx, networkid.PortalKey{ID: slackid.MakeTeamPortalID(team)})
+	if err != nil || row == nil {
+		return ""
+	}
+	return row.Name
+}

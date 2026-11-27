@@ -516,7 +516,7 @@ func assertNoSentinel(t *testing.T, where string, b []byte, sentinels []string) 
 
 // hello answers protocol 3 and lists each Network this build carries with
 // its sign-in flows and what its writes reach. WhatsApp keeps its QR flow first.
-func TestHelloListsTheFourNetworks(t *testing.T) {
+func TestHelloListsTheFiveNetworks(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	svc, err := core.New(dir, core.Build{Version: "test"}, protocol.NewWriter(io.Discard), io.Discard, networks(nil)...)
 	if err != nil {
@@ -557,6 +557,7 @@ func TestHelloListsTheFourNetworks(t *testing.T) {
 		{"instagram", "instagram"},
 		{"linkedin", "cookies"},
 		{"x", "cookies"},
+		{"slack", "token"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("hello's Networks and flows:\n got %v\nwant %v", got, want)
@@ -574,11 +575,11 @@ type fixtureSignIn struct {
 func (a fixtureSignIn) Flows() []core.Flow                            { return signinAdapter{}.Flows() }
 func (a fixtureSignIn) Connector() (bridgev2.NetworkConnector, error) { return a.conn, nil }
 
-// After a sign-in completes, LinkedIn, Instagram and X still refuse every
+// After a sign-in completes, LinkedIn, Instagram, X and Slack still refuse every
 // write, to any Chat, the account's own ID among them, and store nothing
 // for it.
 func TestSignInOnlyNetworksRefuseWritesAfterSignIn(t *testing.T) {
-	for _, ad := range []bridge.Adapter{bridge.Instagram{}, bridge.LinkedIn{}, bridge.X{}} {
+	for _, ad := range []bridge.Adapter{bridge.Instagram{}, bridge.LinkedIn{}, bridge.X{}, bridge.Slack{}} {
 		t.Run(ad.Name(), func(t *testing.T) {
 			conn := &signinConnector{}
 			r := newSigninRunOn(t, conn, fixtureSignIn{Adapter: ad, conn: conn})

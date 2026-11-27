@@ -5,6 +5,7 @@ import (
 
 	linkedin "go.mau.fi/mautrix-linkedin/pkg/connector"
 	"go.mau.fi/mautrix-meta/pkg/messagix/loginerrors"
+	slack "go.mau.fi/mautrix-slack/pkg/connector"
 	twitter "go.mau.fi/mautrix-twitter/pkg/connector"
 	"maunium.net/go/mautrix/bridgev2"
 
@@ -20,10 +21,13 @@ var refusalCodes = map[string]string{
 	twitter.ErrLoginBadCookies.ErrCode:       protocol.CodeCookiesRejected,
 	loginerrors.MissingCookies.ErrCode:       protocol.CodeCookiesRejected,
 	loginerrors.TokenInvalidated.ErrCode:     protocol.CodeCookiesRejected,
+	slack.ErrLoginInvalidAuth.ErrCode:        protocol.CodeCookiesRejected,
+	slack.ErrLoginTokenRevoked.ErrCode:       protocol.CodeCookiesRejected,
 	linkedin.ErrLoginRateLimited.ErrCode:     protocol.CodeRateLimited,
 	twitter.ErrLoginRateLimited.ErrCode:      protocol.CodeRateLimited,
 	twitter.ErrJuiceboxRateLimited.ErrCode:   protocol.CodeRateLimited,
 	loginerrors.RateLimited.ErrCode:          protocol.CodeRateLimited,
+	slack.ErrLoginRateLimited.ErrCode:        protocol.CodeRateLimited,
 	linkedin.ErrLoginBlocked.ErrCode:         protocol.CodeCheckpoint,
 	twitter.ErrLoginAccountLocked.ErrCode:    protocol.CodeCheckpoint,
 	loginerrors.Checkpoint.ErrCode:           protocol.CodeCheckpoint,
@@ -31,6 +35,8 @@ var refusalCodes = map[string]string{
 	loginerrors.Consent.ErrCode:              protocol.CodeCheckpoint,
 	twitter.ErrLoginAccountSuspended.ErrCode: protocol.CodeAccountSuspended,
 	loginerrors.AccountSuspended.ErrCode:     protocol.CodeAccountSuspended,
+	slack.ErrLoginAccountInactive.ErrCode:    protocol.CodeAccountSuspended,
+	slack.ErrLoginTeamDisabled.ErrCode:       protocol.CodeAccountSuspended,
 	twitter.ErrJuiceboxLocked.ErrCode:        protocol.CodePasscodeLocked,
 }
 

@@ -117,6 +117,7 @@ func networks(debug io.Writer) []core.Network {
 		&bridge.Network{Adapter: bridge.NewInstagram(), DebugLog: debug, CallLog: stderr},
 		&bridge.Network{Adapter: bridge.LinkedIn{}, DebugLog: debug, CallLog: stderr},
 		&bridge.Network{Adapter: bridge.X{}, DebugLog: debug, CallLog: stderr},
+		&bridge.Network{Adapter: bridge.Slack{}, DebugLog: debug, CallLog: stderr},
 	}
 }
 
