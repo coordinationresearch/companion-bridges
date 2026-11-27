@@ -586,8 +586,8 @@ a sender and a time and no text, so the Chat shows that something arrived.
 On Slack a message from someone else carries `mentions_me: true` when it tags
 the account's user, a user group the account is in, or `@here`, `@channel` or
 `@everyone`. It is set when the message is stored and kept on every part of
-it. An edit that adds or removes a mention doesn't change it. On every other
-Network it is absent.
+it, and an edit that adds or removes a mention sets or clears it. On every
+other Network it is absent.
 
 ### Writes
 
@@ -917,14 +917,23 @@ messages come in as it is made, each thread's first 50 replies with them, and
 the rest of its history follows in the background queue, one page per Chat
 at a time. Slack allows about 50 history calls a minute per workspace
 (`conversations.history` and `conversations.replies`, its Tier 3). The
-program spaces those calls 1.5 seconds apart on each Slack host, about 40 a
-minute, and the connector waits out a 429 for its `Retry-After`, up to five
-times per call. Every other call to Slack passes unpaced. A first sign-in to
-a big workspace therefore takes a while: 300 Chats with no threads take
-about 8 minutes before their newest messages are all in.
+program starts those calls at least 1.5 seconds apart for each account, so
+each workspace keeps its own pace of at most 40 a minute, and the connector
+waits out a 429 for its `Retry-After`, up to five times per call. Every other
+call to Slack passes unpaced. A first sign-in to a big workspace therefore
+takes a while: 300 Chats with no threads take at least 7.5 minutes before
+their newest messages are all in, and longer with threads, one more call
+each, and with the background queue's pages, which share the same pace.
 
 The workspace's own space is no Chat. A thread reply is stored as a message
-of its Chat whose `reply_to` is the thread's first message.
+of its Chat whose `reply_to` is the thread's first message, and it counts
+toward the Chat's `unread` as any message does. Reading a thread in Slack
+changes nothing here: the Chat's `read_up_to` and `unread` move only when the
+Chat itself is read.
+
+`--debug-log` holds Slack's logs only down to debug level. At trace level
+the connector turns on slackgo's own debug, which writes each of Slack's
+answers whole, the cookies it sets among them.
 
 Slack ends a session with `invalid_auth`, `not_authed`, `token_revoked` or
 `token_expired`, or its socket's invalid-auth event. Each reads as

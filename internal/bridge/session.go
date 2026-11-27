@@ -57,6 +57,12 @@ type Adapter interface {
 	Watch(login *bridgev2.UserLogin, percent func(int))
 }
 
+// LogLeveler is an Adapter whose connector logs more at trace level than the
+// debug log may hold. Its debug log stops at LogLevel.
+type LogLeveler interface {
+	LogLevel() zerolog.Level
+}
+
 // Network makes a core.Network out of an Adapter.
 type Network struct {
 	Adapter Adapter
@@ -287,6 +293,9 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 	log := zerolog.Nop()
 	if n.DebugLog != nil {
 		log = zerolog.New(n.DebugLog).With().Timestamp().Logger()
+		if ll, ok := n.Adapter.(LogLeveler); ok {
+			log = log.Level(ll.LogLevel())
+		}
 	}
 	s := &Session{ad: n.Adapter, conn: conn, st: st, dir: dir, watched: map[*bridgev2.UserLogin]bool{}}
 	s.mx = &matrix{st: st, sink: sink, dir: dir}

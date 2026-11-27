@@ -141,3 +141,37 @@ func TestUnreadMentions(t *testing.T) {
 		t.Errorf("with nothing unread: %d", got)
 	}
 }
+
+// A message of several parts is one unread message and at most one unread
+// mention, live or counted again on a read, so the unread count and the
+// mention count agree with UnreadAfter.
+func TestUnreadCountsEachMessageOnce(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	chat := "T0INVENTED-C0INVENTED"
+	st.EnsureChat(chat, "", "group")
+	from := "t0invented-u0someone"
+	if _, err := st.InsertMessages([]Message{
+		{Chat: chat, ID: "100", Part: "", Sender: from, TS: 100, Kind: "text", MentionsMe: true},
+		{Chat: chat, ID: "100", Part: "file-1", Sender: from, TS: 100, Kind: "image", MentionsMe: true},
+		{Chat: chat, ID: "100", Part: "file-2", Sender: from, TS: 100, Kind: "image", MentionsMe: true},
+		{Chat: chat, ID: "200", Sender: from, TS: 200, Kind: "text"},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	// A part that arrives later is no new message either.
+	if _, err := st.InsertMessages([]Message{{Chat: chat, ID: "200", Part: "file-1", Sender: from, TS: 200, Kind: "image"}}, true); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := st.GetChat(chat)
+	after, _ := st.UnreadAfter(chat, 0)
+	if c.Unread != 2 || after != 2 {
+		t.Errorf("unread %d, unread after the start %d, want 2", c.Unread, after)
+	}
+	if n, err := st.UnreadMentions(chat); err != nil || n != 1 {
+		t.Errorf("unread mentions %d, %v, want 1", n, err)
+	}
+}

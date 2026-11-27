@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/rs/zerolog"
 	slack "go.mau.fi/mautrix-slack/pkg/connector"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 	"maunium.net/go/mautrix/bridgev2"
@@ -48,9 +49,36 @@ func (Slack) Connector() (bridgev2.NetworkConnector, error) {
 	conn.Config.DMOnly = false
 	conn.Config.Backfill.ConversationCount = slackConversations
 	conn.Config.MuteChannelsByDefault = false
-	paceSlack()
-	return conn, nil
+	return slackConnector{conn}, nil
 }
+
+// slackConnector is the connector with each account's Slack client swapped
+// for one of the program's own (slackClient): the same token, cookie, log
+// and retries, through an HTTP client that paces history calls for that
+// account alone and with slackgo's debug off. bridgev2 loads every account
+// through LoadUserLogin, a new sign-in's among them, before it connects.
+type slackConnector struct{ *slack.SlackConnector }
+
+func (c slackConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
+	if err := c.SlackConnector.LoadUserLogin(ctx, login); err != nil {
+		return err
+	}
+	sc, ok := login.Client.(*slack.SlackClient)
+	meta, metaOK := login.Metadata.(*slackid.UserLoginMetadata)
+	if !ok || !metaOK || sc.Client == nil || !sc.IsRealUser {
+		// No token, or a bot token, which the token flow never makes.
+		return nil
+	}
+	sc.Client = slackClient(login.Log, meta.Token, meta.CookieToken)
+	sc.RTM = sc.Client.NewRTM()
+	return nil
+}
+
+// LogLevel implements LogLeveler: the connector turns slackgo's debug on
+// when its log is at trace level, and that debug writes every response from
+// Slack whole, Set-Cookie headers among them. Slack's debug log stops at
+// debug level, so a sign-in's first client keeps it off too.
+func (Slack) LogLevel() zerolog.Level { return zerolog.DebugLevel }
 
 // slackConversations is how many conversations a sync lists: all of them.
 // The example's -1 takes the workspace's boot answer as the list, which
@@ -63,7 +91,7 @@ const slackConversations = 1 << 30
 // slackThreadMessages is how many replies of a thread a run of history
 // brings in with the thread's first message. bridgev2 brings in none by
 // default, and Slack keeps most of a channel's talk in threads. Each thread
-// is one more call to Slack, paced as the history calls are (paceSlack).
+// is one more call to Slack, paced as the history calls are (slackPacer).
 const slackThreadMessages = 50
 
 // TuneBackfill implements BackfillTuner: a run of history also brings in

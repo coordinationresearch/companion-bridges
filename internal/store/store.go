@@ -441,7 +441,8 @@ func decodeFile(s string) *File {
 }
 
 // InsertMessages adds messages that are not stored yet and returns how many
-// were new. unreadDelta is added to the Chat's unread count per new message.
+// parts were new. With countUnread, each new message from someone else adds
+// one to the Chat's unread count, once for all its parts.
 func (s *Store) InsertMessages(msgs []Message, countUnread bool) (int, error) {
 	if len(msgs) == 0 {
 		return 0, nil
@@ -464,13 +465,19 @@ func (s *Store) InsertMessages(msgs []Message, countUnread bool) (int, error) {
 			continue
 		}
 		added++
+		// A message's later part is not one more unread message: the
+		// count agrees with UnreadAfter, which counts each message once.
+		var parts int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM messages WHERE chat = ? AND id = ?`, m.Chat, m.ID).Scan(&parts); err != nil {
+			return 0, err
+		}
 		if m.MentionsMe {
 			if _, err := tx.Exec(`INSERT INTO mentions (chat, message) VALUES (?, ?) ON CONFLICT DO NOTHING`, m.Chat, m.ID); err != nil {
 				return 0, err
 			}
 		}
 		unread := 0
-		if countUnread && !m.FromMe {
+		if countUnread && !m.FromMe && parts == 1 {
 			unread = 1
 		}
 		if _, err := tx.Exec(`UPDATE chats SET last_ts = MAX(last_ts, ?), unread = unread + ? WHERE id = ?`, m.TS, unread, m.Chat); err != nil {
@@ -592,17 +599,22 @@ func (s *Store) LatestMessage(chat string) (*Message, error) {
 }
 
 // UnreadMentions counts a Chat's unread messages that mention the account:
-// among its newest messages from other people, as many as its unread count,
-// the ones newer than how far the account has read, not removed, and
-// mentioning it.
+// among its messages from other people newer than how far the account has
+// read and not removed, the newest ones, as many as its unread count, that
+// mention it. Each message counts once however many parts it has, as in
+// UnreadAfter. The unread count bounds it because history can arrive read
+// with no read point: those mentions are older than the unread messages.
+// A Chat with nothing unread costs no read of its messages.
 func (s *Store) UnreadMentions(chat string) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM (
-			SELECT id, MAX(ts) AS ts FROM messages WHERE chat = ?1 AND from_me = 0 AND gone = 0
+			SELECT id, MAX(ts) AS ts FROM messages
+			WHERE chat = ?1 AND from_me = 0 AND gone = 0
+				AND (SELECT unread FROM chats WHERE id = ?1) > 0
+				AND ts > COALESCE((SELECT read_ts FROM chats WHERE id = ?1), 0)
 			GROUP BY id ORDER BY ts DESC, id DESC LIMIT COALESCE((SELECT unread FROM chats WHERE id = ?1), 0)
 		) u
-		WHERE u.ts > COALESCE((SELECT read_ts FROM chats WHERE id = ?1), 0)
-			AND EXISTS (SELECT 1 FROM mentions WHERE chat = ?1 AND message = u.id)`, chat).Scan(&n)
+		WHERE EXISTS (SELECT 1 FROM mentions WHERE chat = ?1 AND message = u.id)`, chat).Scan(&n)
 	return n, err
 }
 
@@ -670,6 +682,17 @@ func (s *Store) Page(chat string, after *MessageCursor, limit int) ([]Message, e
 		}
 	}
 	return out, nil
+}
+
+// SetMentionsMe records whether a stored message mentions the account, as
+// an edit of it says.
+func (s *Store) SetMentionsMe(chat, id string, mentions bool) error {
+	if !mentions {
+		_, err := s.db.Exec(`DELETE FROM mentions WHERE chat = ? AND message = ?`, chat, id)
+		return err
+	}
+	_, err := s.db.Exec(`INSERT INTO mentions (chat, message) VALUES (?, ?) ON CONFLICT DO NOTHING`, chat, id)
+	return err
 }
 
 // EditMessageByID replaces the text of one message part.

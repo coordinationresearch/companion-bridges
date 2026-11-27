@@ -538,6 +538,13 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 				if err := m.st.EditMessageByID(target.Chat, target.ID, target.Part, text, ts.UnixMilli()); err != nil {
 					return err
 				}
+				if m.mentions {
+					// The edit's new content names everyone the message
+					// mentions now, so an edit can add a mention or take it away.
+					if err := m.st.SetMentionsMe(target.Chat, target.ID, in.mentionsMe(edited, target.FromMe)); err != nil {
+						return err
+					}
+				}
 				m.calls.hit("edit applied")
 				if !in.quiet {
 					m.sink.MessageChanged(target.Chat, target.ID, target.Part)
@@ -556,6 +563,7 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			m.calls.hit("edit stored as a message")
 			msg := in.message(meta, replaces, ts, kind, text, file)
 			msg.EditedTS = ts.UnixMilli()
+			msg.MentionsMe = in.mentionsMe(edited, msg.FromMe)
 			return in.insert(msg)
 		}
 		if meta == nil {
@@ -768,7 +776,7 @@ type api struct {
 	owner bool             // acts as the Owner
 }
 
-var _ bridgev2.MatrixAPI = (*api)(nil)
+var _ bridgev2.ThreadReadingMatrixAPI = (*api)(nil)
 
 func (a *api) GetMXID() id.UserID   { return a.mxid }
 func (a *api) IsDoublePuppet() bool { return a.owner }
@@ -959,6 +967,18 @@ func (a *api) MarkRead(ctx context.Context, roomID id.RoomID, eventID id.EventID
 	}
 	a.m.st.SetChatUnread(chat, unread)
 	a.m.sink.ChatChanged(chat, "read")
+	return nil
+}
+
+// MarkThreadRead implements bridgev2.ThreadReadingMatrixAPI: a read of one
+// thread (Slack's thread_marked) is counted and dropped. Without it bridgev2
+// sends the thread's last read reply to MarkRead, which would move the
+// Chat's read point to that reply: back, so the channel's newer messages
+// read as unread again, or forward past messages still unread. A thread
+// reply counts toward its Chat's unread as any message does, and only a
+// read of the Chat itself reads it.
+func (a *api) MarkThreadRead(ctx context.Context, roomID id.RoomID, eventID id.EventID, ts time.Time, threadID id.EventID) error {
+	a.m.calls.hit("MarkThreadRead (dropped)")
 	return nil
 }
 

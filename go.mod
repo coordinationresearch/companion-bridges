@@ -6,6 +6,7 @@ require (
 	github.com/imroc/req/v3 v3.56.0
 	github.com/mdp/qrterminal/v3 v3.2.1
 	github.com/rs/zerolog v1.35.1
+	github.com/slack-go/slack v0.24.0
 	go.mau.fi/mautrix-linkedin v0.2611.1-0.20261126134637-a83107d828d3
 	go.mau.fi/mautrix-meta v0.2611.1-0.20261126163501-16724d697cdc
 	go.mau.fi/mautrix-slack v0.2611.1-0.20261126200800-a951948d7fdb
@@ -58,7 +59,6 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rs/xid v1.6.0 // indirect
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e // indirect
-	github.com/slack-go/slack v0.24.0 // indirect
 	github.com/tidwall/gjson v1.20.0 // indirect
 	github.com/tidwall/match v1.2.0 // indirect
 	github.com/tidwall/pretty v1.3.0 // indirect

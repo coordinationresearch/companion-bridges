@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -98,15 +99,15 @@ func TestSlackSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := nc.(*slack.SlackConnector).Config
+	cfg := nc.(slackConnector).Config
 	if cfg.DMOnly || cfg.Backfill.ConversationCount < 1<<20 || cfg.MuteChannelsByDefault {
 		t.Errorf("dm_only %v, conversation_count %d, mute %v", cfg.DMOnly, cfg.Backfill.ConversationCount, cfg.MuteChannelsByDefault)
 	}
 	if cfg.TeamNameTemplate != "{{ .Name }}" {
 		t.Errorf("the team name template %q is not the bare name", cfg.TeamNameTemplate)
 	}
-	if _, ok := http.DefaultTransport.(*slackPacer); !ok {
-		t.Error("the pacer is not in front of the default transport")
+	if _, ok := http.DefaultTransport.(*http.Transport); !ok {
+		t.Errorf("the default transport is a %T", http.DefaultTransport)
 	}
 	if got := bridgeConfigFor(Slack{}).Backfill.Threads.MaxInitialMessages; got != slackThreadMessages {
 		t.Errorf("thread replies per run: %d", got)
@@ -424,16 +425,22 @@ func (f *fakeTrip) RoundTrip(req *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
 }
 
-// The pacer spaces Slack's history calls on each host and lets every other
-// request through at once. A request whose context ends while it waits
-// gives up. Nothing here leaves the process.
+// The pacer spaces the starts of Slack's history calls and lets every other
+// request through at once. Another account's pacer keeps its own pace. A
+// request whose context ends while it waits gives up and leaves the pace as
+// it was. Nothing here leaves the process.
 func TestSlackPacerSpacesHistoryCalls(t *testing.T) {
 	old := slackHistoryGap
 	slackHistoryGap = 40 * time.Millisecond
 	t.Cleanup(func() { slackHistoryGap = old })
 	trip := &fakeTrip{}
-	p := &slackPacer{next: trip, last: map[string]time.Time{}}
-	do := func(ctx context.Context, url string) error {
+	pacer := func() *slackPacer {
+		p := newSlackPacer()
+		p.next = trip
+		return p
+	}
+	p := pacer()
+	do := func(p *slackPacer, ctx context.Context, url string) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -442,12 +449,12 @@ func TestSlackPacerSpacesHistoryCalls(t *testing.T) {
 		return err
 	}
 	ctx := context.Background()
-	history := "https://t0invented.slack.com/api/conversations.history"
+	history := "https://slack.com/api/conversations.history"
 	start := time.Now()
 	var wg sync.WaitGroup
 	for range 3 {
 		wg.Add(1)
-		go func() { defer wg.Done(); do(ctx, history) }()
+		go func() { defer wg.Done(); do(p, ctx, history) }()
 	}
 	wg.Wait()
 	if took := time.Since(start); took < 2*slackHistoryGap {
@@ -461,34 +468,63 @@ func TestSlackPacerSpacesHistoryCalls(t *testing.T) {
 			t.Errorf("calls %d and %d were %v apart", i-1, i, gap)
 		}
 	}
-	// Other calls, other hosts and other sites pass at once, even right
-	// after a history call.
-	do(ctx, "https://t0invented.slack.com/api/conversations.replies")
+	// Other calls and other sites pass at once, even right after a history
+	// call.
+	do(p, ctx, "https://t0invented.slack.com/api/conversations.replies")
 	quick := time.Now()
 	for _, url := range []string{
-		"https://t0invented.slack.com/api/client.userBoot",
+		"https://slack.com/api/client.userBoot",
 		"https://edgeapi.slack.com/cache/T0INVENTED/users/info",
 		"https://example.invalid/api/conversations.history",
 		"https://slack.com.example.invalid/api/conversations.history",
 	} {
-		if err := do(ctx, url); err != nil {
+		if err := do(p, ctx, url); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if took := time.Since(quick); took > slackHistoryGap/2 {
 		t.Errorf("unpaced calls waited %v", took)
 	}
-	// Another workspace's host has its own pace.
+	// Another account calls the same host on its own pace.
 	other := time.Now()
-	do(ctx, "https://t0other.slack.com/api/conversations.history")
+	do(pacer(), ctx, history)
 	if took := time.Since(other); took > slackHistoryGap/2 {
-		t.Errorf("another host waited %v", took)
+		t.Errorf("another account waited %v", took)
 	}
-	// A cancelled request gives up while it waits.
-	do(ctx, history)
-	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
-	if err := do(cancelled, history); !errors.Is(err, context.Canceled) {
+	// A cancelled request gives up while it waits, and the call after it
+	// starts one gap after the last real start, not two.
+	time.Sleep(slackHistoryGap)
+	do(p, ctx, history)
+	last := time.Now()
+	cancelled, cancel := context.WithTimeout(ctx, slackHistoryGap/4)
+	defer cancel()
+	if err := do(p, cancelled, history); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("a cancelled wait: %v", err)
 	}
+	do(p, ctx, history)
+	if took := time.Since(last); took > slackHistoryGap+slackHistoryGap/2 {
+		t.Errorf("the call after a cancelled one started %v after the last, want about %v", took, slackHistoryGap)
+	}
 }
+
+// A request body is closed when the pacer gives up on it.
+func TestSlackPacerClosesTheBodyItDrops(t *testing.T) {
+	p := newSlackPacer()
+	p.next = &fakeTrip{}
+	p.last = time.Now().Add(time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	body := &closeBody{}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://slack.com/api/conversations.history", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.RoundTrip(req); !errors.Is(err, context.Canceled) || !body.closed {
+		t.Errorf("err %v, closed %v", err, body.closed)
+	}
+}
+
+type closeBody struct{ closed bool }
+
+func (b *closeBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (b *closeBody) Close() error             { b.closed = true; return nil }

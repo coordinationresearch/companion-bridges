@@ -1035,7 +1035,7 @@ func (sl *slot) memberOut(m store.Member) memberOut {
 	return out
 }
 
-func (sl *slot) chatOut(c store.Chat) chatOut {
+func (sl *slot) chatOut(c store.Chat) (chatOut, error) {
 	account := sl.accountName()
 	out := chatOut{ID: chatID(sl.network, account, c.ID), Account: accountID(sl.network, account), Chat: c, OwnChat: sl.sess != nil && sl.sess.IsOwnChat(c.ID)}
 	if cc, ok := sl.sess.(CreatedChats); ok && !out.OwnChat && WritesOf(sl.svc.networks[sl.network]) == WritesCreatedChats {
@@ -1050,7 +1050,10 @@ func (sl *slot) chatOut(c store.Chat) chatOut {
 		out.ReadUpTo = &readOut{ID: c.ReadID, TS: c.ReadTS}
 	}
 	if marksMentions(sl.svc.networks[sl.network]) {
-		n, _ := sl.st.UnreadMentions(c.ID)
+		n, err := sl.st.UnreadMentions(c.ID)
+		if err != nil {
+			return chatOut{}, err
+		}
 		out.UnreadMentions = &n
 	}
 	out.Name, out.NameSource = sl.chatName(c)
@@ -1060,7 +1063,7 @@ func (sl *slot) chatOut(c store.Chat) chatOut {
 		out.Last = &lastOut{ID: m.ID, Part: m.Part, TS: m.TS, Sender: m.Sender, SenderName: sl.st.ContactName(m.Sender),
 			SenderHandle: sl.handle(m.Sender), FromMe: m.FromMe, Kind: m.Kind, Text: m.Text, Gone: m.Gone}
 	}
-	return out
+	return out, nil
 }
 
 // chatName returns a Chat's name and where it came from. A one-to-one Chat
@@ -1124,7 +1127,11 @@ func (sl *slot) ChatChanged(chat, reason string) {
 		if err != nil || c == nil {
 			return
 		}
-		sl.emit("chat.changed", map[string]any{"chat": sl.chatOut(*c), "reason": reason})
+		out, err := sl.chatOut(*c)
+		if err != nil {
+			return
+		}
+		sl.emit("chat.changed", map[string]any{"chat": out, "reason": reason})
 	})
 }
 
@@ -1980,7 +1987,11 @@ func (s *Service) chatsList(params json.RawMessage) (any, error) {
 	}
 	out := make([]chatOut, 0, len(chats))
 	for _, c := range chats {
-		out = append(out, sl.chatOut(c))
+		co, err := sl.chatOut(c)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, co)
 	}
 	res := map[string]any{"chats": out, "more": more}
 	if more {
@@ -2006,7 +2017,10 @@ func (s *Service) chatsGet(params json.RawMessage) (any, error) {
 	if c == nil {
 		return nil, protocol.Err(protocol.CodeUnknownChat)
 	}
-	out := sl.chatOut(*c)
+	out, err := sl.chatOut(*c)
+	if err != nil {
+		return nil, err
+	}
 	members, err := sl.st.Members(chat)
 	if err != nil {
 		return nil, err
