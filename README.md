@@ -80,9 +80,11 @@ which name Beeper and Element and grant this program nothing. It links
 - On LinkedIn, starts a one-to-one Chat by profile ID (`chats.create`) and
   sends, reacts, sends files and marks read in a Chat it gave. This is the
   Owner's decision of 2026-11-24.
-- On Instagram, LinkedIn, X and Slack, sends, reacts, sends files and marks read
-  **only in the account's own "message yourself" Chat**, apart from
-  LinkedIn's Chats above. Every write passes one gate, `guardChat` in
+- On Instagram, sends, replies, reacts, edits, sends files and marks read in
+  any Chat Instagram sent that isn't a message request, and starts none. This
+  is the Owner's decision of 2026-11-26.
+- On LinkedIn, X and Slack, sends, reacts, sends files and marks read **only in the
+  account's own "message yourself" Chat**, apart from LinkedIn's Chats above. Every write passes one gate, `guardChat` in
   `internal/core/service.go`, and no flag or setting opens it. On LinkedIn
   and X, which have no such Chat, the one other write let through is a
   reaction, or its removal, on a message the account sent itself
@@ -200,10 +202,15 @@ Each line is one JSON object.
 `bad_request`.
 
 Each Network in `hello` also carries `writes`, which Chats its writes may
-reach: `any_chat` for `whatsapp`, `created_chats` for `linkedin`, and
-`own_chat_only` for `instagram`, `x` and `slack`. A Chat `chats.list` and `chats.get`
+reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram` (any Chat
+the Network sent that is not a message request, with no `chats.create` and no
+`contacts.check`), `created_chats` for `linkedin`, and `own_chat_only` for `x`
+and `slack`.
+A caller that doesn't know a value treats it as `own_chat_only`. A Chat `chats.list` and `chats.get`
 give carries `created_chat: true` when writes reach it as one a
-`chats.create` gave. `contacts.check`, `chats.create` and `network.read` came after protocol 3
+`chats.create` gave, and, on a Network whose writes say `any_chat` or
+`existing_chats`, `writable`: whether a write may go there now, false for a
+message request. `contacts.check`, `chats.create` and `network.read` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
 no difference but the `writes` value and the `methods` list.

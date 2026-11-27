@@ -110,6 +110,8 @@ func TestAnyChatNeedsTheNetworkAndTheSession(t *testing.T) {
 		open       bool
 	}{
 		{"both", WritesAnyChat, true, true},
+		{"existing chats", WritesExistingChats, true, true},
+		{"existing chats, network only", WritesExistingChats, false, false},
 		{"network only", WritesAnyChat, false, false},
 		{"session only", WritesOwnChatOnly, true, false},
 		{"unknown value", "everything", true, false},
@@ -129,17 +131,40 @@ func TestAnyChatNeedsTheNetworkAndTheSession(t *testing.T) {
 			}
 			hello := h.ok("hello", nil)
 			want := WritesOwnChatOnly
-			if c.writes == WritesAnyChat || c.writes == WritesCreatedChats {
+			if c.writes == WritesAnyChat || c.writes == WritesCreatedChats || c.writes == WritesExistingChats {
 				want = c.writes
 			}
 			if got := hello["networks"].([]any)[0].(map[string]any)["writes"]; got != want {
 				t.Errorf("hello writes %v, want %s", got, want)
+			}
+			// chats.get says whether a write may go there, on a Network whose
+			// writes reach any Chat it sent, and says nothing on the others.
+			chat := h.ok("chats.get", map[string]any{"chat": otherChatID})["chat"].(map[string]any)
+			writable, said := chat["writable"]
+			if scoped := c.writes == WritesAnyChat || c.writes == WritesExistingChats; said != scoped || (scoped && writable != c.open) {
+				t.Errorf("chats.get writable %v (said %v), want %v", writable, said, c.open)
 			}
 			// A Chat the store does not hold stays shut either way.
 			if _, code := h.call("send", map[string]any{"chat": "fake##" + fakeAccount + "##nobody@fake", "key": "k2", "text": "fixture"}); code != protocol.CodeNotOwnChat {
 				t.Errorf("a Chat never sent answered %q", code)
 			}
 		})
+	}
+}
+
+// existing_chats writes to the Chats the Network sent, starts none and checks
+// no number: with a Session that could, both answer unsupported.
+func TestExistingChatsStartNoChat(t *testing.T) {
+	m := &fakeMaker{}
+	h := anyChatHarness(t, anyChatNet{writes: WritesExistingChats, maker: m})
+	if _, code := h.call("chats.create", map[string]any{"account": "fake:" + fakeAccount, "key": "c", "members": []string{"+15555550124"}}); code != protocol.CodeUnsupported {
+		t.Fatalf("chats.create answered %q, want unsupported", code)
+	}
+	if _, code := h.call("contacts.check", map[string]any{"account": "fake:" + fakeAccount, "phones": []string{"+15555550124"}}); code != protocol.CodeUnsupported {
+		t.Errorf("contacts.check answered %q, want unsupported", code)
+	}
+	if m.made != 0 || m.asked != 0 {
+		t.Errorf("the Network was asked to make %d Chats and check %d numbers", m.made, m.asked)
 	}
 }
 

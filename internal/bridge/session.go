@@ -119,6 +119,18 @@ func writesAnyChat(ad Adapter) bool {
 	return ok && w.WritesAnyChat()
 }
 
+// ExistingChatWriter is an Adapter whose Network lets writes reach any Chat
+// the Network has sent, as AnyChatWriter's do, but starts no Chat and checks
+// no numbers (decision of 2026-11-26). Instagram is one.
+type ExistingChatWriter interface {
+	WritesExistingChats() bool
+}
+
+func writesExistingChats(ad Adapter) bool {
+	w, ok := ad.(ExistingChatWriter)
+	return ok && w.WritesExistingChats() && !writesAnyChat(ad)
+}
+
 // CreatedChatWriter is an Adapter whose Network lets writes reach, besides
 // the own Chat, a one-to-one Chat chats.create gave (decision 39 of
 // 2026-11-24). LinkedIn is one.
@@ -172,6 +184,9 @@ type BackfillTuner interface {
 func (n *Network) Writes() string {
 	if writesAnyChat(n.Adapter) {
 		return core.WritesAnyChat
+	}
+	if writesExistingChats(n.Adapter) {
+		return core.WritesExistingChats
 	}
 	if _, ok := writesCreatedChats(n.Adapter); ok {
 		return core.WritesCreatedChats
@@ -501,14 +516,31 @@ func (s *Session) IsOwnChat(chat string) bool {
 
 // CanWrite implements core.ChatWriter. On a Network whose Adapter writes to
 // any Chat, a write may go to a Chat the store holds, which only the Network
-// can have sent, unless bridgev2 holds it as a message request.
+// can have sent, unless bridgev2 holds it as a message request. On a Network
+// that writes to the Chats it sent (Instagram), bridgev2 must also hold a
+// portal: a Chat with none, such as one a kept history joined into this
+// sign-in that the Network hasn't sent again, is shut, since nothing says
+// whether it is a request.
 func (s *Session) CanWrite(chat string) bool {
 	login := s.login()
 	if login == nil || chat == "" {
 		return false
 	}
 	key, ok := s.storedKey(chat)
-	return ok && s.anyChat(login, key) && !s.messageRequest(context.Background(), key)
+	return ok && s.anyChat(login, key) && (!writesExistingChats(s.ad) || s.heldPortal(context.Background(), key)) && !s.messageRequest(context.Background(), key)
+}
+
+// heldPortal reports whether bridgev2 holds a portal keyed key with a room,
+// which it makes when the Network sends the Chat with its info, message
+// request flag included. Any remote event, a typing notice or a receipt
+// among them, leaves a bare portal row with no room and no such flag, so a
+// row alone says nothing.
+func (s *Session) heldPortal(ctx context.Context, key networkid.PortalKey) bool {
+	if s.br == nil {
+		return false
+	}
+	portal, err := s.br.GetExistingPortalByKey(ctx, key)
+	return err == nil && portal != nil && portal.MXID != ""
 }
 
 // IsCreatedChat implements core.CreatedChats. On a Network whose Adapter
@@ -551,10 +583,11 @@ func (s *Session) storedKey(chat string) (networkid.PortalKey, bool) {
 	return networkid.PortalKey{ID: networkid.PortalID(chat), Receiver: networkid.UserLoginID(c.Receiver)}, true
 }
 
-// anyChat is deliver's half of CanWrite: the Adapter writes to any Chat, an
+// anyChat is deliver's half of CanWrite: the Adapter writes to any Chat (or
+// any Chat the Network has sent), an
 // account is signed in, and the store holds the portal under the same key.
 func (s *Session) anyChat(login *bridgev2.UserLogin, key networkid.PortalKey) bool {
-	if !writesAnyChat(s.ad) || login == nil || s.st == nil {
+	if !(writesAnyChat(s.ad) || writesExistingChats(s.ad)) || login == nil || s.st == nil {
 		return false
 	}
 	stored, ok := s.storedKey(string(key.ID))
@@ -826,6 +859,15 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 		// Network first, which also settles whether it is keyed per account.
 		return nil, errors.New("the Network has not sent this Chat")
 	}
+	// On a Network that writes to the Chats it sent (Instagram), where message
+	// requests are common, only the own Chat gets a portal made here. Any other
+	// Chat needs the one bridgev2 made when the Network sent it: a new portal
+	// would read as no message request whatever the Network holds, and would
+	// open writes to it. WhatsApp, which has no requests, still makes one, so
+	// its older history loads for a Chat a kept history joined.
+	if writesExistingChats(s.ad) && !s.ad.IsOwnChat(login, key.ID) && !s.heldPortal(ctx, key) {
+		return nil, errors.New("the Network has not sent this Chat to this sign-in")
+	}
 	portal, err := s.br.GetPortalByKey(ctx, key)
 	if err != nil {
 		return nil, err
@@ -847,8 +889,8 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 // It is the only call that hands bridgev2 something to send, so it repeats
 // the gate in core: an event for any room but the account's own Chat is
 // refused here, whatever the caller checked. On a Network whose Adapter
-// writes to any Chat (WhatsApp), a room for a Chat the store holds is let
-// through too, and on one whose Adapter writes to the Chats chats.create
+// writes to any Chat (WhatsApp) or any Chat it sent (Instagram), a room for
+// a Chat the store holds is let through too, and on one whose Adapter writes to the Chats chats.create
 // gave (LinkedIn), a room for such a Chat. The other exception is
 // reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that is
 // a message request is refused whatever else holds.
