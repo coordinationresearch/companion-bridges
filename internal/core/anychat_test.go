@@ -145,16 +145,19 @@ func TestAnyChatNeedsTheNetworkAndTheSession(t *testing.T) {
 	}
 }
 
-// existing_chats writes to the Chats the Network sent and starts none: with
-// a Session that could make one, chats.create still answers unsupported.
+// existing_chats writes to the Chats the Network sent, starts none and checks
+// no number: with a Session that could, both answer unsupported.
 func TestExistingChatsStartNoChat(t *testing.T) {
 	m := &fakeMaker{}
 	h := anyChatHarness(t, anyChatNet{writes: WritesExistingChats, maker: m})
 	if _, code := h.call("chats.create", map[string]any{"account": "fake:" + fakeAccount, "key": "c", "members": []string{"+15555550124"}}); code != protocol.CodeUnsupported {
 		t.Fatalf("chats.create answered %q, want unsupported", code)
 	}
-	if m.made != 0 {
-		t.Errorf("the Network was asked to make %d Chats", m.made)
+	if _, code := h.call("contacts.check", map[string]any{"account": "fake:" + fakeAccount, "phones": []string{"+15555550124"}}); code != protocol.CodeUnsupported {
+		t.Errorf("contacts.check answered %q, want unsupported", code)
+	}
+	if m.made != 0 || m.asked != 0 {
+		t.Errorf("the Network was asked to make %d Chats and check %d numbers", m.made, m.asked)
 	}
 }
 

@@ -68,9 +68,11 @@ runs it as a separate program and links none of its code.
 - On LinkedIn, starts a one-to-one Chat by profile ID (`chats.create`) and
   sends, reacts, sends files and marks read in a Chat it gave. This is the
   Owner's decision of 2026-11-24.
-- On Instagram, LinkedIn and X, sends, reacts, sends files and marks read
-  **only in the account's own "message yourself" Chat**, apart from
-  LinkedIn's Chats above. Every write passes one gate, `guardChat` in
+- On Instagram, sends, replies, reacts, edits, sends files and marks read in
+  any Chat Instagram sent that isn't a message request, and starts none. This
+  is the Owner's decision of 2026-11-26.
+- On LinkedIn and X, sends, reacts, sends files and marks read **only in the
+  account's own "message yourself" Chat**, apart from LinkedIn's Chats above. Every write passes one gate, `guardChat` in
   `internal/core/service.go`, and no flag or setting opens it. On LinkedIn
   and X, which have no such Chat, the one other write let through is a
   reaction, or its removal, on a message the account sent itself

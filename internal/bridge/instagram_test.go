@@ -589,6 +589,14 @@ func TestTwoInstagramAccountsInOneProgram(t *testing.T) {
 	if m := got["message"].(map[string]any); m["text"] != "fixture edit" {
 		t.Errorf("the edit was not stored: %v", m)
 	}
+
+	// In a Chat Instagram sent, with someone not signed in here, a send
+	// passes guardChat and is done (existing_chats).
+	sent := "instagram##" + igMain + "##" + igPerson
+	res, code = call("send", map[string]any{"chat": sent, "key": "k-sent", "text": "fixture text"})
+	if code != "" || res["status"] != core.StatusDone {
+		t.Fatalf("send in a Chat Instagram sent: %v %s", res, code)
+	}
 }
 
 // The connector's example leaves the fetch of older Chats off, which kept an

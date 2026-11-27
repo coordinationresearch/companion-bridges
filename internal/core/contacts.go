@@ -287,8 +287,10 @@ func (s *Service) contactsCheck(ctx context.Context, params json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
+	// Only a Network whose writes reach any Chat checks numbers: existing_chats
+	// promises none, whatever its Session can do.
 	cc, ok := sl.sess.(ContactChecker)
-	if !ok || !cc.ChecksPhones() {
+	if !ok || !cc.ChecksPhones() || WritesOf(s.networks[sl.network]) != WritesAnyChat {
 		return nil, protocol.Err(protocol.CodeUnsupported)
 	}
 	contacts, err := s.check(ctx, sl, cc, uniqueStrings(p.Phones))
