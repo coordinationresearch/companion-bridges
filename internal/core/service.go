@@ -945,6 +945,10 @@ type chatOut struct {
 	// CreatedChat is true for a Chat a chats.create on the account gave,
 	// which writes reach on a Network whose writes say created_chats.
 	CreatedChat bool `json:"created_chat,omitempty"`
+	// Writable is whether guardChat lets a write through to this Chat now:
+	// false for a message request, which no write may reach. Absent on a
+	// Network whose writes reach only the own Chat or created Chats.
+	Writable *bool `json:"writable,omitempty"`
 	// NameSource says where name came from, so an empty name is never
 	// mistaken for a name that has not loaded.
 	NameSource  string `json:"name_source"`
@@ -1036,6 +1040,10 @@ func (sl *slot) chatOut(c store.Chat) chatOut {
 	out := chatOut{ID: chatID(sl.network, account, c.ID), Account: accountID(sl.network, account), Chat: c, OwnChat: sl.sess != nil && sl.sess.IsOwnChat(c.ID)}
 	if cc, ok := sl.sess.(CreatedChats); ok && !out.OwnChat && WritesOf(sl.svc.networks[sl.network]) == WritesCreatedChats {
 		out.CreatedChat = cc.IsCreatedChat(c.ID)
+	}
+	if w := WritesOf(sl.svc.networks[sl.network]); w == WritesAnyChat || w == WritesExistingChats {
+		writable := sl.sess != nil && sl.svc.guardChat(sl, c.ID) == nil
+		out.Writable = &writable
 	}
 	out.MemberCount, _ = sl.st.MemberCount(c.ID)
 	out.MemberNames, _ = sl.st.MemberNames(c.ID, 4)

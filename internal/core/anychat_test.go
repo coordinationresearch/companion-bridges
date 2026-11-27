@@ -137,6 +137,13 @@ func TestAnyChatNeedsTheNetworkAndTheSession(t *testing.T) {
 			if got := hello["networks"].([]any)[0].(map[string]any)["writes"]; got != want {
 				t.Errorf("hello writes %v, want %s", got, want)
 			}
+			// chats.get says whether a write may go there, on a Network whose
+			// writes reach any Chat it sent, and says nothing on the others.
+			chat := h.ok("chats.get", map[string]any{"chat": otherChatID})["chat"].(map[string]any)
+			writable, said := chat["writable"]
+			if scoped := c.writes == WritesAnyChat || c.writes == WritesExistingChats; said != scoped || (scoped && writable != c.open) {
+				t.Errorf("chats.get writable %v (said %v), want %v", writable, said, c.open)
+			}
 			// A Chat the store does not hold stays shut either way.
 			if _, code := h.call("send", map[string]any{"chat": "fake##" + fakeAccount + "##nobody@fake", "key": "k2", "text": "fixture"}); code != protocol.CodeNotOwnChat {
 				t.Errorf("a Chat never sent answered %q", code)

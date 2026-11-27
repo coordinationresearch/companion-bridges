@@ -195,7 +195,9 @@ the Network sent that is not a message request, with no `chats.create` and no
 `contacts.check`), `created_chats` for `linkedin`, and `own_chat_only` for `x`.
 A caller that doesn't know a value treats it as `own_chat_only`. A Chat `chats.list` and `chats.get`
 give carries `created_chat: true` when writes reach it as one a
-`chats.create` gave. `contacts.check`, `chats.create` and `network.read` came after protocol 3
+`chats.create` gave, and, on a Network whose writes say `any_chat` or
+`existing_chats`, `writable`: whether a write may go there now, false for a
+message request. `contacts.check`, `chats.create` and `network.read` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
 no difference but the `writes` value and the `methods` list.
