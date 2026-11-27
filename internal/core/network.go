@@ -398,6 +398,21 @@ type Profile struct {
 	// Avatar is the picture's content URI, which File fetches. It never
 	// leaves the program: accounts gives only its opaque name.
 	Avatar string
+	// TeamName is the name of the workspace the account belongs to, on a
+	// Network where one sign-in is one workspace (Slack).
+	TeamName string
+}
+
+// MentionMarker is a Network whose messages say whether they mention the
+// account (Slack). Its Chat rows then carry unread_mentions, and its
+// messages mentions_me. On any other Network both are absent.
+type MentionMarker interface {
+	MarksMentions() bool
+}
+
+func marksMentions(n Network) bool {
+	mm, ok := n.(MentionMarker)
+	return ok && mm.MarksMentions()
 }
 
 // Profiler is a Session that knows its account's own profile. A Session that

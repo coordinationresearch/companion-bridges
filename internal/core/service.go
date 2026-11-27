@@ -956,7 +956,11 @@ type chatOut struct {
 	// picture does.
 	Avatar   string   `json:"avatar,omitempty"`
 	ReadUpTo *readOut `json:"read_up_to,omitempty"`
-	Last     *lastOut `json:"last,omitempty"`
+	// UnreadMentions counts the Chat's unread messages that mention the
+	// account, on a Network that marks mentions (MentionMarker). Elsewhere
+	// it is absent.
+	UnreadMentions *int     `json:"unread_mentions,omitempty"`
+	Last           *lastOut `json:"last,omitempty"`
 	// Members is set by chats.get only.
 	Members []memberOut `json:"members,omitempty"`
 }
@@ -1044,6 +1048,10 @@ func (sl *slot) chatOut(c store.Chat) chatOut {
 	}
 	if c.ReadID != "" {
 		out.ReadUpTo = &readOut{ID: c.ReadID, TS: c.ReadTS}
+	}
+	if marksMentions(sl.svc.networks[sl.network]) {
+		n, _ := sl.st.UnreadMentions(c.ID)
+		out.UnreadMentions = &n
 	}
 	out.Name, out.NameSource = sl.chatName(c)
 	// The newest message is read when the answer is made, so it is right
@@ -1282,6 +1290,9 @@ type accountOut struct {
 	Phone    string `json:"phone,omitempty"`
 	Email    string `json:"email,omitempty"`
 	Avatar   string `json:"avatar,omitempty"`
+	// TeamName is the workspace's name, on a Network where one sign-in is
+	// one workspace (Slack). Elsewhere it is absent.
+	TeamName string `json:"team_name,omitempty"`
 }
 
 func (sl *slot) accountOut(ctx context.Context) accountOut {
@@ -1294,7 +1305,7 @@ func (sl *slot) accountOut(ctx context.Context) accountOut {
 	out.Chats, out.Messages, _ = sl.st.Counts()
 	if p, ok := sl.sess.(Profiler); ok && out.State != StateSignedOut {
 		profile := p.Profile(ctx)
-		out.Name, out.Username, out.Phone, out.Email = profile.Name, profile.Username, profile.Phone, profile.Email
+		out.Name, out.Username, out.Phone, out.Email, out.TeamName = profile.Name, profile.Username, profile.Phone, profile.Email, profile.TeamName
 		if profile.Avatar != "" {
 			out.Avatar = avatarName(profile.Avatar)
 		}

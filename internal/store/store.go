@@ -150,6 +150,9 @@ type Chat struct {
 	// of its devices, and that message's time.
 	ReadID string `json:"-"`
 	ReadTS int64  `json:"-"`
+	// Channel is true for a channel, public or private, on a Network that
+	// has channels besides groups (Slack). Elsewhere it is false and absent.
+	Channel bool `json:"channel,omitempty"`
 }
 
 // File describes a message's attachment. URI is the program's own pointer
@@ -205,6 +208,10 @@ type Message struct {
 	EditedTS  int64      `json:"edited_ts,omitempty"`
 	Gone      bool       `json:"gone,omitempty"`
 	Reactions []Reaction `json:"reactions,omitempty"`
+	// MentionsMe is true for a message from someone else that mentions the
+	// account, on a Network whose messages say so (Slack). It is kept for
+	// the message, so every part of it carries it.
+	MentionsMe bool `json:"mentions_me,omitempty"`
 }
 
 // Store is one account's messages.db.
@@ -244,6 +251,15 @@ func Open(path string) (*Store, error) {
 	// (MarkCreated). It is made here and not in a migration step for the same
 	// reason: an earlier head opens the folder and never reads the table.
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS created_chats (chat TEXT PRIMARY KEY, ts INTEGER NOT NULL)`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// channels holds the Chats that are channels on a Network that has them
+	// besides groups (Slack), and mentions the messages that mention the
+	// account (MarkChannel, Message.MentionsMe). They are made here for the
+	// same reason as created_chats.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS channels (chat TEXT PRIMARY KEY);
+		CREATE TABLE IF NOT EXISTS mentions (chat TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY (chat, message))`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -322,7 +338,7 @@ func (s *Store) DeleteChat(id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM chats WHERE id = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`, `DELETE FROM created_chats WHERE chat = ?`} {
+	for _, q := range []string{`DELETE FROM chats WHERE id = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`, `DELETE FROM created_chats WHERE chat = ?`, `DELETE FROM channels WHERE chat = ?`, `DELETE FROM mentions WHERE chat = ?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
@@ -352,9 +368,13 @@ func (s *Store) IsCreated(chat string) bool {
 
 const chatCols = `id, receiver, name, kind, unread, last_ts, muted_until, tag, avatar, read_id, read_ts`
 
+// chatRead is what a read of a Chat selects: its columns, and whether it is
+// a channel.
+const chatRead = chatCols + `, EXISTS (SELECT 1 FROM channels WHERE channels.chat = chats.id)`
+
 func scanChat(row interface{ Scan(...any) error }) (*Chat, error) {
 	var c Chat
-	err := row.Scan(&c.ID, &c.Receiver, &c.Name, &c.Kind, &c.Unread, &c.LastTS, &c.MutedUntil, &c.Tag, &c.Avatar, &c.ReadID, &c.ReadTS)
+	err := row.Scan(&c.ID, &c.Receiver, &c.Name, &c.Kind, &c.Unread, &c.LastTS, &c.MutedUntil, &c.Tag, &c.Avatar, &c.ReadID, &c.ReadTS, &c.Channel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -363,7 +383,7 @@ func scanChat(row interface{ Scan(...any) error }) (*Chat, error) {
 
 // GetChat returns a Chat, or nil when there is none.
 func (s *Store) GetChat(id string) (*Chat, error) {
-	return scanChat(s.db.QueryRow(`SELECT `+chatCols+` FROM chats WHERE id = ?`, id))
+	return scanChat(s.db.QueryRow(`SELECT `+chatRead+` FROM chats WHERE id = ?`, id))
 }
 
 // ChatCursor names the last Chat of a page. The next page starts after it.
@@ -379,9 +399,9 @@ func (s *Store) ListChats(after *ChatCursor, limit int) ([]Chat, error) {
 	var rows *sql.Rows
 	var err error
 	if after == nil {
-		rows, err = s.db.Query(`SELECT `+chatCols+` FROM chats ORDER BY last_ts DESC, id LIMIT ?`, limit)
+		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats ORDER BY last_ts DESC, id LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT `+chatCols+` FROM chats WHERE last_ts < ? OR (last_ts = ? AND id > ?)
+		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats WHERE last_ts < ? OR (last_ts = ? AND id > ?)
 			ORDER BY last_ts DESC, id LIMIT ?`, after.TS, after.TS, after.ID, limit)
 	}
 	if err != nil {
@@ -444,6 +464,11 @@ func (s *Store) InsertMessages(msgs []Message, countUnread bool) (int, error) {
 			continue
 		}
 		added++
+		if m.MentionsMe {
+			if _, err := tx.Exec(`INSERT INTO mentions (chat, message) VALUES (?, ?) ON CONFLICT DO NOTHING`, m.Chat, m.ID); err != nil {
+				return 0, err
+			}
+		}
 		unread := 0
 		if countUnread && !m.FromMe {
 			unread = 1
@@ -457,11 +482,15 @@ func (s *Store) InsertMessages(msgs []Message, countUnread bool) (int, error) {
 
 const msgCols = `chat, id, part, ref, sender, from_me, ts, kind, text, reply_to, file, edited_ts, gone`
 
+// msgRead is what a read of a message part selects: its columns, and
+// whether the message mentions the account.
+const msgRead = msgCols + `, EXISTS (SELECT 1 FROM mentions WHERE mentions.chat = messages.chat AND mentions.message = messages.id)`
+
 func scanMessage(row interface{ Scan(...any) error }) (*Message, error) {
 	var m Message
 	var fromMe, gone int
 	var file string
-	err := row.Scan(&m.Chat, &m.ID, &m.Part, &m.Ref, &m.Sender, &fromMe, &m.TS, &m.Kind, &m.Text, &m.ReplyTo, &file, &m.EditedTS, &gone)
+	err := row.Scan(&m.Chat, &m.ID, &m.Part, &m.Ref, &m.Sender, &fromMe, &m.TS, &m.Kind, &m.Text, &m.ReplyTo, &file, &m.EditedTS, &gone, &m.MentionsMe)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -515,7 +544,7 @@ func (s *Store) ReactionPart(chat, message, part string) string {
 
 // GetMessage returns one message part, or nil.
 func (s *Store) GetMessage(chat, id, part string) (*Message, error) {
-	m, err := scanMessage(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE chat = ? AND id = ? AND part = ?`, chat, id, part))
+	m, err := scanMessage(s.db.QueryRow(`SELECT `+msgRead+` FROM messages WHERE chat = ? AND id = ? AND part = ?`, chat, id, part))
 	if err != nil {
 		return nil, err
 	}
@@ -525,7 +554,7 @@ func (s *Store) GetMessage(chat, id, part string) (*Message, error) {
 // FirstPart returns the first part of a message, the one with the lowest
 // part ID, or nil.
 func (s *Store) FirstPart(chat, id string) (*Message, error) {
-	m, err := scanMessage(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE chat = ? AND id = ? ORDER BY part LIMIT 1`, chat, id))
+	m, err := scanMessage(s.db.QueryRow(`SELECT `+msgRead+` FROM messages WHERE chat = ? AND id = ? ORDER BY part LIMIT 1`, chat, id))
 	if err != nil {
 		return nil, err
 	}
@@ -543,7 +572,7 @@ func (s *Store) MessageByRef(ref string) (*Message, error) {
 	if ref == "" {
 		return nil, nil
 	}
-	m, err := scanMessage(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE ref = ? LIMIT 1`, ref))
+	m, err := scanMessage(s.db.QueryRow(`SELECT `+msgRead+` FROM messages WHERE ref = ? LIMIT 1`, ref))
 	if err != nil {
 		return nil, err
 	}
@@ -554,12 +583,38 @@ func (s *Store) MessageByRef(ref string) (*Message, error) {
 // Page lists first, or nil. A removed message still counts: it is the
 // newest thing that happened in the Chat.
 func (s *Store) NewestMessage(chat string) (*Message, error) {
-	return scanMessage(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE chat = ? ORDER BY ts DESC, id DESC, part LIMIT 1`, chat))
+	return scanMessage(s.db.QueryRow(`SELECT `+msgRead+` FROM messages WHERE chat = ? ORDER BY ts DESC, id DESC, part LIMIT 1`, chat))
 }
 
 // LatestMessage returns a Chat's newest message, or nil.
 func (s *Store) LatestMessage(chat string) (*Message, error) {
-	return scanMessage(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE chat = ? ORDER BY ts DESC, id DESC LIMIT 1`, chat))
+	return scanMessage(s.db.QueryRow(`SELECT `+msgRead+` FROM messages WHERE chat = ? ORDER BY ts DESC, id DESC LIMIT 1`, chat))
+}
+
+// UnreadMentions counts a Chat's unread messages that mention the account:
+// among its newest messages from other people, as many as its unread count,
+// the ones newer than how far the account has read, not removed, and
+// mentioning it.
+func (s *Store) UnreadMentions(chat string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM (
+			SELECT id, MAX(ts) AS ts FROM messages WHERE chat = ?1 AND from_me = 0 AND gone = 0
+			GROUP BY id ORDER BY ts DESC, id DESC LIMIT COALESCE((SELECT unread FROM chats WHERE id = ?1), 0)
+		) u
+		WHERE u.ts > COALESCE((SELECT read_ts FROM chats WHERE id = ?1), 0)
+			AND EXISTS (SELECT 1 FROM mentions WHERE chat = ?1 AND message = u.id)`, chat).Scan(&n)
+	return n, err
+}
+
+// MarkChannel records whether a stored Chat is a channel, on a Network that
+// has channels besides groups. It never makes a Chat.
+func (s *Store) MarkChannel(chat string, channel bool) error {
+	if !channel {
+		_, err := s.db.Exec(`DELETE FROM channels WHERE chat = ?`, chat)
+		return err
+	}
+	_, err := s.db.Exec(`INSERT INTO channels (chat) SELECT id FROM chats WHERE id = ? ON CONFLICT DO NOTHING`, chat)
+	return err
 }
 
 // UnreadAfter counts a Chat's messages from other people that are newer
@@ -586,10 +641,10 @@ func (s *Store) Page(chat string, after *MessageCursor, limit int) ([]Message, e
 	var rows *sql.Rows
 	var err error
 	if after == nil {
-		rows, err = s.db.Query(`SELECT `+msgCols+` FROM messages WHERE chat = ?
+		rows, err = s.db.Query(`SELECT `+msgRead+` FROM messages WHERE chat = ?
 			ORDER BY ts DESC, id DESC, part LIMIT ?`, chat, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT `+msgCols+` FROM messages
+		rows, err = s.db.Query(`SELECT `+msgRead+` FROM messages
 			WHERE chat = ? AND (ts < ? OR (ts = ? AND id < ?) OR (ts = ? AND id = ? AND part > ?))
 			ORDER BY ts DESC, id DESC, part LIMIT ?`, chat, after.TS, after.TS, after.ID, after.TS, after.ID, after.Part, limit)
 	}
@@ -825,7 +880,7 @@ func (s *Store) RemoveMember(chat string, m Member) (bool, error) {
 
 // ChatsWithoutMembers lists the Chats of one kind that have no member stored.
 func (s *Store) ChatsWithoutMembers(kind string) ([]Chat, error) {
-	rows, err := s.db.Query(`SELECT `+chatCols+` FROM chats WHERE kind = ? AND NOT EXISTS (SELECT 1 FROM members WHERE chat = chats.id)`, kind)
+	rows, err := s.db.Query(`SELECT `+chatRead+` FROM chats WHERE kind = ? AND NOT EXISTS (SELECT 1 FROM members WHERE chat = chats.id)`, kind)
 	if err != nil {
 		return nil, err
 	}

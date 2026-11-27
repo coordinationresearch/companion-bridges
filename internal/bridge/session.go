@@ -135,6 +135,33 @@ func writesCreatedChats(ad Adapter) (CreatedChatWriter, bool) {
 	return w, true
 }
 
+// WorkspaceNetwork is an Adapter whose Network is Slack's shape: one
+// sign-in is one workspace, a workspace has channels besides groups, and a
+// message says whom it mentions. Its Chat rows say which are channels, its
+// messages whether they mention the account, and its account its
+// workspace's name.
+type WorkspaceNetwork interface {
+	// TeamName is the name of the workspace login belongs to, or "".
+	TeamName(ctx context.Context, login *bridgev2.UserLogin) string
+}
+
+func workspaceNetwork(ad Adapter) (WorkspaceNetwork, bool) {
+	w, ok := ad.(WorkspaceNetwork)
+	return w, ok
+}
+
+// MarksMentions implements core.MentionMarker.
+func (n *Network) MarksMentions() bool {
+	_, ok := workspaceNetwork(n.Adapter)
+	return ok
+}
+
+// BackfillTuner is an Adapter that changes the history settings every
+// account folder runs with, for its Network alone.
+type BackfillTuner interface {
+	TuneBackfill(cfg *bridgeconfig.BackfillConfig)
+}
+
 // Writes implements core.WriteScope.
 func (n *Network) Writes() string {
 	if writesAnyChat(n.Adapter) {
@@ -232,6 +259,15 @@ func bridgeConfig() *bridgeconfig.BridgeConfig {
 	}
 }
 
+// bridgeConfigFor is bridgeConfig with the Adapter's own history settings.
+func bridgeConfigFor(ad Adapter) *bridgeconfig.BridgeConfig {
+	cfg := bridgeConfig()
+	if t, ok := ad.(BackfillTuner); ok {
+		t.TuneBackfill(&cfg.Backfill)
+	}
+	return cfg
+}
+
 // Open starts the bridge in dir. It connects any account already signed in there.
 func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink core.Sink) (core.Session, error) {
 	raw, err := store.OpenDB(filepath.Join(dir, "bridge.db"))
@@ -254,10 +290,12 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 	}
 	s := &Session{ad: n.Adapter, conn: conn, st: st, dir: dir, watched: map[*bridgev2.UserLogin]bool{}}
 	s.mx = &matrix{st: st, sink: sink, dir: dir}
+	_, s.mx.channels = workspaceNetwork(n.Adapter)
+	s.mx.mentions = s.mx.channels
 	s.mx.percent.Store(-1)
 	s.mx.isOwn = s.isOwnUser
 	s.mx.self = s.selfUser
-	s.br = bridgev2.NewBridge(networkid.BridgeID(n.Adapter.Name()), db, log, bridgeConfig(), s.mx, conn, commands.NewProcessor)
+	s.br = bridgev2.NewBridge(networkid.BridgeID(n.Adapter.Name()), db, log, bridgeConfigFor(n.Adapter), s.mx, conn, commands.NewProcessor)
 	if dm, ok := conn.(bridgev2.DirectMediableNetwork); ok {
 		// Files stay with the Network until file.get asks for one.
 		dm.SetUseDirectMedia()
@@ -413,6 +451,9 @@ func (s *Session) Profile(ctx context.Context) core.Profile {
 				out.Avatar = string(ghost.AvatarMXC)
 			}
 		}
+	}
+	if w, ok := workspaceNetwork(s.ad); ok {
+		out.TeamName = w.TeamName(ctx, login)
 	}
 	return out
 }

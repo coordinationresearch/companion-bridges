@@ -84,6 +84,14 @@ type matrix struct {
 	percent atomic.Int64
 	calls   tally
 	notes   memberNotes
+	// channels is set on a Network with channels besides groups (Slack): a
+	// Chat bridgev2 types as neither one-to-one nor a group DM is marked a
+	// channel, and the workspace's own space makes no Chat.
+	channels bool
+	// mentions is set on a Network whose messages say who they mention
+	// (Slack): a message from someone else that mentions the account is
+	// marked so.
+	mentions bool
 }
 
 // memberNoteDelay is how long member changes in one Chat are gathered into
@@ -562,6 +570,7 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			kind = KindPoll
 		}
 		msg := in.message(meta, ref, ts, kind, text, file)
+		msg.MentionsMe = in.mentionsMe(parsed, msg.FromMe)
 		if batch != nil {
 			*batch = append(*batch, msg)
 			return nil
@@ -642,6 +651,30 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 		}
 		return in.insert(msg)
 	}
+}
+
+// mentionsMe reports whether a message from someone else mentions the
+// account, on a Network whose messages say so: it names the account's own
+// user, as the Owner or as the account's own ghost, which a user group the
+// account is in also does, or the whole room, which @here, @channel and
+// @everyone do. The account's own message never counts.
+func (in *ingest) mentionsMe(c *event.MessageEventContent, fromMe bool) bool {
+	m := in.m
+	if !m.mentions || fromMe || c == nil || c.Mentions == nil {
+		return false
+	}
+	if c.Mentions.Room {
+		return true
+	}
+	for _, user := range c.Mentions.UserIDs {
+		if user == ownerMXID {
+			return true
+		}
+		if ghost, ok := m.ParseGhostMXID(user); ok && m.isOwn != nil && m.isOwn(ghost) {
+			return true
+		}
+	}
+	return false
 }
 
 // message builds the row for a message the connector named.
@@ -786,6 +819,15 @@ func (a *api) SendState(ctx context.Context, roomID id.RoomID, eventType event.T
 				a.m.calls.hit("avatar dropped: Chat not stored")
 			}
 		}
+	case eventType == event.StateBridge && a.m.channels:
+		// bridgev2 sends the room's bridge info again when its type changes.
+		parse(eventType, content)
+		if info, ok := content.Parsed.(*event.BridgeEventContent); ok {
+			if c, err := a.m.st.GetChat(string(key.ID)); err == nil && c != nil && c.Channel != isChannel(info.BeeperRoomTypeV2) {
+				a.m.st.MarkChannel(string(key.ID), isChannel(info.BeeperRoomTypeV2))
+				a.m.sink.ChatChanged(string(key.ID), "kind")
+			}
+		}
 	case eventType == event.StateMember:
 		// bridgev2 reports each member of a Chat it already made this way:
 		// the state key is the member, and the membership says whether they
@@ -815,17 +857,26 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 		a.m.calls.hit("CreateRoom with no Chat")
 		return id.RoomID("!x" + hashID(req.Name, fmt.Sprint(time.Now().UnixNano())) + ":" + serverName), nil
 	}
+	if a.m.channels && req.CreationContent["type"] == event.RoomTypeSpace {
+		// The workspace itself, which holds its Chats as a space, is no Chat.
+		a.m.calls.hit("CreateRoom space (no Chat)")
+		return room, nil
+	}
 	kind := "group"
 	if req.IsDirect {
 		kind = "dm"
 	}
 	a.m.calls.hit("CreateRoom " + kind)
-	name, avatar := req.Name, ""
+	name, avatar, roomType := req.Name, "", ""
 	for _, st := range req.InitialState {
 		if st == nil {
 			continue
 		}
 		switch parsed := st.Content.Parsed.(type) {
+		case *event.BridgeEventContent:
+			if st.Type == event.StateBridge {
+				roomType = parsed.BeeperRoomTypeV2
+			}
 		case *event.RoomNameEventContent:
 			if st.Type == event.StateRoomName && parsed.Name != "" {
 				name = parsed.Name
@@ -845,6 +896,9 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 	}
 	if avatar != "" {
 		a.m.st.SetChatAvatar(chat, avatar)
+	}
+	if a.m.channels {
+		a.m.st.MarkChannel(chat, isChannel(roomType))
 	}
 	// bridgev2 hands over a new Chat's whole member list with the room.
 	initial := req.BeeperInitialMembers
@@ -867,9 +921,19 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 	return room, nil
 }
 
+// isChannel reports whether bridgev2's room type, as its bridge info gives
+// it, is a channel's: neither one-to-one, a group DM nor a space.
+func isChannel(roomType string) bool {
+	return roomType == string(database.RoomTypeDefault)
+}
+
 func (a *api) DeleteRoom(ctx context.Context, roomID id.RoomID, puppetsOnly bool) error {
 	a.m.calls.hit("DeleteRoom")
 	if key, ok := portalKeyFor(roomID); ok && !puppetsOnly {
+		if c, err := a.m.st.GetChat(string(key.ID)); a.m.channels && err == nil && c == nil {
+			// A room with no Chat, such as the workspace's space, goes unsaid.
+			return nil
+		}
 		a.m.st.DeleteChat(string(key.ID))
 		a.m.sink.ChatGone(string(key.ID))
 	}

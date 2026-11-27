@@ -35,6 +35,8 @@ var joinSteps = []string{
 	`INSERT INTO main.members (chat, member, is_self) SELECT k.chat, k.member, k.is_self FROM kept.members k
 		WHERE NOT (k.is_self = 1 AND EXISTS (SELECT 1 FROM main.members m WHERE m.chat = k.chat AND m.is_self = 1))
 		ON CONFLICT DO NOTHING`,
+	`INSERT INTO main.channels (chat) SELECT chat FROM kept.channels WHERE true ON CONFLICT DO NOTHING`,
+	`INSERT INTO main.mentions (chat, message) SELECT chat, message FROM kept.mentions WHERE true ON CONFLICT DO NOTHING`,
 	`INSERT INTO main.contacts (id, name) SELECT id, name FROM kept.contacts WHERE true
 		ON CONFLICT (id) DO UPDATE SET name = CASE WHEN name = '' THEN excluded.name ELSE name END`,
 }
