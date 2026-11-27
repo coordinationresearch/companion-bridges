@@ -926,10 +926,11 @@ their newest messages are all in, and longer with threads, one more call
 each, and with the background queue's pages, which share the same pace.
 
 The workspace's own space is no Chat. A thread reply is stored as a message
-of its Chat whose `reply_to` is the thread's first message, and it counts
-toward the Chat's `unread` as any message does. Reading a thread in Slack
-changes nothing here: the Chat's `read_up_to` and `unread` move only when the
-Chat itself is read.
+of its Chat whose `reply_to` is the thread's first message. As in Slack, a
+reply kept in its thread counts toward neither the Chat's `unread` nor its
+`unread_mentions`; one also sent to the channel counts as any message does.
+Reading a thread in Slack changes nothing here: the Chat's `read_up_to` and
+`unread` move only when the Chat itself is read.
 
 `--debug-log` holds Slack's logs only down to debug level. At trace level
 the connector turns on slackgo's own debug, which writes each of Slack's

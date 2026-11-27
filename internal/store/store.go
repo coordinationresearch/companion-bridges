@@ -212,6 +212,11 @@ type Message struct {
 	// account, on a Network whose messages say so (Slack). It is kept for
 	// the message, so every part of it carries it.
 	MentionsMe bool `json:"mentions_me,omitempty"`
+	// ThreadOnly is true for a reply in a thread that was not also sent to
+	// the Chat itself, on a Network that has threads (Slack). Such a reply
+	// counts toward neither the Chat's unread nor its unread mentions, as on
+	// the Network. It is written with the message and never read back.
+	ThreadOnly bool `json:"-"`
 }
 
 // Store is one account's messages.db.
@@ -255,11 +260,13 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	// channels holds the Chats that are channels on a Network that has them
-	// besides groups (Slack), and mentions the messages that mention the
-	// account (MarkChannel, Message.MentionsMe). They are made here for the
+	// besides groups (Slack), mentions the messages that mention the account
+	// and thread_replies the replies kept in their thread (MarkChannel,
+	// Message.MentionsMe, Message.ThreadOnly). They are made here for the
 	// same reason as created_chats.
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS channels (chat TEXT PRIMARY KEY);
-		CREATE TABLE IF NOT EXISTS mentions (chat TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY (chat, message))`); err != nil {
+		CREATE TABLE IF NOT EXISTS mentions (chat TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY (chat, message));
+		CREATE TABLE IF NOT EXISTS thread_replies (chat TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY (chat, message))`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -338,7 +345,7 @@ func (s *Store) DeleteChat(id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM chats WHERE id = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`, `DELETE FROM created_chats WHERE chat = ?`, `DELETE FROM channels WHERE chat = ?`, `DELETE FROM mentions WHERE chat = ?`} {
+	for _, q := range []string{`DELETE FROM chats WHERE id = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`, `DELETE FROM created_chats WHERE chat = ?`, `DELETE FROM channels WHERE chat = ?`, `DELETE FROM mentions WHERE chat = ?`, `DELETE FROM thread_replies WHERE chat = ?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
@@ -442,7 +449,8 @@ func decodeFile(s string) *File {
 
 // InsertMessages adds messages that are not stored yet and returns how many
 // parts were new. With countUnread, each new message from someone else adds
-// one to the Chat's unread count, once for all its parts.
+// one to the Chat's unread count, once for all its parts, unless it is a
+// reply kept in its thread.
 func (s *Store) InsertMessages(msgs []Message, countUnread bool) (int, error) {
 	if len(msgs) == 0 {
 		return 0, nil
@@ -476,8 +484,13 @@ func (s *Store) InsertMessages(msgs []Message, countUnread bool) (int, error) {
 				return 0, err
 			}
 		}
+		if m.ThreadOnly {
+			if _, err := tx.Exec(`INSERT INTO thread_replies (chat, message) VALUES (?, ?) ON CONFLICT DO NOTHING`, m.Chat, m.ID); err != nil {
+				return 0, err
+			}
+		}
 		unread := 0
-		if countUnread && !m.FromMe && parts == 1 {
+		if countUnread && !m.FromMe && !m.ThreadOnly && parts == 1 {
 			unread = 1
 		}
 		if _, err := tx.Exec(`UPDATE chats SET last_ts = MAX(last_ts, ?), unread = unread + ? WHERE id = ?`, m.TS, unread, m.Chat); err != nil {
@@ -604,13 +617,15 @@ func (s *Store) LatestMessage(chat string) (*Message, error) {
 // mention it. Each message counts once however many parts it has, as in
 // UnreadAfter. The unread count bounds it because history can arrive read
 // with no read point: those mentions are older than the unread messages.
-// A Chat with nothing unread costs no read of its messages.
+// A reply kept in its thread is not unread, as in UnreadAfter. A Chat with
+// nothing unread costs no read of its messages.
 func (s *Store) UnreadMentions(chat string) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM (
 			SELECT id, MAX(ts) AS ts FROM messages
 			WHERE chat = ?1 AND from_me = 0 AND gone = 0
 				AND (SELECT unread FROM chats WHERE id = ?1) > 0
+				AND NOT EXISTS (SELECT 1 FROM thread_replies t WHERE t.chat = ?1 AND t.message = messages.id)
 				AND ts > COALESCE((SELECT read_ts FROM chats WHERE id = ?1), 0)
 			GROUP BY id ORDER BY ts DESC, id DESC LIMIT COALESCE((SELECT unread FROM chats WHERE id = ?1), 0)
 		) u
@@ -630,10 +645,13 @@ func (s *Store) MarkChannel(chat string, channel bool) error {
 }
 
 // UnreadAfter counts a Chat's messages from other people that are newer
-// than ts and not removed.
+// than ts and not removed. A reply kept in its thread is not counted: on
+// Slack only a read of the thread reads it, and a thread read never moves
+// the Chat's read point.
 func (s *Store) UnreadAfter(chat string, ts int64) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(DISTINCT id) FROM messages WHERE chat = ? AND ts > ? AND from_me = 0 AND gone = 0`, chat, ts).Scan(&n)
+	err := s.db.QueryRow(`SELECT COUNT(DISTINCT id) FROM messages WHERE chat = ?1 AND ts > ?2 AND from_me = 0 AND gone = 0
+		AND NOT EXISTS (SELECT 1 FROM thread_replies t WHERE t.chat = ?1 AND t.message = messages.id)`, chat, ts).Scan(&n)
 	return n, err
 }
 

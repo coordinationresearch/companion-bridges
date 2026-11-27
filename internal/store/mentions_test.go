@@ -5,10 +5,10 @@ import (
 	"testing"
 )
 
-// A channel mark and a message's mention are kept with the store, read back
-// with the Chat and the message, removed with the Chat, and carried by a
-// join. A Chat that is no channel and a message that mentions no one read
-// as before.
+// A channel mark, a message's mention and a reply's thread mark are kept
+// with the store, read back with the Chat and the message or kept out of
+// its unread, removed with the Chat, and carried by a join. A Chat that is
+// no channel and a message that mentions no one read as before.
 func TestChannelsAndMentionsAreKept(t *testing.T) {
 	dir := t.TempDir()
 	st, err := Open(filepath.Join(dir, "messages.db"))
@@ -43,12 +43,22 @@ func TestChannelsAndMentionsAreKept(t *testing.T) {
 	msgs := []Message{
 		{Chat: "T0INVENTED-C0INVENTED", ID: "1000.000001", Sender: "t0invented-u0someone", TS: 1000, Kind: "text", Text: "invented", MentionsMe: true},
 		{Chat: "T0INVENTED-C0INVENTED", ID: "2000.000001", Sender: "t0invented-u0someone", TS: 2000, Kind: "text", Text: "invented"},
+		{Chat: "T0INVENTED-C0INVENTED", ID: "3000.000001", Sender: "t0invented-u0someone", TS: 3000, Kind: "text", Text: "invented", MentionsMe: true, ThreadOnly: true},
 	}
 	if _, err := st.InsertMessages(msgs, true); err != nil {
 		t.Fatal(err)
 	}
+	if c, _ := st.GetChat("T0INVENTED-C0INVENTED"); c == nil || c.Unread != 2 {
+		t.Errorf("a reply kept in its thread counted: %+v", c)
+	}
+	if n, _ := st.UnreadAfter("T0INVENTED-C0INVENTED", 0); n != 2 {
+		t.Errorf("unread after: %d, want 2", n)
+	}
+	if n, _ := st.UnreadMentions("T0INVENTED-C0INVENTED"); n != 1 {
+		t.Errorf("unread mentions: %d, want 1", n)
+	}
 	page, _ := st.Page("T0INVENTED-C0INVENTED", nil, 10)
-	if len(page) != 2 || page[0].MentionsMe || !page[1].MentionsMe {
+	if len(page) != 3 || page[1].MentionsMe || !page[2].MentionsMe {
 		t.Fatalf("page: %+v", page)
 	}
 	if m, _ := st.GetMessage("T0INVENTED-C0INVENTED", "1000.000001", ""); m == nil || !m.MentionsMe {
@@ -71,6 +81,9 @@ func TestChannelsAndMentionsAreKept(t *testing.T) {
 	if m, _ := other.GetMessage("T0INVENTED-C0INVENTED", "1000.000001", ""); m == nil || !m.MentionsMe {
 		t.Errorf("after the join: %+v", m)
 	}
+	if n, _ := other.UnreadAfter("T0INVENTED-C0INVENTED", 0); n != 2 {
+		t.Errorf("after the join, unread after: %d, want 2", n)
+	}
 
 	// Unmarking and removing the Chat clear both.
 	if err := other.MarkChannel("T0INVENTED-C0INVENTED", false); err != nil {
@@ -83,11 +96,12 @@ func TestChannelsAndMentionsAreKept(t *testing.T) {
 	if err := other.DeleteChat("T0INVENTED-C0INVENTED"); err != nil {
 		t.Fatal(err)
 	}
-	var channels, mentions int
+	var channels, mentions, replies int
 	other.db.QueryRow(`SELECT COUNT(*) FROM channels`).Scan(&channels)
 	other.db.QueryRow(`SELECT COUNT(*) FROM mentions`).Scan(&mentions)
-	if channels != 0 || mentions != 0 {
-		t.Errorf("after removing the Chat: %d channel marks, %d mentions", channels, mentions)
+	other.db.QueryRow(`SELECT COUNT(*) FROM thread_replies`).Scan(&replies)
+	if channels != 0 || mentions != 0 || replies != 0 {
+		t.Errorf("after removing the Chat: %d channel marks, %d mentions, %d thread replies", channels, mentions, replies)
 	}
 }
 

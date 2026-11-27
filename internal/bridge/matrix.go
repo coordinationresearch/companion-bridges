@@ -92,6 +92,10 @@ type matrix struct {
 	// (Slack): a message from someone else that mentions the account is
 	// marked so.
 	mentions bool
+	// threads is set on a Network whose Chats keep replies in threads
+	// (Slack): a reply that was not also sent to the Chat is kept out of
+	// the Chat's unread, as on the Network.
+	threads bool
 }
 
 // memberNoteDelay is how long member changes in one Chat are gathered into
@@ -564,6 +568,7 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			msg := in.message(meta, replaces, ts, kind, text, file)
 			msg.EditedTS = ts.UnixMilli()
 			msg.MentionsMe = in.mentionsMe(edited, msg.FromMe)
+			msg.ThreadOnly = in.threadOnly(meta, edited)
 			return in.insert(msg)
 		}
 		if meta == nil {
@@ -579,6 +584,7 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 		}
 		msg := in.message(meta, ref, ts, kind, text, file)
 		msg.MentionsMe = in.mentionsMe(parsed, msg.FromMe)
+		msg.ThreadOnly = in.threadOnly(meta, parsed)
 		if batch != nil {
 			*batch = append(*batch, msg)
 			return nil
@@ -683,6 +689,13 @@ func (in *ingest) mentionsMe(c *event.MessageEventContent, fromMe bool) bool {
 		}
 	}
 	return false
+}
+
+// threadOnly reports whether a message is a reply kept in its thread, on a
+// Network whose Chats have threads: it has a thread root and was not also
+// sent to the Chat (Slack's "Also send to channel").
+func (in *ingest) threadOnly(meta *database.Message, c *event.MessageEventContent) bool {
+	return in.m.threads && meta != nil && meta.ThreadRoot != "" && (c == nil || !c.BeeperBroadcastOutsideThread)
 }
 
 // message builds the row for a message the connector named.
@@ -974,9 +987,11 @@ func (a *api) MarkRead(ctx context.Context, roomID id.RoomID, eventID id.EventID
 // thread (Slack's thread_marked) is counted and dropped. Without it bridgev2
 // sends the thread's last read reply to MarkRead, which would move the
 // Chat's read point to that reply: back, so the channel's newer messages
-// read as unread again, or forward past messages still unread. A thread
-// reply counts toward its Chat's unread as any message does, and only a
-// read of the Chat itself reads it.
+// read as unread again, or forward past messages still unread. A reply kept
+// in its thread counts toward neither the Chat's unread nor its unread
+// mentions (threadOnly), as on Slack, so a thread read has nothing of the
+// Chat's to clear. A reply also sent to the Chat counts as any message does,
+// and only a read of the Chat reads it.
 func (a *api) MarkThreadRead(ctx context.Context, roomID id.RoomID, eventID id.EventID, ts time.Time, threadID id.EventID) error {
 	a.m.calls.hit("MarkThreadRead (dropped)")
 	return nil

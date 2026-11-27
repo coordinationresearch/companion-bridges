@@ -301,6 +301,7 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 	s.mx = &matrix{st: st, sink: sink, dir: dir}
 	_, s.mx.channels = workspaceNetwork(n.Adapter)
 	s.mx.mentions = s.mx.channels
+	s.mx.threads = s.mx.channels
 	s.mx.percent.Store(-1)
 	s.mx.isOwn = s.isOwnUser
 	s.mx.self = s.selfUser
