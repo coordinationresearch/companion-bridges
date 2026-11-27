@@ -465,14 +465,26 @@ func (s *Session) IsOwnChat(chat string) bool {
 
 // CanWrite implements core.ChatWriter. On a Network whose Adapter writes to
 // any Chat, a write may go to a Chat the store holds, which only the Network
-// can have sent, unless bridgev2 holds it as a message request.
+// can have sent, and bridgev2 holds a portal for, unless that portal is a
+// message request. A Chat with no portal, such as one a kept history joined
+// into this sign-in that the Network hasn't sent again, is shut: nothing
+// says whether it is a request.
 func (s *Session) CanWrite(chat string) bool {
 	login := s.login()
 	if login == nil || chat == "" {
 		return false
 	}
 	key, ok := s.storedKey(chat)
-	return ok && s.anyChat(login, key) && !s.messageRequest(context.Background(), key)
+	return ok && s.anyChat(login, key) && s.heldPortal(context.Background(), key) && !s.messageRequest(context.Background(), key)
+}
+
+// heldPortal reports whether bridgev2 already holds a portal keyed key.
+func (s *Session) heldPortal(ctx context.Context, key networkid.PortalKey) bool {
+	if s.br == nil {
+		return false
+	}
+	portal, err := s.br.GetExistingPortalByKey(ctx, key)
+	return err == nil && portal != nil
 }
 
 // IsCreatedChat implements core.CreatedChats. On a Network whose Adapter
@@ -776,6 +788,12 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 		// Network first, which also settles whether it is keyed per account.
 		return nil, errors.New("the Network has not sent this Chat")
 	}
+	// Only the own Chat gets a portal made here. Any other Chat needs the one
+	// bridgev2 made when the Network sent it: a new portal would read as no
+	// message request whatever the Network holds.
+	if !s.ad.IsOwnChat(login, key.ID) && !s.heldPortal(ctx, key) {
+		return nil, errors.New("the Network has not sent this Chat to this sign-in")
+	}
 	portal, err := s.br.GetPortalByKey(ctx, key)
 	if err != nil {
 		return nil, err
@@ -797,8 +815,8 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 // It is the only call that hands bridgev2 something to send, so it repeats
 // the gate in core: an event for any room but the account's own Chat is
 // refused here, whatever the caller checked. On a Network whose Adapter
-// writes to any Chat (WhatsApp), a room for a Chat the store holds is let
-// through too, and on one whose Adapter writes to the Chats chats.create
+// writes to any Chat (WhatsApp) or any Chat it sent (Instagram), a room for
+// a Chat the store holds is let through too, and on one whose Adapter writes to the Chats chats.create
 // gave (LinkedIn), a room for such a Chat. The other exception is
 // reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that is
 // a message request is refused whatever else holds.

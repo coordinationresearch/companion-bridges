@@ -378,7 +378,9 @@ type MemberChecker interface {
 // WritesExistingChats.
 type ChatWriter interface {
 	// CanWrite reports whether a write may go to chat: a Chat the Network
-	// has sent, the account is in, and that is not a message request.
+	// has sent to this sign-in that is not a message request. It doesn't
+	// check that the account is still a member; the Network refuses a write
+	// to a group the account left.
 	CanWrite(chat string) bool
 }
 
