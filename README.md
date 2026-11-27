@@ -188,8 +188,10 @@ and `x` (`cookies`). `login.start` with a flow the list does not name gets
 `bad_request`.
 
 Each Network in `hello` also carries `writes`, which Chats its writes may
-reach: `any_chat` for `whatsapp`, `created_chats` for `linkedin`, and
-`own_chat_only` for `instagram` and `x`. A Chat `chats.list` and `chats.get`
+reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram` (any Chat
+the Network sent that is not a message request, with no `chats.create` and no
+`contacts.check`), `created_chats` for `linkedin`, and `own_chat_only` for `x`.
+A caller that doesn't know a value treats it as `own_chat_only`. A Chat `chats.list` and `chats.get`
 give carries `created_chat: true` when writes reach it as one a
 `chats.create` gave. `contacts.check`, `chats.create` and `network.read` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to

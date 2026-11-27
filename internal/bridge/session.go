@@ -113,6 +113,18 @@ func writesAnyChat(ad Adapter) bool {
 	return ok && w.WritesAnyChat()
 }
 
+// ExistingChatWriter is an Adapter whose Network lets writes reach any Chat
+// the Network has sent, as AnyChatWriter's do, but starts no Chat and checks
+// no numbers (decision of 2026-11-26). Instagram is one.
+type ExistingChatWriter interface {
+	WritesExistingChats() bool
+}
+
+func writesExistingChats(ad Adapter) bool {
+	w, ok := ad.(ExistingChatWriter)
+	return ok && w.WritesExistingChats() && !writesAnyChat(ad)
+}
+
 // CreatedChatWriter is an Adapter whose Network lets writes reach, besides
 // the own Chat, a one-to-one Chat chats.create gave (decision 39 of
 // 2026-11-24). LinkedIn is one.
@@ -139,6 +151,9 @@ func writesCreatedChats(ad Adapter) (CreatedChatWriter, bool) {
 func (n *Network) Writes() string {
 	if writesAnyChat(n.Adapter) {
 		return core.WritesAnyChat
+	}
+	if writesExistingChats(n.Adapter) {
+		return core.WritesExistingChats
 	}
 	if _, ok := writesCreatedChats(n.Adapter); ok {
 		return core.WritesCreatedChats
@@ -500,10 +515,11 @@ func (s *Session) storedKey(chat string) (networkid.PortalKey, bool) {
 	return networkid.PortalKey{ID: networkid.PortalID(chat), Receiver: networkid.UserLoginID(c.Receiver)}, true
 }
 
-// anyChat is deliver's half of CanWrite: the Adapter writes to any Chat, an
+// anyChat is deliver's half of CanWrite: the Adapter writes to any Chat (or
+// any Chat the Network has sent), an
 // account is signed in, and the store holds the portal under the same key.
 func (s *Session) anyChat(login *bridgev2.UserLogin, key networkid.PortalKey) bool {
-	if !writesAnyChat(s.ad) || login == nil || s.st == nil {
+	if !(writesAnyChat(s.ad) || writesExistingChats(s.ad)) || login == nil || s.st == nil {
 		return false
 	}
 	stored, ok := s.storedKey(string(key.ID))

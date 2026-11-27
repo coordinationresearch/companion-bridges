@@ -2089,7 +2089,8 @@ func (s *Service) messagesGet(params json.RawMessage) (any, error) {
 // guardChat is the one gate every write passes before anything is stored
 // or sent. A write may go to the signed-in account's own "message yourself"
 // Chat. On a Network whose code says WritesAnyChat (WhatsApp) it may also go
-// to any Chat the Session's CanWrite allows. On one whose code says
+// to any Chat the Session's CanWrite allows, and so may one whose code says
+// WritesExistingChats (Instagram). On one whose code says
 // WritesCreatedChats (LinkedIn) it may also go to a Chat a chats.create on
 // the account gave, as the Session's IsCreatedChat says. Every other Chat
 // keeps the own Chat rule, with one exception that guardReaction holds. No
@@ -2102,7 +2103,7 @@ func (s *Service) guardChat(sl *slot, chat string) error {
 		return nil
 	}
 	switch WritesOf(s.networks[sl.network]) {
-	case WritesAnyChat:
+	case WritesAnyChat, WritesExistingChats:
 		if cw, ok := sl.sess.(ChatWriter); ok && cw.CanWrite(chat) {
 			return nil
 		}

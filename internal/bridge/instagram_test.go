@@ -35,6 +35,8 @@ const (
 	igPerson  = "5555550123"
 	igPerson2 = "5555550124"
 	igGroup   = "5555550199"
+	// A Chat Instagram never sent, which the store does not hold.
+	igNeverSent = "5555550177"
 )
 
 // igFake is a Network shaped like Instagram's connector: one-to-one Chats
@@ -263,9 +265,11 @@ func TestInstagramOwnChatIsTheOtherSignedInAccount(t *testing.T) {
 	}
 }
 
-// Each refused write reaches nothing at the Network, whatever the caller
-// checked, because deliver asks the Adapter again.
-func TestInstagramRefusesEveryWriteOutsideTheOwnChat(t *testing.T) {
+// A write reaches a Chat Instagram sent (the Owner's decision of
+// 2026-11-26), and each write to a Chat it never sent reaches nothing at the
+// Network, whatever the caller checked, because deliver asks the Adapter
+// again.
+func TestInstagramWritesOnlyToChatsItSent(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
 	f := newIGFake()
@@ -278,8 +282,19 @@ func TestInstagramRefusesEveryWriteOutsideTheOwnChat(t *testing.T) {
 	for _, chat := range []string{igPerson, igGroup} {
 		addChat(t, main, chat)
 	}
+	for _, chat := range []string{igPerson, igGroup} {
+		if _, err := main.Send(ctx, chat, core.Outgoing{Text: "fixture text"}); err != nil {
+			t.Errorf("send in %s, a Chat Instagram sent: %v", chat, err)
+		}
+	}
+	if got := f.written(); len(got) != 2 {
+		t.Fatalf("sends in the Chats Instagram sent: %v", got)
+	}
+	f.mu.Lock()
+	f.calls = nil
+	f.mu.Unlock()
 	target := store.Message{Chat: igPerson, ID: "ig-x", Ref: "$fixture", FromMe: true}
-	for _, chat := range []string{igPerson, igGroup, igMain} {
+	for _, chat := range []string{igNeverSent, igMain} {
 		target.Chat = chat
 		if _, err := main.Send(ctx, chat, core.Outgoing{Text: "fixture text"}); !core.IsNotSent(err) {
 			t.Errorf("send in %s: %v", chat, err)
@@ -533,7 +548,7 @@ func TestTwoInstagramAccountsInOneProgram(t *testing.T) {
 		t.Errorf("main read the second account's Chat: %q", code)
 	}
 
-	other := "instagram##" + igMain + "##" + igPerson
+	other := "instagram##" + igMain + "##" + igNeverSent
 	ownChat := "instagram##" + igMain + "##" + igSecond
 	refused := []struct {
 		method string

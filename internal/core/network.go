@@ -331,6 +331,10 @@ const (
 	// account gave that is not a message request, with OwnMessages's one
 	// exception everywhere else (LinkedIn, decision 39 of 2026-11-24).
 	WritesCreatedChats = "created_chats"
+	// WritesExistingChats: as WritesAnyChat for every write to a Chat the
+	// Network has sent, but no chats.create and no contacts.check (Instagram,
+	// the Owner's decision of 2026-11-26).
+	WritesExistingChats = "existing_chats"
 )
 
 // WriteScope is a Network that says which Chats its writes may reach. A
@@ -344,7 +348,7 @@ type WriteScope interface {
 func WritesOf(n Network) string {
 	if ws, ok := n.(WriteScope); ok {
 		switch w := ws.Writes(); w {
-		case WritesAnyChat, WritesCreatedChats:
+		case WritesAnyChat, WritesCreatedChats, WritesExistingChats:
 			return w
 		}
 	}
@@ -370,7 +374,8 @@ type MemberChecker interface {
 }
 
 // ChatWriter is a Session on a Network whose writes may reach any Chat.
-// The gate asks it only when the Network says WritesAnyChat.
+// The gate asks it only when the Network says WritesAnyChat or
+// WritesExistingChats.
 type ChatWriter interface {
 	// CanWrite reports whether a write may go to chat: a Chat the Network
 	// has sent, the account is in, and that is not a message request.
