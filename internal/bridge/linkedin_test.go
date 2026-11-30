@@ -42,6 +42,11 @@ type liConnector struct {
 	reads []*bridgev2.MatrixReadReceipt
 	// readErr, when set, is how the Network answers a read receipt.
 	readErr error
+	// chatType is the type the Network's chat info gives, and chatErr, when
+	// set, how it refuses chat info, as Slack does for a channel the account
+	// is not in.
+	chatType *database.RoomType
+	chatErr  error
 }
 
 func (c *liConnector) note(call string) {
@@ -71,7 +76,12 @@ func (c *liClient) IsThisUser(_ context.Context, user networkid.UserID) bool {
 }
 
 func (c *liClient) GetChatInfo(context.Context, *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-	return &bridgev2.ChatInfo{}, nil
+	c.conn.mu.Lock()
+	defer c.conn.mu.Unlock()
+	if c.conn.chatErr != nil {
+		return nil, c.conn.chatErr
+	}
+	return &bridgev2.ChatInfo{Type: c.conn.chatType}, nil
 }
 
 func (c *liClient) GetCapabilities(context.Context, *bridgev2.Portal) *event.RoomFeatures {

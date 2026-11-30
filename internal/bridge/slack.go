@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -143,6 +144,31 @@ func (Slack) WritesExistingChats() bool { return true }
 // reaction the account adds to a message, and its connector sets no limit
 // for bridgev2 to enforce.
 func (Slack) KeepsSeveralReactions() bool { return true }
+
+// ConfirmChat implements ChatConfirmer through the connector's own chat
+// info, which asks Slack (conversations.info) with this sign-in's token. For
+// a Chat with no room yet the connector refuses a channel the account is not
+// in, Slack has no message requests, and the connector keys a DM or group DM
+// with the account and a channel with no one, so a stored key that differs
+// is refused, as is the workspace's space.
+func (Slack) ConfirmChat(ctx context.Context, login *bridgev2.UserLogin, key networkid.PortalKey) (*bridgev2.ChatInfo, error) {
+	if login == nil || login.Client == nil || login.Bridge == nil {
+		return nil, errors.New("not signed in")
+	}
+	bare := &bridgev2.Portal{Portal: &database.Portal{BridgeID: login.Bridge.ID, PortalKey: key}, Bridge: login.Bridge}
+	info, err := login.Client.GetChatInfo(ctx, bare)
+	if err != nil {
+		return nil, err
+	}
+	if info == nil || info.Type == nil || *info.Type == database.RoomTypeSpace {
+		return nil, errors.New("Slack gave no Chat")
+	}
+	private := *info.Type == database.RoomTypeDM || *info.Type == database.RoomTypeGroupDM
+	if (private && key.Receiver != login.ID) || (!private && key.Receiver != "") {
+		return nil, errors.New("Slack keys this Chat otherwise")
+	}
+	return info, nil
+}
 
 // Self is the account's own user ID, which its messages carry as sender.
 func (Slack) Self(login *bridgev2.UserLogin) networkid.UserID { return slackSelf(login) }

@@ -1262,6 +1262,54 @@ func (s *Session) MarkRead(ctx context.Context, chat string, upTo *store.Message
 	return nil
 }
 
+// historyPortal is portal for FetchOlder. On a Network that writes to the
+// Chats it sent, portal refuses a Chat the store holds that bridgev2 has no
+// room for, such as one kept history brought back that the Network hasn't
+// sent this sign-in yet, since a room made from the store row alone would
+// open writes to it. An Adapter that can ask its Network about the Chat
+// (ChatConfirmer, Slack) makes the room from the Network's own answer
+// instead, under the key the Network gives, so the Chat's history loads.
+// The room then stands for the Network having sent the Chat, writes
+// included. Instagram has no such Adapter and keeps the refusal.
+func (s *Session) historyPortal(ctx context.Context, login *bridgev2.UserLogin, chat string) (*bridgev2.Portal, error) {
+	portal, err := s.portal(ctx, login, chat)
+	cc, confirms := s.ad.(ChatConfirmer)
+	if err == nil || !confirms || !writesExistingChats(s.ad) {
+		return portal, err
+	}
+	key, stored := s.storedKey(chat)
+	if !stored || s.messageRequest(ctx, key) {
+		return nil, err
+	}
+	info, cerr := cc.ConfirmChat(ctx, login, key)
+	if cerr != nil {
+		return nil, cerr
+	}
+	if portal, err = s.br.GetPortalByKey(ctx, key); err != nil {
+		return nil, err
+	}
+	if portal == nil {
+		return nil, errors.New("no portal")
+	}
+	if portal.MXID == "" {
+		if err := portal.CreateMatrixRoom(ctx, login, info); err != nil {
+			return nil, err
+		}
+	}
+	return portal, nil
+}
+
+// ChatConfirmer is an Adapter whose Network can say, for this sign-in,
+// whether it holds a Chat and under which key, and which holds no message
+// requests. Slack is one.
+type ChatConfirmer interface {
+	// ConfirmChat asks the Network for the Chat keyed key as this sign-in
+	// sees it and returns its info. It fails when the account is not in the
+	// Chat, when the Network keys it otherwise, and for anything that is no
+	// Chat.
+	ConfirmChat(ctx context.Context, login *bridgev2.UserLogin, key networkid.PortalKey) (*bridgev2.ChatInfo, error)
+}
+
 // FetchOlder implements core.Session. It runs one page of backwards
 // history for the Chat ahead of the queue.
 func (s *Session) FetchOlder(ctx context.Context, chat string) error {
@@ -1269,7 +1317,7 @@ func (s *Session) FetchOlder(ctx context.Context, chat string) error {
 	if err != nil {
 		return err
 	}
-	portal, err := s.portal(ctx, login, chat)
+	portal, err := s.historyPortal(ctx, login, chat)
 	if err != nil {
 		return err
 	}

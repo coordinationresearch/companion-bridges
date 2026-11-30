@@ -228,3 +228,54 @@ func TestSlackKeepsSeveralReactions(t *testing.T) {
 		t.Errorf("bridgev2 keeps %+v after taking back %s", left, took)
 	}
 }
+
+// History for a Chat kept history brought back, which Slack hasn't sent this
+// sign-in yet, still loads: messages.page with older asks Slack for the
+// Chat's info as this sign-in sees it, and makes its room from that answer
+// under the key Slack gives it. The store row alone opens nothing: Slack
+// refuses a channel the account is not in, a stored key Slack would not give
+// is refused, and until a read asks, writes stay shut.
+func TestSlackHistoryReadsAChatKeptHistoryBroughtBack(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, st := openSlack(t)
+	login := sess.login()
+	group := database.RoomTypeGroupDM
+	conn.chatType = &group
+	if err := st.EnsureChat(slGroupDM, slAccount, "group"); err != nil {
+		t.Fatal(err)
+	}
+	if sess.CanWrite(slGroupDM) {
+		t.Fatal("a Chat only kept history holds is writable")
+	}
+	conn.chatErr = errors.New("invented: user not in channel")
+	if _, err := sess.historyPortal(ctx, login, slGroupDM); err == nil {
+		t.Error("a Chat Slack refused got a room")
+	}
+	conn.chatErr = nil
+	portal, err := sess.historyPortal(ctx, login, slGroupDM)
+	if err != nil || portal == nil || portal.MXID == "" || portal.PortalKey != (networkid.PortalKey{ID: slGroupDM, Receiver: slAccount}) {
+		t.Fatalf("history for a group DM Slack confirmed: %v %v", portal, err)
+	}
+	if !sess.CanWrite(slGroupDM) {
+		t.Error("a Chat Slack confirmed to this sign-in is not writable")
+	}
+
+	// A channel stored with a receiver: Slack keys channels with none.
+	const keptChannel = slTeam + "-C0KEPT"
+	if err := st.EnsureChat(keptChannel, slAccount, "group"); err != nil {
+		t.Fatal(err)
+	}
+	channel := database.RoomTypeDefault
+	conn.chatType = &channel
+	if _, err := sess.historyPortal(ctx, login, keptChannel); err == nil {
+		t.Error("a Chat stored under a key Slack would not give got a room")
+	}
+	for _, receiver := range []networkid.UserLoginID{slAccount, ""} {
+		if p, err := sess.br.DB.Portal.GetByKey(ctx, networkid.PortalKey{ID: keptChannel, Receiver: receiver}); err != nil || p != nil {
+			t.Errorf("a portal was made for the refused channel: %v %v", p, err)
+		}
+	}
+	if got := conn.seen(); len(got) != 0 {
+		t.Errorf("a history read wrote to the Network: %v", got)
+	}
+}
