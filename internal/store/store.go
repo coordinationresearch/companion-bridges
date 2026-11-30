@@ -756,6 +756,37 @@ func (s *Store) RemoveReactionByRef(ref string) (chat, message, part string, err
 	return chat, message, part, err
 }
 
+// OwnReactionsWithoutRef lists the account's own reactions on a message
+// that the store kept with no bridge handle, as it did before it recorded
+// them.
+func (s *Store) OwnReactionsWithoutRef(chat, message string) ([]Reaction, error) {
+	rows, err := s.db.Query(`SELECT sender, emoji, from_me, ts, ref, part FROM reactions
+		WHERE chat = ? AND message = ? AND from_me = 1 AND ref = '' ORDER BY ts`, chat, message)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Reaction
+	for rows.Next() {
+		var r Reaction
+		var fromMe int
+		if err := rows.Scan(&r.Sender, &r.Emoji, &fromMe, &r.TS, &r.Ref, &r.Part); err != nil {
+			return nil, err
+		}
+		r.FromMe = fromMe != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetReactionRef gives a stored reaction, named as OwnReactionsWithoutRef
+// lists it, its bridge handle.
+func (s *Store) SetReactionRef(chat, message string, r Reaction, ref string) error {
+	_, err := s.db.Exec(`UPDATE reactions SET ref = ? WHERE chat = ? AND message = ? AND part = ? AND sender = ? AND emoji = ?`,
+		ref, chat, message, r.Part, r.Sender, r.Emoji)
+	return err
+}
+
 // ---------- members ----------
 
 // Members lists a Chat's members by ID, with the account itself last.

@@ -8,6 +8,7 @@ import (
 	"github.com/rs/zerolog"
 	slackgo "github.com/slack-go/slack"
 	slack "go.mau.fi/mautrix-slack/pkg/connector"
+	slackemoji "go.mau.fi/mautrix-slack/pkg/emoji"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
@@ -145,6 +146,13 @@ func (Slack) WritesExistingChats() bool { return true }
 // reaction the account adds to a message, and its connector sets no limit
 // for bridgev2 to enforce.
 func (Slack) KeepsSeveralReactions() bool { return true }
+
+// SameReaction implements reactionMatcher: bridgev2 keeps a Slack
+// reaction under Slack's shortcode for the emoji, such as "+1" for 👍.
+func (Slack) SameReaction(emoji string, r *database.Reaction) bool {
+	code := slackemoji.GetShortcode(emoji)
+	return code != "" && string(r.EmojiID) == code
+}
 
 // ConfirmChat implements ChatConfirmer through the connector's own chat
 // info, which asks Slack (conversations.info) with this sign-in's token.

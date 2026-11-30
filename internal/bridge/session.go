@@ -1154,7 +1154,47 @@ func (s *Session) Unreact(ctx context.Context, chat string, target store.Message
 	if err := s.deliver(ctx, login, evt); err != nil {
 		return "", err
 	}
+	if s.KeepsSeveralReactions() {
+		s.adoptStoredReaction(chat, target.ID, own)
+	}
 	return string(own.MXID), nil
+}
+
+// adoptStoredReaction gives the store's copy of own its bridge handle when
+// the store kept it with none, as it did before it recorded handles, so the
+// caller's removal by handle finds it. The copy is the account's own
+// reaction on the message with the same emoji (sameReaction); one with
+// another emoji stays as it is.
+func (s *Session) adoptStoredReaction(chat, message string, own *database.Reaction) {
+	if s.st == nil {
+		return
+	}
+	kept, err := s.st.OwnReactionsWithoutRef(chat, message)
+	if err != nil {
+		return
+	}
+	for _, r := range kept {
+		if s.sameReaction(r.Emoji, own) {
+			s.st.SetReactionRef(chat, message, r, string(own.MXID))
+			return
+		}
+	}
+}
+
+// reactionMatcher is an Adapter that says whether a stored reaction's emoji
+// is the one bridgev2 keeps for a reaction, where bridgev2 keeps the
+// Network's own name for it (Slack's shortcode).
+type reactionMatcher interface {
+	SameReaction(emoji string, r *database.Reaction) bool
+}
+
+// sameReaction reports whether emoji, as the store keeps it, names r.
+func (s *Session) sameReaction(emoji string, r *database.Reaction) bool {
+	if r.Emoji == emoji || (r.EmojiID != "" && string(r.EmojiID) == emoji) {
+		return true
+	}
+	m, ok := s.ad.(reactionMatcher)
+	return ok && m.SameReaction(emoji, r)
 }
 
 // editLimiter is an Adapter whose Network lets the account change a message

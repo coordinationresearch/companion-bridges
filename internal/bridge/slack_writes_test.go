@@ -335,3 +335,56 @@ func TestSlackHistoryAsksSlackAfreshWhetherTheAccountIsIn(t *testing.T) {
 		t.Error("a channel Slack confirmed is not writable")
 	}
 }
+
+// A reaction the store kept before it recorded reactions' bridge handles,
+// with none, is still taken back from the store when an unreact takes it
+// back on Slack: the Session gives the stored reaction the handle of the
+// one it took back, by its emoji, and every other reaction stays.
+func TestSlackUnreactFindsAReactionStoredWithoutItsHandle(t *testing.T) {
+	ctx := context.Background()
+	sess, _, st := openSlack(t)
+	root := slMessages(t, sess, st)[slRoot]
+	refs := map[string]string{}
+	for _, emoji := range []string{"+", "!"} {
+		ref, err := sess.React(ctx, slChannel, root, emoji)
+		if err != nil {
+			t.Fatalf("react %s: %v", emoji, err)
+		}
+		refs[emoji] = ref
+	}
+	// "+" went in before handles were kept, "!" after.
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(st.PutReaction(slChannel, slRoot, store.Reaction{Sender: slAccount, Emoji: "+", FromMe: true, TS: 1}, false))
+	must(st.PutReaction(slChannel, slRoot, store.Reaction{Sender: slAccount, Emoji: "!", FromMe: true, TS: 2, Ref: refs["!"]}, false))
+	for range refs {
+		took, err := sess.Unreact(ctx, slChannel, root)
+		if err != nil {
+			t.Fatalf("unreact: %v", err)
+		}
+		chat, msg, _, err := st.RemoveReactionByRef(took)
+		if err != nil || chat != slChannel || msg != slRoot {
+			t.Fatalf("the store holds no reaction under %q: %q %q %v", took, chat, msg, err)
+		}
+	}
+	m, err := st.GetMessage(slChannel, slRoot, "")
+	if err != nil || m == nil || len(m.Reactions) != 0 {
+		t.Errorf("the store keeps %+v", m)
+	}
+}
+
+// bridgev2 keeps a Slack reaction under Slack's shortcode, so a stored
+// emoji names the reaction whose shortcode it has, and no other.
+func TestSlackSameReactionReadsTheShortcode(t *testing.T) {
+	thumbs := &database.Reaction{EmojiID: "+1"}
+	if !(Slack{}).SameReaction("👍", thumbs) {
+		t.Error("👍 is not Slack's +1")
+	}
+	if (Slack{}).SameReaction("🎉", thumbs) || (Slack{}).SameReaction("not an emoji", thumbs) {
+		t.Error("another emoji names Slack's +1")
+	}
+}
