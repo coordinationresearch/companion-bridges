@@ -2493,7 +2493,7 @@ func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, er
 		if err != nil {
 			return nil, NotSent(err)
 		}
-		if err := sl.sess.MarkRead(context.WithoutCancel(ctx), chat, latest); err != nil {
+		if err := sl.sess.MarkRead(context.WithoutCancel(ctx), chat, latest, p.UpTo != ""); err != nil {
 			return nil, err
 		}
 		if latest != nil {

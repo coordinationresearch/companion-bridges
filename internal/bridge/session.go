@@ -911,16 +911,12 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 // reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that is
 // a message request is refused whatever else holds.
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
-	if key, ok := portalKeyFor(evt.RoomID); !ok || s.messageRequest(ctx, key) || !(s.ad.IsOwnChat(login, key.ID) || s.anyChat(login, key) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt)) {
+	if !s.allows(ctx, login, evt) {
 		return core.NotSent(errNotOwnChat)
 	}
 	res := s.br.QueueMatrixEvent(ctx, evt)
 	if res.Error != nil {
-		var ms bridgev2.MessageStatus
-		if errors.As(res.Error, &ms) && ms.IsCertain {
-			return core.NotSent(res.Error)
-		}
-		return res.Error
+		return networkError(res.Error)
 	}
 	if res.Ignored {
 		return core.NotSent(errors.New("the bridge ignored the event"))
@@ -929,6 +925,23 @@ func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *e
 		return errors.New("the bridge reported no success")
 	}
 	return nil
+}
+
+// allows is deliver's gate, which MarkRead's direct call to the connector
+// passes too.
+func (s *Session) allows(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) bool {
+	key, ok := portalKeyFor(evt.RoomID)
+	return ok && !s.messageRequest(ctx, key) && (s.ad.IsOwnChat(login, key.ID) || s.anyChat(login, key) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt))
+}
+
+// networkError is a write's failure as the connector gave it: a sure
+// refusal when the connector said it is certain, and unsure otherwise.
+func networkError(err error) error {
+	var ms bridgev2.MessageStatus
+	if errors.As(err, &ms) && ms.IsCertain {
+		return core.NotSent(err)
+	}
+	return err
 }
 
 func (s *Session) ready() (*bridgev2.UserLogin, error) {
@@ -1158,27 +1171,79 @@ func (s *Session) Edit(ctx context.Context, chat string, target store.Message, t
 	return s.deliver(ctx, login, evt)
 }
 
-// MarkRead implements core.Session.
-func (s *Session) MarkRead(ctx context.Context, chat string, upTo *store.Message) error {
+// MarkRead implements core.Session. It hands the connector the receipt
+// itself, as bridgev2's receipt handling would, past the same gate deliver
+// keeps: bridgev2 logs the connector's error there and answers success, and
+// the program must not mark the Chat read when the Network refused.
+//
+// The receipt names upTo, and bridgev2's record of it in this Chat gives
+// how far to mark. A cutoff it holds no record of is refused: the
+// connector would read the receipt's own time instead, and Slack would mark
+// its newest message before now. A mark of the whole Chat (no cutoff) goes
+// through now when the newest stored message is one this sign-in's bridge
+// never saw, such as one kept history brought back. A record in another Chat
+// is refused either way.
+func (s *Session) MarkRead(ctx context.Context, chat string, upTo *store.Message, cutoff bool) error {
 	login, err := s.ready()
 	if err != nil {
 		return err
 	}
 	if upTo == nil || upTo.Ref == "" {
+		if cutoff {
+			return core.NotSent(errors.New("the bridge does not know this message"))
+		}
 		return nil // nothing to mark
 	}
 	portal, err := s.portal(ctx, login, chat)
 	if err != nil {
 		return core.NotSent(err)
 	}
+	now := time.Now()
+	eventID := id.EventID(upTo.Ref)
 	receipts := event.ReceiptEventContent{}
-	receipts.Set(id.EventID(upTo.Ref), event.ReceiptTypeRead, ownerMXID, event.ReadReceipt{Timestamp: time.Now()})
+	receipts.Set(eventID, event.ReceiptTypeRead, ownerMXID, event.ReadReceipt{Timestamp: now})
 	evt := &event.Event{
 		Type: event.EphemeralEventReceipt, RoomID: portal.MXID,
-		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: &receipts},
+		Timestamp: now.UnixMilli(), Content: event.Content{Parsed: &receipts},
 	}
 	evt.Mautrix.EventSource = event.SourceEphemeral
-	return s.deliver(ctx, login, evt)
+	if !s.allows(ctx, login, evt) {
+		return core.NotSent(errNotOwnChat)
+	}
+	exact, err := s.br.DB.Message.GetPartByMXID(ctx, eventID)
+	switch {
+	case err != nil:
+		return core.NotSent(err)
+	case exact != nil && exact.Room != portal.PortalKey:
+		return core.NotSent(errors.New("the message is in another Chat"))
+	case exact == nil && cutoff:
+		return core.NotSent(errors.New("the bridge has no record of the message to mark read through"))
+	}
+	rr, ok := login.Client.(bridgev2.ReadReceiptHandlingNetworkAPI)
+	if !ok {
+		return nil // the Network takes no receipts, as bridgev2 would skip it
+	}
+	receipt := &bridgev2.MatrixReadReceipt{Portal: portal, EventID: eventID, Receipt: event.ReadReceipt{Timestamp: now}, ExactMessage: exact, ReadUpTo: now}
+	if exact != nil {
+		receipt.ReadUpTo = exact.Timestamp
+	}
+	up, err := s.br.DB.UserPortal.Get(ctx, login.UserLogin, portal.PortalKey)
+	if err == nil && up != nil {
+		receipt.LastRead = up.LastRead
+		up = up.CopyWithoutValues()
+	} else {
+		up = database.UserPortalFor(login.UserLogin, portal.PortalKey)
+	}
+	if err := rr.HandleMatrixReadReceipt(ctx, receipt); err != nil {
+		return networkError(err)
+	}
+	// What bridgev2 does after the connector takes a receipt.
+	up.LastRead = receipt.ReadUpTo
+	s.br.DB.UserPortal.Put(ctx, up)
+	if s.br.DisappearLoop != nil {
+		s.br.DisappearLoop.StartAllBefore(ctx, portal.MXID, receipt.ReadUpTo)
+	}
+	return nil
 }
 
 // FetchOlder implements core.Session. It runs one page of backwards

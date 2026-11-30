@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -126,5 +127,61 @@ func TestSlackReplyNamesTheThreadRoot(t *testing.T) {
 		if got.ThreadRoot == nil || (got.ThreadRoot.ID != slRoot && got.ThreadRoot.ThreadRoot != slRoot) {
 			t.Errorf("reply to %s: the Network got thread root %+v", target, got.ThreadRoot)
 		}
+	}
+}
+
+// A mark read through a cutoff names a message bridgev2 holds in the same
+// Chat, and the receipt carries that message and its time. With no record of
+// the cutoff, bridgev2 would read the receipt's own time as how far to mark,
+// and Slack would mark its newest message before now, past the cutoff, so a
+// message kept history brought back, or one of another Chat, is refused.
+// Marking the whole Chat (no cutoff) still goes when the newest stored
+// message is one this sign-in's bridge never saw.
+func TestSlackMarkReadHonoursTheCutoff(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, st := openSlack(t)
+	msgs := slMessages(t, sess, st)
+	kept := store.Message{Chat: slChannel, ID: slChannel + "-1600000000.000100", Ref: "$kept-from-an-earlier-sign-in", Sender: slOther, TS: 500, Kind: "text", Text: "invented"}
+	if _, err := st.InsertMessages([]store.Message{kept}, false); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := msgs[slInDM]
+	for name, target := range map[string]store.Message{"kept history": kept, "another Chat": elsewhere} {
+		if err := sess.MarkRead(ctx, slChannel, &target, true); !core.IsNotSent(err) {
+			t.Errorf("a mark through a message of %s: want a sure refusal, got %v", name, err)
+		}
+	}
+	if got := conn.seen(); len(got) != 0 {
+		t.Fatalf("refused marks reached the Network: %v", got)
+	}
+	root := msgs[slRoot]
+	if err := sess.MarkRead(ctx, slChannel, &root, true); err != nil {
+		t.Fatalf("a mark through a message the bridge holds: %v", err)
+	}
+	conn.mu.Lock()
+	got := conn.reads[len(conn.reads)-1]
+	conn.mu.Unlock()
+	if got.ExactMessage == nil || got.ExactMessage.ID != slRoot || !got.ReadUpTo.Equal(time.UnixMilli(1000)) {
+		t.Errorf("the Network got %+v, up to %v", got.ExactMessage, got.ReadUpTo)
+	}
+	if err := sess.MarkRead(ctx, slChannel, &kept, false); err != nil {
+		t.Errorf("a mark of the whole Chat: %v", err)
+	}
+}
+
+// Slack's refusal of a mark read comes back from MarkRead, so the program
+// leaves the Chat's unread as it is. bridgev2's receipt path logs the
+// connector's error and answers success.
+func TestSlackMarkReadReportsTheNetworksRefusal(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, st := openSlack(t)
+	msgs := slMessages(t, sess, st)
+	conn.readErr = errors.New("invented: not_in_channel")
+	root := msgs[slRoot]
+	if err := sess.MarkRead(ctx, slChannel, &root, true); err == nil {
+		t.Fatal("a mark read Slack refused answered success")
+	}
+	if got := conn.seen(); len(got) != 1 || got[0] != "read" {
+		t.Errorf("the Network saw %v", got)
 	}
 }

@@ -298,7 +298,7 @@ func (k *KeptSession) React(context.Context, string, store.Message, string) erro
 func (k *KeptSession) Unreact(context.Context, string, store.Message) error {
 	return NotSent(ErrSignedOut)
 }
-func (k *KeptSession) MarkRead(context.Context, string, *store.Message) error {
+func (k *KeptSession) MarkRead(context.Context, string, *store.Message, bool) error {
 	return NotSent(ErrSignedOut)
 }
 func (k *KeptSession) FetchOlder(context.Context, string) error { return ErrSignedOut }
@@ -453,7 +453,11 @@ type Session interface {
 	React(ctx context.Context, chat string, target store.Message, emoji string) error
 	// Unreact takes back the account's own reaction on one part of a message.
 	Unreact(ctx context.Context, chat string, target store.Message) error
-	MarkRead(ctx context.Context, chat string, upTo *store.Message) error
+	// MarkRead marks the Chat read through upTo. cutoff says upTo is the
+	// caller's own limit (markRead's up_to), past which nothing may be
+	// marked; without it upTo is the newest stored message, and the mark
+	// means the whole Chat.
+	MarkRead(ctx context.Context, chat string, upTo *store.Message, cutoff bool) error
 	// FetchOlder asks the Network for messages older than the stored ones.
 	FetchOlder(ctx context.Context, chat string) error
 	// ReachedStart reports whether the Network has said that it holds no

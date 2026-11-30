@@ -305,7 +305,7 @@ func TestInstagramWritesOnlyToChatsItSent(t *testing.T) {
 		if err := main.Unreact(ctx, chat, target); !core.IsNotSent(err) {
 			t.Errorf("unreact in %s: %v", chat, err)
 		}
-		if err := main.MarkRead(ctx, chat, &target); !core.IsNotSent(err) {
+		if err := main.MarkRead(ctx, chat, &target, true); !core.IsNotSent(err) {
 			t.Errorf("mark read in %s: %v", chat, err)
 		}
 		if err := main.Edit(ctx, chat, target, "fixture edit"); !core.IsNotSent(err) {
@@ -355,7 +355,7 @@ func TestInstagramWritesInTheOwnChat(t *testing.T) {
 	if err := main.Edit(ctx, igSecond, m, "fixture edit"); err != nil {
 		t.Fatalf("edit: %v", err)
 	}
-	if err := main.MarkRead(ctx, igSecond, &m); err != nil {
+	if err := main.MarkRead(ctx, igSecond, &m, true); err != nil {
 		t.Fatalf("mark read: %v", err)
 	}
 	want := map[string]int{"send": 3, "react": 1, "unreact": 1, "edit": 1, "read": 1}

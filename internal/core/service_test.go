@@ -224,8 +224,11 @@ func (s *fakeSess) Unreact(ctx context.Context, chat string, target store.Messag
 	s.net.target("unreact", &target)
 	return nil
 }
-func (s *fakeSess) MarkRead(ctx context.Context, chat string, upTo *store.Message) error {
+func (s *fakeSess) MarkRead(ctx context.Context, chat string, upTo *store.Message, cutoff bool) error {
 	s.net.note("read " + chat)
+	if cutoff {
+		s.net.note("cutoff " + chat)
+	}
 	s.net.target("read", upTo)
 	return nil
 }

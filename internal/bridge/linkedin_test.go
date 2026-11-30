@@ -239,7 +239,7 @@ func TestLinkedInReactsOnlyOnItsOwnMessages(t *testing.T) {
 	if _, err := sess.Send(ctx, liChat, core.Outgoing{Text: "fixture", ReplyTo: &mine}); !core.IsNotSent(err) {
 		t.Errorf("reply to the account's own message: want a sure refusal, got %v", err)
 	}
-	if err := sess.MarkRead(ctx, liChat, &theirs); !core.IsNotSent(err) {
+	if err := sess.MarkRead(ctx, liChat, &theirs, true); !core.IsNotSent(err) {
 		t.Errorf("mark read: want a sure refusal, got %v", err)
 	}
 	if got := conn.seen(); len(got) != before {

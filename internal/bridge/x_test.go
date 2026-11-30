@@ -645,7 +645,7 @@ func TestXDeliverRefusesAllButAReactionOnTheAccountsOwnMessage(t *testing.T) {
 	if err := sess.React(ctx, xDM, *them, "👍"); !core.IsNotSent(err) {
 		t.Errorf("react on someone else's message: want a sure refusal, got %v", err)
 	}
-	if err := sess.MarkRead(ctx, xDM, them); !core.IsNotSent(err) {
+	if err := sess.MarkRead(ctx, xDM, them, true); !core.IsNotSent(err) {
 		t.Errorf("read mark: want a sure refusal, got %v", err)
 	}
 	login := sess.login()

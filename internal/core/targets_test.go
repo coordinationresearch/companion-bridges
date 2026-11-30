@@ -131,6 +131,11 @@ func TestMarkReadUpTo(t *testing.T) {
 	if st := h.ok("markRead", map[string]any{"chat": ownChatID, "key": "M3"}); st["status"] != StatusDone || h.fake.targeted("read") != "m3/" {
 		t.Errorf("markRead with no up_to: %v, named %q", st, h.fake.targeted("read"))
 	}
+	// up_to is the caller's cutoff, which the Session must not mark past;
+	// with none the mark means the whole Chat.
+	if n := h.fake.called("cutoff"); n != 1 {
+		t.Errorf("%d marks went as a cutoff, want the one with up_to", n)
+	}
 }
 
 // markRead with up_to passes the own-Chat gate before it looks up up_to, so a
