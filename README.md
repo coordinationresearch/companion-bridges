@@ -18,8 +18,8 @@ connector connects, and the Chats and history it brings in are stored in the
 account's folder as WhatsApp's are. Instagram has the own Chat it defines
 below. LinkedIn and X have none. On X the one write allowed is a reaction, and
 its removal, on a message the account itself sent. LinkedIn allows that too,
-and writes in a one-to-one Chat its `chats.create` gave. On Slack the own Chat
-is the DM with yourself (see Slack below).
+and writes in a one-to-one Chat its `chats.create` gave. Slack writes in any
+Chat Slack has sent and starts none (see Slack below).
 
 ## Licence
 
@@ -948,10 +948,10 @@ Slack ends a session with `invalid_auth`, `not_authed`, `token_revoked` or
 `signed_out_by_network`, as do a deactivated account, a disabled workspace
 and removal from the workspace.
 
-The own Chat is the DM with yourself, Slack's "message yourself". Every other
-write is refused with `not_own_chat`. The connector makes that DM's Chat only
-once Slack has a message in it, so a workspace where the account never wrote
-to itself has no own Chat until it does.
+Writes reach any Chat Slack has sent: DMs, group DMs and channels, as on
+Instagram (`existing_chats`, the Owner's decision of 2026-11-30). The program
+starts no Slack Chat. The own Chat is the DM with yourself, Slack's "message
+yourself"; the connector makes it only once Slack has a message in it.
 
 ## Build and test
 

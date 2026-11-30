@@ -134,6 +134,11 @@ func (Slack) IsOwnChat(login *bridgev2.UserLogin, portal networkid.PortalID) boo
 	return err == nil && row != nil && row.RoomType == database.RoomTypeDM && row.OtherUserID == self
 }
 
+// WritesExistingChats is the Owner's decision of 2026-11-30: on Slack the
+// program may send, reply, react and mark read in any Chat Slack has sent,
+// DMs, group DMs and channels alike, as on Instagram. It starts no Chat.
+func (Slack) WritesExistingChats() bool { return true }
+
 // Self is the account's own user ID, which its messages carry as sender.
 func (Slack) Self(login *bridgev2.UserLogin) networkid.UserID { return slackSelf(login) }
 

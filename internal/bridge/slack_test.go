@@ -118,8 +118,8 @@ func TestSlackSettings(t *testing.T) {
 	if !(&Network{Adapter: Slack{}}).MarksMentions() || (&Network{Adapter: WhatsApp{}}).MarksMentions() || (&Network{Adapter: LinkedIn{}}).MarksMentions() {
 		t.Error("only Slack marks mentions")
 	}
-	if (&Network{Adapter: Slack{}}).Writes() != (&Network{Adapter: X{}}).Writes() {
-		t.Error("Slack writes only to its own Chat, as X does")
+	if (&Network{Adapter: Slack{}}).Writes() != (&Network{Adapter: NewInstagram()}).Writes() {
+		t.Error("Slack writes to any Chat it sent, as Instagram does")
 	}
 	for _, c := range []struct {
 		err  bridgev2.RespError
@@ -224,10 +224,11 @@ func openSlack(t *testing.T) (*Session, *liConnector, *store.Store) {
 	return sess, conn, st
 }
 
-// The own Chat is the account's DM with itself and nothing else: a write
-// there reaches the Network, and a write anywhere else, the channel and a DM
-// with someone else among them, is refused before the bridge sees it.
-func TestSlackWritesOnlyTheDMWithYourself(t *testing.T) {
+// The own Chat is still the account's DM with itself. A message reaches the
+// Network in every Chat Slack sent, the DM with yourself, a DM with someone
+// else and a channel, and is refused before the bridge sees it in a Chat
+// Slack never sent (the group DM here) and in the workspace's space.
+func TestSlackWritesInEveryChatItSent(t *testing.T) {
 	ctx := context.Background()
 	sess, conn, _ := openSlack(t)
 	login := sess.login()
@@ -241,26 +242,27 @@ func TestSlackWritesOnlyTheDMWithYourself(t *testing.T) {
 	if (Slack{}).IsOwnChat(&bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: slTeam + "-U0ELSE"}, Bridge: sess.br}, slSelfDM) {
 		t.Error("another account owns no Chat of this one")
 	}
+	if (&Session{ad: Slack{}}).CreatesChats() {
+		t.Error("Slack starts Chats")
+	}
 	msg := func(room id.RoomID) *event.Event {
 		return &event.Event{Type: event.EventMessage, ID: sess.mx.newEventID(), RoomID: room, Sender: ownerMXID, Timestamp: time.Now().UnixMilli(),
 			Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: "invented"}}}
 	}
-	for _, key := range []networkid.PortalKey{{ID: slOtherDM, Receiver: slAccount}, {ID: slChannel}, {ID: slGroupDM, Receiver: slAccount}, {ID: slTeam}} {
-		for _, evt := range []*event.Event{msg(roomIDFor(key)),
-			{Type: event.EventReaction, ID: sess.mx.newEventID(), RoomID: roomIDFor(key), Sender: ownerMXID,
-				Content: event.Content{Parsed: &event.ReactionEventContent{RelatesTo: event.RelatesTo{Type: event.RelAnnotation, EventID: "$invented", Key: "+"}}}}} {
-			if err := sess.deliver(ctx, login, evt); !core.IsNotSent(err) {
-				t.Errorf("%s in %s: want a sure refusal, got %v", evt.Type.Type, key.ID, err)
-			}
+	for _, key := range []networkid.PortalKey{{ID: slGroupDM, Receiver: slAccount}, {ID: slTeam}} {
+		if err := sess.deliver(ctx, login, msg(roomIDFor(key))); !core.IsNotSent(err) {
+			t.Errorf("a message in %s: want a sure refusal, got %v", key.ID, err)
 		}
 	}
 	if got := conn.seen(); len(got) != 0 {
 		t.Fatalf("refused events reached the Network: %v", got)
 	}
-	if err := sess.deliver(ctx, login, msg(roomIDFor(networkid.PortalKey{ID: slSelfDM, Receiver: slAccount}))); err != nil {
-		t.Fatalf("a message to yourself: %v", err)
+	for _, key := range []networkid.PortalKey{{ID: slSelfDM, Receiver: slAccount}, {ID: slOtherDM, Receiver: slAccount}, {ID: slChannel}} {
+		if err := sess.deliver(ctx, login, msg(roomIDFor(key))); err != nil {
+			t.Errorf("a message in %s: %v", key.ID, err)
+		}
 	}
-	if got := conn.seen(); strings.Join(got, "|") != "send" {
+	if got := conn.seen(); strings.Join(got, "|") != "send|send|send" {
 		t.Fatalf("the Network saw %v", got)
 	}
 }
