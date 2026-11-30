@@ -536,11 +536,22 @@ func (s *Session) CanWrite(chat string) bool {
 // among them, leaves a bare portal row with no room and no such flag, so a
 // row alone says nothing.
 func (s *Session) heldPortal(ctx context.Context, key networkid.PortalKey) bool {
+	return s.exactPortal(ctx, key) != nil
+}
+
+// exactPortal is the portal bridgev2 holds under exactly key, with a room,
+// or nil. bridgev2's own lookup falls back from a key with a receiver to the
+// same ID with none, so a store row whose receiver kept history filled in
+// would otherwise find a portal the Network sent under another key.
+func (s *Session) exactPortal(ctx context.Context, key networkid.PortalKey) *bridgev2.Portal {
 	if s.br == nil {
-		return false
+		return nil
 	}
 	portal, err := s.br.GetExistingPortalByKey(ctx, key)
-	return err == nil && portal != nil && portal.MXID != ""
+	if err != nil || portal == nil || portal.MXID == "" || portal.PortalKey != key {
+		return nil
+	}
+	return portal
 }
 
 // IsCreatedChat implements core.CreatedChats. On a Network whose Adapter
@@ -865,7 +876,12 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 	// would read as no message request whatever the Network holds, and would
 	// open writes to it. WhatsApp, which has no requests, still makes one, so
 	// its older history loads for a Chat a kept history joined.
-	if writesExistingChats(s.ad) && !s.ad.IsOwnChat(login, key.ID) && !s.heldPortal(ctx, key) {
+	// That portal is the one used: GetPortalByKey would make a new one for a
+	// key the Network never sent.
+	if writesExistingChats(s.ad) && !s.ad.IsOwnChat(login, key.ID) {
+		if portal := s.exactPortal(ctx, key); portal != nil {
+			return portal, nil
+		}
 		return nil, errors.New("the Network has not sent this Chat to this sign-in")
 	}
 	portal, err := s.br.GetPortalByKey(ctx, key)
