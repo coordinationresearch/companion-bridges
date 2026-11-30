@@ -185,7 +185,7 @@ func TestInstagramOwnChatIsNeverAMessageRequest(t *testing.T) {
 		t.Errorf("send in a message request: %v", err)
 	}
 	target := store.Message{Chat: igSecond, ID: "ig-x", Ref: "$fixture", FromMe: true}
-	if err := main.React(ctx, igSecond, target, "👍"); !core.IsNotSent(err) {
+	if _, err := main.React(ctx, igSecond, target, "👍"); !core.IsNotSent(err) {
 		t.Errorf("react in a message request: %v", err)
 	}
 	if got := f.written(); len(got) != 0 {

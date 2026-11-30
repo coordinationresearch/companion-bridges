@@ -192,6 +192,18 @@ type Sent struct {
 	ReplyTo string
 }
 
+// SeveralReactions is a Session whose Network keeps every reaction the
+// account adds to a message, as Slack does, where the others keep one per
+// person and a new one replaces the last.
+type SeveralReactions interface {
+	KeepsSeveralReactions() bool
+}
+
+func keepsSeveralReactions(sess Session) bool {
+	r, ok := sess.(SeveralReactions)
+	return ok && r.KeepsSeveralReactions()
+}
+
 // NotSentError wraps a failure where the Network is sure nothing was sent.
 // Any other error from a write leaves the outcome unsure.
 type NotSentError struct{ Err error }
@@ -292,11 +304,11 @@ func (k *KeptSession) LoginSubmit(context.Context, map[string]string) (*Step, er
 func (k *KeptSession) Send(context.Context, string, Outgoing) (*Sent, error) {
 	return nil, NotSent(ErrSignedOut)
 }
-func (k *KeptSession) React(context.Context, string, store.Message, string) error {
-	return NotSent(ErrSignedOut)
+func (k *KeptSession) React(context.Context, string, store.Message, string) (string, error) {
+	return "", NotSent(ErrSignedOut)
 }
-func (k *KeptSession) Unreact(context.Context, string, store.Message) error {
-	return NotSent(ErrSignedOut)
+func (k *KeptSession) Unreact(context.Context, string, store.Message) (string, error) {
+	return "", NotSent(ErrSignedOut)
 }
 func (k *KeptSession) MarkRead(context.Context, string, *store.Message, bool) error {
 	return NotSent(ErrSignedOut)
@@ -450,9 +462,12 @@ type Session interface {
 	Logout(ctx context.Context) error
 
 	Send(ctx context.Context, chat string, out Outgoing) (*Sent, error)
-	React(ctx context.Context, chat string, target store.Message, emoji string) error
-	// Unreact takes back the account's own reaction on one part of a message.
-	Unreact(ctx context.Context, chat string, target store.Message) error
+	// React adds the account's reaction to one part of a message and returns
+	// the reaction's bridge handle, or "" when there is none.
+	React(ctx context.Context, chat string, target store.Message, emoji string) (string, error)
+	// Unreact takes back the account's own reaction on one part of a message
+	// and returns the bridge handle of the reaction it took back, or "".
+	Unreact(ctx context.Context, chat string, target store.Message) (string, error)
 	// MarkRead marks the Chat read through upTo. cutoff says upTo is the
 	// caller's own limit (markRead's up_to), past which nothing may be
 	// marked; without it upTo is the newest stored message, and the mark

@@ -1052,17 +1052,17 @@ func msgTypeFor(mime string) event.MessageType {
 }
 
 // React implements core.Session.
-func (s *Session) React(ctx context.Context, chat string, target store.Message, emoji string) error {
+func (s *Session) React(ctx context.Context, chat string, target store.Message, emoji string) (string, error) {
 	login, err := s.ready()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if target.Ref == "" {
-		return core.NotSent(errors.New("the bridge does not know this message"))
+		return "", core.NotSent(errors.New("the bridge does not know this message"))
 	}
 	portal, err := s.portal(ctx, login, chat)
 	if err != nil {
-		return core.NotSent(err)
+		return "", core.NotSent(err)
 	}
 	evt := &event.Event{
 		Type: event.EventReaction, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
@@ -1071,24 +1071,37 @@ func (s *Session) React(ctx context.Context, chat string, target store.Message, 
 			RelatesTo: event.RelatesTo{Type: event.RelAnnotation, EventID: id.EventID(target.Ref), Key: emoji},
 		}},
 	}
-	return s.deliver(ctx, login, evt)
+	// bridgev2 keeps the reaction under this event's ID, the handle Unreact
+	// gives back when it takes the reaction back.
+	if err := s.deliver(ctx, login, evt); err != nil {
+		return "", err
+	}
+	return string(evt.ID), nil
+}
+
+// KeepsSeveralReactions implements core.SeveralReactions: an Adapter whose
+// Network keeps every reaction the account adds to a message (Slack, whose
+// connector sets no limit) says so itself. Every other keeps one per person.
+func (s *Session) KeepsSeveralReactions() bool {
+	r, ok := s.ad.(core.SeveralReactions)
+	return ok && r.KeepsSeveralReactions()
 }
 
 // Unreact implements core.Session. bridgev2 takes a reaction back when the
 // Owner redacts its event, so this finds the account's own reaction on the
 // part in bridgev2's record and hands over a redaction of it.
-func (s *Session) Unreact(ctx context.Context, chat string, target store.Message) error {
+func (s *Session) Unreact(ctx context.Context, chat string, target store.Message) (string, error) {
 	login, err := s.ready()
 	if err != nil {
-		return err
+		return "", err
 	}
 	portal, err := s.portal(ctx, login, chat)
 	if err != nil {
-		return core.NotSent(err)
+		return "", core.NotSent(err)
 	}
 	reactions, err := s.br.DB.Reaction.GetAllToMessage(ctx, portal.Receiver, networkid.MessageID(target.ID))
 	if err != nil {
-		return core.NotSent(err)
+		return "", core.NotSent(err)
 	}
 	var own *database.Reaction
 	for _, r := range reactions {
@@ -1102,14 +1115,17 @@ func (s *Session) Unreact(ctx context.Context, chat string, target store.Message
 		}
 	}
 	if own == nil {
-		return core.NotSent(errors.New("the account has no reaction on this message"))
+		return "", core.NotSent(errors.New("the account has no reaction on this message"))
 	}
 	evt := &event.Event{
 		Type: event.EventRedaction, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
 		Timestamp: time.Now().UnixMilli(), Redacts: own.MXID,
 		Content: event.Content{Parsed: &event.RedactionEventContent{Redacts: own.MXID}},
 	}
-	return s.deliver(ctx, login, evt)
+	if err := s.deliver(ctx, login, evt); err != nil {
+		return "", err
+	}
+	return string(own.MXID), nil
 }
 
 // editLimiter is an Adapter whose Network lets the account change a message

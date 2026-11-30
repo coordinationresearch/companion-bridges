@@ -54,6 +54,11 @@ type fakeNet struct {
 	// replyRoot, when set, is the message the Network says it put a reply
 	// under, as Slack puts one under its thread's first message.
 	replyRoot string
+	// several makes the Network keep every reaction the account adds to a
+	// message, as Slack does, and unreacted is the bridge handle of the
+	// reaction an unreact says it took back.
+	several   bool
+	unreacted string
 }
 
 func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4), targets: map[string]string{}} }
@@ -214,15 +219,24 @@ func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, 
 	return sent, nil
 }
 
-func (s *fakeSess) React(ctx context.Context, chat string, target store.Message, emoji string) error {
+func (s *fakeSess) React(ctx context.Context, chat string, target store.Message, emoji string) (string, error) {
 	s.net.note("react " + chat)
 	s.net.target("react", &target)
-	return nil
+	return "$react-" + emoji, nil
 }
-func (s *fakeSess) Unreact(ctx context.Context, chat string, target store.Message) error {
+func (s *fakeSess) Unreact(ctx context.Context, chat string, target store.Message) (string, error) {
 	s.net.note("unreact " + chat)
 	s.net.target("unreact", &target)
-	return nil
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	return s.net.unreacted, nil
+}
+
+// KeepsSeveralReactions implements SeveralReactions as the fake Network is set.
+func (s *fakeSess) KeepsSeveralReactions() bool {
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	return s.net.several
 }
 func (s *fakeSess) MarkRead(ctx context.Context, chat string, upTo *store.Message, cutoff bool) error {
 	s.net.note("read " + chat)

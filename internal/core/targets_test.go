@@ -74,6 +74,42 @@ func TestReplyStoresWhereTheNetworkPutIt(t *testing.T) {
 	}
 }
 
+// On a Network that keeps every reaction the account adds to a message
+// (Slack), a second reaction leaves the first in place, and unreact takes
+// back in the store only the reaction the Network took back, by its bridge
+// handle. Elsewhere a reaction replaces the account's last one.
+func TestSeveralReactionsStayAsTheNetworkKeepsThem(t *testing.T) {
+	h, st := ownChatWithSplitMessage(t)
+	h.fake.several = true
+	for i, emoji := range []string{"👍", "🎉"} {
+		h.ok("react", map[string]any{"chat": ownChatID, "key": "R" + emoji, "message": "m2", "emoji": emoji})
+		m, err := st.GetMessage(fakeOwnChat, "m2", "")
+		must(t, err)
+		if len(m.Reactions) != i+1 {
+			t.Fatalf("after reacting %s: %+v", emoji, m.Reactions)
+		}
+	}
+	h.fake.unreacted = "$react-👍"
+	if res := h.ok("unreact", map[string]any{"chat": ownChatID, "key": "U1", "message": "m2"}); res["status"] != StatusDone {
+		t.Fatalf("unreact: %v", res)
+	}
+	m, err := st.GetMessage(fakeOwnChat, "m2", "")
+	must(t, err)
+	if len(m.Reactions) != 1 || m.Reactions[0].Emoji != "🎉" {
+		t.Errorf("after the Network took back 👍: %+v", m.Reactions)
+	}
+
+	h.fake.several = false
+	for _, emoji := range []string{"👍", "🎉"} {
+		h.ok("react", map[string]any{"chat": ownChatID, "key": "S" + emoji, "message": "m3", "emoji": emoji})
+	}
+	m, err = st.GetMessage(fakeOwnChat, "m3", "")
+	must(t, err)
+	if len(m.Reactions) != 1 || m.Reactions[0].Emoji != "🎉" {
+		t.Errorf("one reaction per person: %+v", m.Reactions)
+	}
+}
+
 // unreact takes the account's own reaction back, under the rules of every
 // write: only in the own Chat, and once per key.
 func TestUnreact(t *testing.T) {

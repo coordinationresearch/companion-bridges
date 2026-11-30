@@ -65,6 +65,13 @@ func slMessages(t *testing.T, sess *Session, st *store.Store) map[string]store.M
 		{channel, slReply, slRoot, 2000},
 		{dm, slInDM, "", 3000},
 	}
+	// bridgev2 keeps a sender as a Ghost: the other person's messages, and
+	// the reactions the fixture connector gives as liAccount's.
+	for _, user := range []networkid.UserID{slOther, liAccount} {
+		if _, err := sess.br.GetGhostByID(ctx, user); err != nil {
+			t.Fatal(err)
+		}
+	}
 	out := map[string]store.Message{}
 	for _, r := range rows {
 		ref := id.EventID("$" + string(r.id))
@@ -183,5 +190,41 @@ func TestSlackMarkReadReportsTheNetworksRefusal(t *testing.T) {
 	}
 	if got := conn.seen(); len(got) != 1 || got[0] != "read" {
 		t.Errorf("the Network saw %v", got)
+	}
+}
+
+// Slack keeps every reaction the account adds to a message, so the Session
+// says so, and each reaction comes back with its own bridge handle: an
+// unreact names the one it took back, and the other stays.
+func TestSlackKeepsSeveralReactions(t *testing.T) {
+	ctx := context.Background()
+	sess, _, st := openSlack(t)
+	if !sess.KeepsSeveralReactions() {
+		t.Error("Slack keeps one reaction per person")
+	}
+	for _, ad := range []Adapter{WhatsApp{}, NewInstagram(), LinkedIn{}, X{}} {
+		if (&Session{ad: ad}).KeepsSeveralReactions() {
+			t.Errorf("%s keeps several reactions", ad.Name())
+		}
+	}
+	root := slMessages(t, sess, st)[slRoot]
+	var refs []string
+	for _, emoji := range []string{"+", "!"} {
+		ref, err := sess.React(ctx, slChannel, root, emoji)
+		if err != nil || ref == "" {
+			t.Fatalf("react %s: %q %v", emoji, ref, err)
+		}
+		refs = append(refs, ref)
+	}
+	if refs[0] == refs[1] {
+		t.Fatalf("two reactions share a handle: %v", refs)
+	}
+	took, err := sess.Unreact(ctx, slChannel, root)
+	if err != nil || (took != refs[0] && took != refs[1]) {
+		t.Fatalf("unreact took back %q, %v; the reactions were %v", took, err, refs)
+	}
+	left, err := sess.br.DB.Reaction.GetAllToMessage(ctx, "", slRoot)
+	if err != nil || len(left) != 1 || string(left[0].MXID) == took {
+		t.Errorf("bridgev2 keeps %+v after taking back %s", left, took)
 	}
 }

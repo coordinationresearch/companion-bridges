@@ -218,10 +218,10 @@ func TestLinkedInReactsOnlyOnItsOwnMessages(t *testing.T) {
 		t.Fatal("the account's message counts in a Chat it is not in")
 	}
 
-	if err := sess.React(ctx, liChat, mine, "👍"); err != nil {
+	if _, err := sess.React(ctx, liChat, mine, "👍"); err != nil {
 		t.Fatalf("react on the account's own message: %v", err)
 	}
-	if err := sess.Unreact(ctx, liChat, mine); err != nil {
+	if _, err := sess.Unreact(ctx, liChat, mine); err != nil {
 		t.Fatalf("unreact on the account's own message: %v", err)
 	}
 	want := []string{"react " + liMine, "unreact " + liMine}
@@ -230,7 +230,7 @@ func TestLinkedInReactsOnlyOnItsOwnMessages(t *testing.T) {
 	}
 
 	before := len(conn.seen())
-	if err := sess.React(ctx, liChat, theirs, "👍"); !core.IsNotSent(err) {
+	if _, err := sess.React(ctx, liChat, theirs, "👍"); !core.IsNotSent(err) {
 		t.Errorf("react on another person's message: want a sure refusal, got %v", err)
 	}
 	if _, err := sess.Send(ctx, liChat, core.Outgoing{Text: "fixture"}); !core.IsNotSent(err) {

@@ -2371,10 +2371,14 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))
 		}
-		if err := sl.sess.React(context.WithoutCancel(ctx), chat, *target, p.Emoji); err != nil {
+		ref, err := sl.sess.React(context.WithoutCancel(ctx), chat, *target, p.Emoji)
+		if err != nil {
 			return nil, err
 		}
-		sl.st.PutReaction(chat, target.ID, store.Reaction{Sender: sl.accountName(), Emoji: p.Emoji, FromMe: true, TS: time.Now().UnixMilli(), Part: target.Part}, true)
+		// The reaction replaces the account's last one on the message, unless
+		// the Network keeps several (Slack). Its bridge handle lets unreact
+		// take back this one alone.
+		sl.st.PutReaction(chat, target.ID, store.Reaction{Sender: sl.accountName(), Emoji: p.Emoji, FromMe: true, TS: time.Now().UnixMilli(), Part: target.Part, Ref: ref}, !keepsSeveralReactions(sl.sess))
 		sl.MessageChanged(chat, target.ID, target.Part)
 		return map[string]any{}, nil
 	})
@@ -2410,10 +2414,18 @@ func (s *Service) unreact(ctx context.Context, params json.RawMessage) (any, err
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))
 		}
-		if err := sl.sess.Unreact(context.WithoutCancel(ctx), chat, *target); err != nil {
+		ref, err := sl.sess.Unreact(context.WithoutCancel(ctx), chat, *target)
+		if err != nil {
 			return nil, err
 		}
-		sl.st.RemoveOwnReactions(chat, target.ID)
+		if keepsSeveralReactions(sl.sess) {
+			// The Network took back one of several: only that one goes.
+			if ref != "" {
+				sl.st.RemoveReactionByRef(ref)
+			}
+		} else {
+			sl.st.RemoveOwnReactions(chat, target.ID)
+		}
 		sl.MessageChanged(chat, target.ID, target.Part)
 		return map[string]any{}, nil
 	})

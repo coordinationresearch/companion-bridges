@@ -642,7 +642,7 @@ func TestXDeliverRefusesAllButAReactionOnTheAccountsOwnMessage(t *testing.T) {
 	if _, err := sess.Send(ctx, xDM, core.Outgoing{Text: "fixture"}); !core.IsNotSent(err) {
 		t.Errorf("send: want a sure refusal, got %v", err)
 	}
-	if err := sess.React(ctx, xDM, *them, "👍"); !core.IsNotSent(err) {
+	if _, err := sess.React(ctx, xDM, *them, "👍"); !core.IsNotSent(err) {
 		t.Errorf("react on someone else's message: want a sure refusal, got %v", err)
 	}
 	if err := sess.MarkRead(ctx, xDM, them, true); !core.IsNotSent(err) {
@@ -663,7 +663,7 @@ func TestXDeliverRefusesAllButAReactionOnTheAccountsOwnMessage(t *testing.T) {
 	if w := h.conn.written(); len(w) != 0 {
 		t.Fatalf("refused writes reached the Network: %v", w)
 	}
-	if err := sess.React(ctx, xDM, *mine, "👍"); err != nil {
+	if _, err := sess.React(ctx, xDM, *mine, "👍"); err != nil {
 		t.Fatalf("react on the account's own message: %v", err)
 	}
 }

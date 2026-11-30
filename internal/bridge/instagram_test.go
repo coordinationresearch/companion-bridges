@@ -299,10 +299,10 @@ func TestInstagramWritesOnlyToChatsItSent(t *testing.T) {
 		if _, err := main.Send(ctx, chat, core.Outgoing{Text: "fixture text"}); !core.IsNotSent(err) {
 			t.Errorf("send in %s: %v", chat, err)
 		}
-		if err := main.React(ctx, chat, target, "+"); !core.IsNotSent(err) {
+		if _, err := main.React(ctx, chat, target, "+"); !core.IsNotSent(err) {
 			t.Errorf("react in %s: %v", chat, err)
 		}
-		if err := main.Unreact(ctx, chat, target); !core.IsNotSent(err) {
+		if _, err := main.Unreact(ctx, chat, target); !core.IsNotSent(err) {
 			t.Errorf("unreact in %s: %v", chat, err)
 		}
 		if err := main.MarkRead(ctx, chat, &target, true); !core.IsNotSent(err) {
@@ -346,10 +346,10 @@ func TestInstagramWritesInTheOwnChat(t *testing.T) {
 	if _, err := main.Send(ctx, igSecond, core.Outgoing{FilePath: file, FileName: "fixture.png", Mime: "image/png"}); err != nil {
 		t.Fatalf("file: %v", err)
 	}
-	if err := main.React(ctx, igSecond, m, "+"); err != nil {
+	if _, err := main.React(ctx, igSecond, m, "+"); err != nil {
 		t.Fatalf("react: %v", err)
 	}
-	if err := main.Unreact(ctx, igSecond, m); err != nil {
+	if _, err := main.Unreact(ctx, igSecond, m); err != nil {
 		t.Fatalf("unreact: %v", err)
 	}
 	if err := main.Edit(ctx, igSecond, m, "fixture edit"); err != nil {

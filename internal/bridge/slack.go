@@ -139,6 +139,11 @@ func (Slack) IsOwnChat(login *bridgev2.UserLogin, portal networkid.PortalID) boo
 // DMs, group DMs and channels alike, as on Instagram. It starts no Chat.
 func (Slack) WritesExistingChats() bool { return true }
 
+// KeepsSeveralReactions implements core.SeveralReactions: Slack keeps every
+// reaction the account adds to a message, and its connector sets no limit
+// for bridgev2 to enforce.
+func (Slack) KeepsSeveralReactions() bool { return true }
+
 // Self is the account's own user ID, which its messages carry as sender.
 func (Slack) Self(login *bridgev2.UserLogin) networkid.UserID { return slackSelf(login) }
 
