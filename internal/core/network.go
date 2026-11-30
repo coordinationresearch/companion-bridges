@@ -186,6 +186,10 @@ type Sent struct {
 	Ref    string
 	Sender string
 	TS     int64
+	// ReplyTo is the message the Network put the reply under, when it is not
+	// the one asked for: on Slack a reply goes under its thread's first
+	// message. Empty means the target asked for.
+	ReplyTo string
 }
 
 // NotSentError wraps a failure where the Network is sure nothing was sent.

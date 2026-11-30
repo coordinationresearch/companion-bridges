@@ -2304,8 +2304,14 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		// The sending device gets no echo of its own message, so record it here.
-		m := store.Message{Chat: chat, ID: sent.ID, Part: sent.Part, Ref: sent.Ref, Sender: sent.Sender, FromMe: true, TS: sent.TS, Kind: kind, Text: p.Text, ReplyTo: p.ReplyTo, File: file}
+		// The sending device gets no echo of its own message, so record it
+		// here, under the message the Network put the reply under: on Slack
+		// a reply goes under its thread's first message.
+		replyTo := p.ReplyTo
+		if sent.ReplyTo != "" {
+			replyTo = sent.ReplyTo
+		}
+		m := store.Message{Chat: chat, ID: sent.ID, Part: sent.Part, Ref: sent.Ref, Sender: sent.Sender, FromMe: true, TS: sent.TS, Kind: kind, Text: p.Text, ReplyTo: replyTo, File: file}
 		err = sl.st.EnsureChat(chat, "", "")
 		if err == nil {
 			_, err = sl.st.InsertMessages([]store.Message{m}, false)

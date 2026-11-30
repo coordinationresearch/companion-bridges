@@ -974,7 +974,11 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		}
 		content.Info = &event.FileInfo{MimeType: out.Mime, Size: int(info.Size())}
 	}
-	if out.ReplyTo != nil && out.ReplyTo.Ref != "" {
+	var root networkid.MessageID
+	if out.ReplyTo != nil {
+		if root, err = s.replyTarget(ctx, portal, out.ReplyTo.Ref); err != nil {
+			return nil, core.NotSent(err)
+		}
 		content.RelatesTo = (&event.RelatesTo{}).SetReplyTo(id.EventID(out.ReplyTo.Ref))
 	}
 	evt := &event.Event{
@@ -984,7 +988,7 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 	if err := s.deliver(ctx, login, evt); err != nil {
 		return nil, err
 	}
-	sent := &core.Sent{Ref: string(evt.ID), TS: evt.Timestamp, Sender: string(login.ID)}
+	sent := &core.Sent{Ref: string(evt.ID), TS: evt.Timestamp, Sender: string(login.ID), ReplyTo: string(root)}
 	if row, err := s.br.DB.Message.GetPartByMXID(ctx, evt.ID); err == nil && row != nil {
 		sent.ID, sent.Part, sent.Sender = string(row.ID), string(row.PartID), string(row.SenderID)
 		if !row.Timestamp.IsZero() {
@@ -995,6 +999,31 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		sent.ID = string(evt.ID)
 	}
 	return sent, nil
+}
+
+// replyTarget checks a reply's target, by its bridge handle, in bridgev2's
+// record of portal. bridgev2 sends a reply whose target it cannot find as a
+// plain message, and on Slack that posts to the channel what was meant for a
+// thread, so a target it does not hold in this Chat, such as a message kept
+// history brought back that this sign-in's bridge never saw, refuses the
+// send. On a Network whose Chats keep replies in threads (Slack) the reply
+// goes under the thread's first message, which it returns; elsewhere it
+// returns "", the target itself.
+func (s *Session) replyTarget(ctx context.Context, portal *bridgev2.Portal, ref string) (networkid.MessageID, error) {
+	if ref == "" {
+		return "", errors.New("the bridge does not know the message replied to")
+	}
+	row, err := s.br.DB.Message.GetPartByMXID(ctx, id.EventID(ref))
+	if err != nil || row == nil || row.Room != portal.PortalKey {
+		return "", errors.New("the bridge has no record of the message replied to in this Chat")
+	}
+	if !s.mx.threads {
+		return "", nil
+	}
+	if row.ThreadRoot != "" {
+		return row.ThreadRoot, nil
+	}
+	return row.ID, nil
 }
 
 func msgTypeFor(mime string) event.MessageType {

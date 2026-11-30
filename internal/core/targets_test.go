@@ -54,6 +54,26 @@ func TestWritesTargetAPart(t *testing.T) {
 	}
 }
 
+// A reply the Network put under another message, as Slack puts one under
+// its thread's first message, is stored and answered with that message as
+// its reply_to, not the one asked for.
+func TestReplyStoresWhereTheNetworkPutIt(t *testing.T) {
+	h, st := ownChatWithSplitMessage(t)
+	h.fake.replyRoot = "m1"
+	res := h.ok("send", map[string]any{"chat": ownChatID, "key": "S1", "text": "fixture", "reply_to": "m3"})
+	if res["status"] != StatusDone {
+		t.Fatalf("send: %v", res)
+	}
+	if got := res["result"].(map[string]any)["message"].(map[string]any)["reply_to"]; got != "m1" {
+		t.Errorf("the answer says it replied to %v, want m1", got)
+	}
+	m, err := st.GetMessage(fakeOwnChat, fakeOwnChat+":"+fakeAccount+":3EB0FAKE", "")
+	must(t, err)
+	if m == nil || m.ReplyTo != "m1" {
+		t.Errorf("stored reply: %+v", m)
+	}
+}
+
 // unreact takes the account's own reaction back, under the rules of every
 // write: only in the own Chat, and once per key.
 func TestUnreact(t *testing.T) {

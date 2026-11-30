@@ -51,6 +51,9 @@ type fakeNet struct {
 	// profile is what every signed-in Session gives as its account's own
 	// profile. Zero gives none.
 	profile Profile
+	// replyRoot, when set, is the message the Network says it put a reply
+	// under, as Slack puts one under its thread's first message.
+	replyRoot string
 }
 
 func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4), targets: map[string]string{}} }
@@ -204,7 +207,11 @@ func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, 
 	if s.net.failStore {
 		s.st.Close() // every later call to the store fails
 	}
-	return &Sent{ID: chat + ":" + fakeAccount + ":3EB0FAKE", Ref: "$ref-1", Sender: fakeAccount, TS: time.Now().UnixMilli()}, nil
+	sent := &Sent{ID: chat + ":" + fakeAccount + ":3EB0FAKE", Ref: "$ref-1", Sender: fakeAccount, TS: time.Now().UnixMilli()}
+	if out.ReplyTo != nil {
+		sent.ReplyTo = s.net.replyRoot
+	}
+	return sent, nil
 }
 
 func (s *fakeSess) React(ctx context.Context, chat string, target store.Message, emoji string) error {

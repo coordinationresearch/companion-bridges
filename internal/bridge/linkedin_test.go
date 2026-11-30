@@ -35,6 +35,13 @@ type liConnector struct {
 	*hangConnector
 	mu    sync.Mutex
 	calls []string
+	// caps, when set, are the room features every portal reports.
+	caps *event.RoomFeatures
+	// msgs and reads are what the bridge handed over, whole.
+	msgs  []*bridgev2.MatrixMessage
+	reads []*bridgev2.MatrixReadReceipt
+	// readErr, when set, is how the Network answers a read receipt.
+	readErr error
 }
 
 func (c *liConnector) note(call string) {
@@ -67,7 +74,17 @@ func (c *liClient) GetChatInfo(context.Context, *bridgev2.Portal) (*bridgev2.Cha
 	return &bridgev2.ChatInfo{}, nil
 }
 
+func (c *liClient) GetCapabilities(context.Context, *bridgev2.Portal) *event.RoomFeatures {
+	if c.conn.caps != nil {
+		return c.conn.caps
+	}
+	return &event.RoomFeatures{}
+}
+
 func (c *liClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
+	c.conn.mu.Lock()
+	c.conn.msgs = append(c.conn.msgs, msg)
+	c.conn.mu.Unlock()
 	c.conn.note("send")
 	return &bridgev2.MatrixMessageResponse{DB: &database.Message{ID: "urn:li:msg_message:sent", SenderID: liAccount, Timestamp: time.Now()}}, nil
 }
@@ -87,9 +104,13 @@ func (c *liClient) HandleMatrixReactionRemove(_ context.Context, msg *bridgev2.M
 	return nil
 }
 
-func (c *liClient) HandleMatrixReadReceipt(context.Context, *bridgev2.MatrixReadReceipt) error {
+func (c *liClient) HandleMatrixReadReceipt(_ context.Context, msg *bridgev2.MatrixReadReceipt) error {
+	c.conn.mu.Lock()
+	c.conn.reads = append(c.conn.reads, msg)
+	err := c.conn.readErr
+	c.conn.mu.Unlock()
 	c.conn.note("read")
-	return nil
+	return err
 }
 
 // liFixture is the LinkedIn Adapter over liConnector.
