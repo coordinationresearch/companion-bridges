@@ -2311,6 +2311,10 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 		if sent.ReplyTo != "" {
 			replyTo = sent.ReplyTo
 		}
+		if sent.NoReply {
+			// The Network sent it as no reply: the target went first.
+			replyTo = ""
+		}
 		m := store.Message{Chat: chat, ID: sent.ID, Part: sent.Part, Ref: sent.Ref, Sender: sent.Sender, FromMe: true, TS: sent.TS, Kind: kind, Text: p.Text, ReplyTo: replyTo, File: file}
 		err = sl.st.EnsureChat(chat, "", "")
 		if err == nil {

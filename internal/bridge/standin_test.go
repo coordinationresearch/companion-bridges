@@ -33,6 +33,9 @@ const (
 type recSink struct {
 	mu     sync.Mutex
 	events []string
+	// onNew, when set, runs as each new message is announced, while
+	// bridgev2 is still delivering it.
+	onNew func(store.Message)
 }
 
 func (r *recSink) note(e string) {
@@ -59,10 +62,18 @@ func (r *recSink) reset() {
 	r.mu.Unlock()
 }
 
-func (r *recSink) State(state, code string)             { r.note("state " + state) }
-func (r *recSink) ChatChanged(chat, reason string)      { r.note("chat " + reason) }
-func (r *recSink) ChatGone(chat string)                 { r.note("chat gone") }
-func (r *recSink) MessageNew(m store.Message)           { r.note("new") }
+func (r *recSink) State(state, code string)        { r.note("state " + state) }
+func (r *recSink) ChatChanged(chat, reason string) { r.note("chat " + reason) }
+func (r *recSink) ChatGone(chat string)            { r.note("chat gone") }
+func (r *recSink) MessageNew(m store.Message) {
+	r.note("new")
+	r.mu.Lock()
+	hook := r.onNew
+	r.mu.Unlock()
+	if hook != nil {
+		hook(m)
+	}
+}
 func (r *recSink) MessageChanged(chat, id, part string) { r.note("changed") }
 func (r *recSink) MessageGone(chat, id, part string)    { r.note("gone") }
 func (r *recSink) Progress(p core.Progress)             { r.note("progress") }

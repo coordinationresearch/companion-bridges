@@ -190,6 +190,9 @@ type Sent struct {
 	// the one asked for: on Slack a reply goes under its thread's first
 	// message. Empty means the target asked for.
 	ReplyTo string
+	// NoReply says the Network sent the message as no reply, though one was
+	// asked for: bridgev2 lost the target between the check and the send.
+	NoReply bool
 }
 
 // SeveralReactions is a Session whose Network keeps every reaction the

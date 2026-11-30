@@ -110,6 +110,26 @@ func TestSeveralReactionsStayAsTheNetworkKeepsThem(t *testing.T) {
 	}
 }
 
+// A reply the Network sent as no reply, as bridgev2 does when the target
+// went between the check and the send, is stored and answered with no
+// reply_to, since nothing on the Network ties it to the target.
+func TestReplySentAsNoReplyStoresNone(t *testing.T) {
+	h, st := ownChatWithSplitMessage(t)
+	h.fake.noReply = true
+	res := h.ok("send", map[string]any{"chat": ownChatID, "key": "S1", "text": "fixture", "reply_to": "m3"})
+	if res["status"] != StatusDone {
+		t.Fatalf("send: %v", res)
+	}
+	if got, ok := res["result"].(map[string]any)["message"].(map[string]any)["reply_to"]; ok && got != "" {
+		t.Errorf("the answer says it replied to %v", got)
+	}
+	m, err := st.GetMessage(fakeOwnChat, fakeOwnChat+":"+fakeAccount+":3EB0FAKE", "")
+	must(t, err)
+	if m == nil || m.ReplyTo != "" {
+		t.Errorf("stored reply: %+v", m)
+	}
+}
+
 // unreact takes the account's own reaction back, under the rules of every
 // write: only in the own Chat, and once per key.
 func TestUnreact(t *testing.T) {

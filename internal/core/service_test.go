@@ -54,6 +54,8 @@ type fakeNet struct {
 	// replyRoot, when set, is the message the Network says it put a reply
 	// under, as Slack puts one under its thread's first message.
 	replyRoot string
+	// noReply, when set, has the Network send a reply as no reply.
+	noReply bool
 	// several makes the Network keep every reaction the account adds to a
 	// message, as Slack does, and unreacted is the bridge handle of the
 	// reaction an unreact says it took back.
@@ -214,7 +216,7 @@ func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, 
 	}
 	sent := &Sent{ID: chat + ":" + fakeAccount + ":3EB0FAKE", Ref: "$ref-1", Sender: fakeAccount, TS: time.Now().UnixMilli()}
 	if out.ReplyTo != nil {
-		sent.ReplyTo = s.net.replyRoot
+		sent.ReplyTo, sent.NoReply = s.net.replyRoot, s.net.noReply
 	}
 	return sent, nil
 }

@@ -47,6 +47,32 @@ type liConnector struct {
 	// is not in.
 	chatType *database.RoomType
 	chatErr  error
+	// slow, when set, is how long each send and read receipt takes, and
+	// busy and overlaps count those running at once.
+	slow     time.Duration
+	busy     int
+	overlaps int
+	// onCaps, when set, runs as bridgev2 asks a portal's room features,
+	// which it does for a send before it looks up the reply's target.
+	onCaps func()
+}
+
+// working marks a send or receipt running until the returned func runs,
+// after slow, and counts one that runs beside another.
+func (c *liConnector) working() func() {
+	c.mu.Lock()
+	c.busy++
+	if c.busy > 1 {
+		c.overlaps++
+	}
+	slow := c.slow
+	c.mu.Unlock()
+	time.Sleep(slow)
+	return func() {
+		c.mu.Lock()
+		c.busy--
+		c.mu.Unlock()
+	}
 }
 
 func (c *liConnector) note(call string) {
@@ -85,6 +111,12 @@ func (c *liClient) GetChatInfo(context.Context, *bridgev2.Portal) (*bridgev2.Cha
 }
 
 func (c *liClient) GetCapabilities(context.Context, *bridgev2.Portal) *event.RoomFeatures {
+	c.conn.mu.Lock()
+	hook := c.conn.onCaps
+	c.conn.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if c.conn.caps != nil {
 		return c.conn.caps
 	}
@@ -92,6 +124,7 @@ func (c *liClient) GetCapabilities(context.Context, *bridgev2.Portal) *event.Roo
 }
 
 func (c *liClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
+	defer c.conn.working()()
 	c.conn.mu.Lock()
 	c.conn.msgs = append(c.conn.msgs, msg)
 	c.conn.mu.Unlock()
@@ -115,6 +148,7 @@ func (c *liClient) HandleMatrixReactionRemove(_ context.Context, msg *bridgev2.M
 }
 
 func (c *liClient) HandleMatrixReadReceipt(_ context.Context, msg *bridgev2.MatrixReadReceipt) error {
+	defer c.conn.working()()
 	c.conn.mu.Lock()
 	c.conn.reads = append(c.conn.reads, msg)
 	err := c.conn.readErr

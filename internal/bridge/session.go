@@ -989,7 +989,7 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 	}
 	var root networkid.MessageID
 	if out.ReplyTo != nil {
-		if root, err = s.replyTarget(ctx, portal, out.ReplyTo.Ref); err != nil {
+		if root, err = s.checkReply(ctx, login, portal, out.ReplyTo.Ref); err != nil {
 			return nil, core.NotSent(err)
 		}
 		content.RelatesTo = (&event.RelatesTo{}).SetReplyTo(id.EventID(out.ReplyTo.Ref))
@@ -1007,11 +1007,40 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		if !row.Timestamp.IsZero() {
 			sent.TS = row.Timestamp.UnixMilli()
 		}
+		// bridgev2 looks the target up again as it sends, and sends the
+		// reply as a plain message when the target went in between, as
+		// when the Network deleted it. Its row says where the message
+		// went: on Slack, under a thread or into the channel.
+		if out.ReplyTo != nil && s.mx.threads {
+			if row.ThreadRoot != "" {
+				sent.ReplyTo = string(row.ThreadRoot)
+			} else {
+				sent.ReplyTo, sent.NoReply = "", true
+			}
+		}
 	} else {
 		// Sent, but the bridge kept no row. The event ID still names it here.
 		sent.ID = string(evt.ID)
 	}
 	return sent, nil
+}
+
+// checkReply is replyTarget in the portal's turn (inTurn), so a message
+// the Network is still delivering, which Companion may already answer, is
+// in bridgev2's record before the check looks. The send itself follows in a
+// turn of its own, and Send reads bridgev2's row for where it went. A
+// sign-in bridgev2 does not count in the Chat checks outside the turn:
+// queueing a turn would record it there.
+func (s *Session) checkReply(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, ref string) (networkid.MessageID, error) {
+	if _, err := s.readLogin(ctx, login, portal); err != nil {
+		return s.replyTarget(ctx, portal, ref)
+	}
+	var root networkid.MessageID
+	err := s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) (err error) {
+		root, err = s.replyTarget(ctx, portal, ref)
+		return err
+	})
+	return root, err
 }
 
 // replyTarget checks a reply's target, by its bridge handle, in bridgev2's
@@ -1192,6 +1221,13 @@ func (s *Session) Edit(ctx context.Context, chat string, target store.Message, t
 // keeps: bridgev2 logs the connector's error there and answers success, and
 // the program must not mark the Chat read when the Network refused.
 //
+// It does so in the portal's turn of bridgev2's event queue (inTurn), as
+// bridgev2's own receipt handling would: after a message the Network is
+// still delivering, so a cutoff Companion has just heard of is found, and
+// never beside another mark or a send in the same Chat. It marks only
+// through the sign-in bridgev2 counts in the Chat (readLogin), as bridgev2
+// does.
+//
 // The receipt names upTo, and bridgev2's record of it in this Chat gives
 // how far to mark. A cutoff it holds no record of is refused: the
 // connector would read the receipt's own time instead, and Slack would mark
@@ -1226,40 +1262,133 @@ func (s *Session) MarkRead(ctx context.Context, chat string, upTo *store.Message
 	if !s.allows(ctx, login, evt) {
 		return core.NotSent(errNotOwnChat)
 	}
-	exact, err := s.br.DB.Message.GetPartByMXID(ctx, eventID)
-	switch {
-	case err != nil:
+	// Checked before the turn too: queueing the turn records the sign-in
+	// in the portal, which is what this check reads.
+	if _, err := s.readLogin(ctx, login, portal); err != nil {
 		return core.NotSent(err)
-	case exact != nil && exact.Room != portal.PortalKey:
-		return core.NotSent(errors.New("the message is in another Chat"))
-	case exact == nil && cutoff:
-		return core.NotSent(errors.New("the bridge has no record of the message to mark read through"))
 	}
-	rr, ok := login.Client.(bridgev2.ReadReceiptHandlingNetworkAPI)
-	if !ok {
-		return nil // the Network takes no receipts, as bridgev2 would skip it
+	return s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
+		if !s.allows(ctx, login, evt) {
+			return core.NotSent(errNotOwnChat)
+		}
+		up, err := s.readLogin(ctx, login, portal)
+		if err != nil {
+			return core.NotSent(err)
+		}
+		exact, err := s.br.DB.Message.GetPartByMXID(ctx, eventID)
+		switch {
+		case err != nil:
+			return core.NotSent(err)
+		case exact != nil && exact.Room != portal.PortalKey:
+			return core.NotSent(errors.New("the message is in another Chat"))
+		case exact == nil && cutoff:
+			return core.NotSent(errors.New("the bridge has no record of the message to mark read through"))
+		}
+		rr, ok := login.Client.(bridgev2.ReadReceiptHandlingNetworkAPI)
+		if !ok {
+			return nil // the Network takes no receipts, as bridgev2 would skip it
+		}
+		receipt := &bridgev2.MatrixReadReceipt{Portal: portal, EventID: eventID, Receipt: event.ReadReceipt{Timestamp: now}, ExactMessage: exact, ReadUpTo: now}
+		if exact != nil {
+			receipt.ReadUpTo = exact.Timestamp
+		}
+		if up != nil {
+			receipt.LastRead = up.LastRead
+			up = up.CopyWithoutValues()
+		} else {
+			up = database.UserPortalFor(login.UserLogin, portal.PortalKey)
+		}
+		if err := rr.HandleMatrixReadReceipt(ctx, receipt); err != nil {
+			return networkError(err)
+		}
+		// What bridgev2 does after the connector takes a receipt.
+		up.LastRead = receipt.ReadUpTo
+		s.br.DB.UserPortal.Put(ctx, up)
+		if s.br.DisappearLoop != nil {
+			s.br.DisappearLoop.StartAllBefore(ctx, portal.MXID, receipt.ReadUpTo)
+		}
+		return nil
+	})
+}
+
+// readLogin is bridgev2's check before it hands the connector a receipt:
+// the sign-in it prefers for the portal, which must be this one. In a Chat
+// keyed to an account that is the account; in one shared by sign-ins, such
+// as a channel, it is one bridgev2 counts in the Chat, so a room an earlier
+// sign-in shared is refused. It returns this sign-in's record of the
+// portal, or nil when it has none.
+func (s *Session) readLogin(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) (*database.UserPortal, error) {
+	preferred, up, err := portal.FindPreferredLogin(ctx, login.User, false)
+	if err != nil {
+		return nil, err
 	}
-	receipt := &bridgev2.MatrixReadReceipt{Portal: portal, EventID: eventID, Receipt: event.ReadReceipt{Timestamp: now}, ExactMessage: exact, ReadUpTo: now}
-	if exact != nil {
-		receipt.ReadUpTo = exact.Timestamp
+	if preferred == nil || preferred.ID != login.ID {
+		return nil, errors.New("bridgev2 counts another sign-in in this Chat")
 	}
-	up, err := s.br.DB.UserPortal.Get(ctx, login.UserLogin, portal.PortalKey)
-	if err == nil && up != nil {
-		receipt.LastRead = up.LastRead
-		up = up.CopyWithoutValues()
+	return up, nil
+}
+
+// inTurn runs fn in portal's turn of bridgev2's event queue, which handles
+// a portal's events one at a time: the Network's messages, deletions and
+// receipts as they come, and the program's own writes. A message the
+// Network is delivering is then in bridgev2's record before fn looks, and
+// nothing else in the Chat runs beside fn. PortalEventBuffer is 0, so the
+// queue is the portal's lock, and inTurn returns once fn has run.
+//
+// The turn is a remote event that bridgev2 hands to its own pre-handler
+// (RemotePreHandlerWithResult), which runs fn and ends the event there.
+// Queueing it records the sign-in in the portal, as any remote event does.
+// fn's error comes back as it is. A turn that never ran (the portal has no
+// room, or is being deleted) is a sure refusal; one still running when
+// bridgev2 stops waiting for it is unsure.
+func (s *Session) inTurn(login *bridgev2.UserLogin, portal *bridgev2.Portal, fn func(ctx context.Context, portal *bridgev2.Portal) error) error {
+	turn := &portalTurn{key: portal.PortalKey, fn: fn, started: make(chan struct{}), done: make(chan struct{})}
+	res := s.br.QueueRemoteEvent(login, turn)
+	select {
+	case <-turn.done:
+		return turn.err
+	default:
+	}
+	select {
+	case <-turn.started:
+		return errors.New("the write is taking long, and bridgev2 stopped waiting for it")
+	default:
+	}
+	if res.Error != nil {
+		return core.NotSent(res.Error)
+	}
+	return core.NotSent(errors.New("the bridge did not take the write"))
+}
+
+// portalTurn is inTurn's remote event.
+type portalTurn struct {
+	key     networkid.PortalKey
+	fn      func(ctx context.Context, portal *bridgev2.Portal) error
+	started chan struct{}
+	done    chan struct{}
+	err     error
+}
+
+func (t *portalTurn) GetType() bridgev2.RemoteEventType { return bridgev2.RemoteEventUnknown }
+func (t *portalTurn) GetPortalKey() networkid.PortalKey { return t.key }
+func (t *portalTurn) GetSender() bridgev2.EventSender   { return bridgev2.EventSender{} }
+func (t *portalTurn) AddLogContext(c zerolog.Context) zerolog.Context {
+	return c.Str("companion_turn", "write")
+}
+
+// PreHandleWithResult runs the turn and ends the event. A turn that panics
+// leaves its error unsure, and bridgev2 recovers the panic.
+func (t *portalTurn) PreHandleWithResult(ctx context.Context, portal *bridgev2.Portal) *bridgev2.EventHandlingResult {
+	close(t.started)
+	t.err = errors.New("the write stopped before it finished")
+	defer close(t.done)
+	if portal.PortalKey != t.key {
+		t.err = core.NotSent(errors.New("bridgev2 handed the write to another portal"))
 	} else {
-		up = database.UserPortalFor(login.UserLogin, portal.PortalKey)
+		t.err = t.fn(ctx, portal)
 	}
-	if err := rr.HandleMatrixReadReceipt(ctx, receipt); err != nil {
-		return networkError(err)
-	}
-	// What bridgev2 does after the connector takes a receipt.
-	up.LastRead = receipt.ReadUpTo
-	s.br.DB.UserPortal.Put(ctx, up)
-	if s.br.DisappearLoop != nil {
-		s.br.DisappearLoop.StartAllBefore(ctx, portal.MXID, receipt.ReadUpTo)
-	}
-	return nil
+	res := bridgev2.EventHandlingResultSuccess
+	return &res
 }
 
 // historyPortal is portal for FetchOlder. On a Network that writes to the

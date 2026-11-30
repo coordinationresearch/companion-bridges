@@ -170,6 +170,12 @@ func (a slFixture) Connector() (bridgev2.NetworkConnector, error) { return a.con
 // a DM with someone else, a channel and the workspace's space.
 func openSlack(t *testing.T) (*Session, *liConnector, *store.Store) {
 	t.Helper()
+	return openSlackWith(t, &recSink{})
+}
+
+// openSlackWith is openSlack with the sink given.
+func openSlackWith(t *testing.T, sink core.Sink) (*Session, *liConnector, *store.Store) {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "messages.db"))
@@ -180,7 +186,7 @@ func openSlack(t *testing.T) (*Session, *liConnector, *store.Store) {
 	hc := &hangConnector{entered: make(chan struct{}), release: make(chan struct{})}
 	close(hc.release)
 	conn := &liConnector{hangConnector: hc}
-	opened, err := (&Network{Adapter: slFixture{conn: conn}}).Open(ctx, dir, st, &recSink{})
+	opened, err := (&Network{Adapter: slFixture{conn: conn}}).Open(ctx, dir, st, sink)
 	if err != nil {
 		t.Fatal(err)
 	}
