@@ -214,7 +214,8 @@ A caller that doesn't know a value treats it as `own_chat_only`. A Chat `chats.l
 give carries `created_chat: true` when writes reach it as one a
 `chats.create` gave, and, on a Network whose writes say `any_chat` or
 `existing_chats`, `writable`: whether a write may go there now, false for a
-message request. `contacts.check`, `chats.create` and `network.read` came after protocol 3
+message request. A new Chat's `chat.changed` with the reason `created`
+already says `writable: true` when it is. `contacts.check`, `chats.create` and `network.read` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
 no difference but the `writes` value and the `methods` list.
@@ -634,8 +635,13 @@ write names a part as such a string, not as a number.
   A reply goes out only when bridgev2 holds its target in the same Chat;
   otherwise, as for a message kept history brought back that this sign-in's
   bridge never saw, it answers `not_done`, since bridgev2 would send it as a
-  plain message. On Slack a reply goes under its thread's first message, and
+  plain message. The check waits its turn behind what the Network is
+  delivering in the Chat, so a reply to a message Companion has just heard
+  of finds it. On Slack a reply goes under its thread's first message, and
   the stored message and `result.message` name that message as `reply_to`.
+  When Slack deletes the target after the check and before the send, the
+  message goes out to the channel, and it is stored and answered with no
+  `reply_to`.
 - `unreact` takes `message`, an optional `part` and an optional `account`,
   which must be the Chat's account or the answer is `bad_request`. It takes
   back the account's own reaction on the message: bridgev2 finds it in its
@@ -644,7 +650,8 @@ write names a part as such a string, not as a number.
   reaction there that the bridge knows of. A reaction replaces the account's
   last one on the message on every Network but Slack, which keeps each
   emoji the account adds; there `unreact` takes back one of them, and only
-  that one leaves the stored message.
+  that one leaves the stored message, a reaction stored by an older binary
+  among them.
 - `edit` takes `message`, `text` and an optional `part`, and changes the
   text of a message the account sent. Only a Network whose adapter sets edit
   limits takes it, Instagram so far: within 15 minutes of the send and at
@@ -666,7 +673,12 @@ write names a part as such a string, not as a number.
   message kept history brought back, answers `not_done`, since the Network
   would otherwise mark through now. With no `up_to` it marks through the
   newest message, as before. When the Network refuses the mark, the answer
-  is `not_done` or `unsure` and the Chat's `unread` stays.
+  is `not_done` or `unsure` and the Chat's `unread` stays. A mark waits its
+  turn behind what the Network is delivering in the Chat, so an `up_to`
+  Companion has just heard of is found, and two marks in one Chat reach
+  the Network one at a time. It goes only through the sign-in bridgev2
+  counts in the Chat; in a Chat it does not count this sign-in in, such
+  as one an earlier sign-in shared, the mark answers `not_done`.
 
 X has no own Chat: the Owner chose to treat none as own, though the connector
 knows a Chat of the account with itself. `react` and `unreact` pass the gate
@@ -976,7 +988,10 @@ the new sign-in. `messages.page` with `older` still loads its history: it
 asks Slack for the Chat as this sign-in sees it (`conversations.info`),
 which refuses a channel the account is not in, and makes the Chat's room
 from that answer, under the key Slack gives, after which the Chat is
-writable as one Slack sent. A Chat stored under another key is refused.
+writable as one Slack sent. A Chat stored under another key, or under
+another workspace's team, is refused. Whether the account is in a channel
+is asked of Slack each time, not read from the connector's copy, which it
+keeps for an hour.
 
 ## Build and test
 
