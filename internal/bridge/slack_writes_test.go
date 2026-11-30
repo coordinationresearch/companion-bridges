@@ -388,3 +388,41 @@ func TestSlackSameReactionReadsTheShortcode(t *testing.T) {
 		t.Error("another emoji names Slack's +1")
 	}
 }
+
+// A Chat Slack sends for the first time is writable when Companion hears of
+// it: chat.changed with reason created reads CanWrite while bridgev2 is
+// still making the Chat's room, before it records the room's ID.
+func TestSlackNewChatIsWritableWhenAnnounced(t *testing.T) {
+	ctx := context.Background()
+	sink := &recSink{}
+	sess, _, _ := openSlackWith(t, sink)
+	const fresh = slTeam + "-C0FRESH"
+	var announced, writable bool
+	sink.mu.Lock()
+	sink.onChat = func(chat, reason string) {
+		if chat == fresh && reason == "created" {
+			announced, writable = true, sess.CanWrite(chat)
+		}
+	}
+	sink.mu.Unlock()
+	portal, err := sess.br.GetPortalByKey(ctx, networkid.PortalKey{ID: fresh})
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.RoomType, portal.Name = database.RoomTypeDefault, "invented-fresh"
+	if err := portal.CreateMatrixRoom(ctx, sess.login(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !announced || !writable {
+		t.Errorf("the new channel was announced %v, writable %v", announced, writable)
+	}
+	if !sess.CanWrite(fresh) {
+		t.Error("the new channel is not writable once made")
+	}
+	if err := portal.Delete(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sess.CanWrite(fresh) {
+		t.Error("a deleted channel is writable")
+	}
+}

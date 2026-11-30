@@ -535,20 +535,43 @@ func (s *Session) CanWrite(chat string) bool {
 // request flag included. Any remote event, a typing notice or a receipt
 // among them, leaves a bare portal row with no room and no such flag, so a
 // row alone says nothing.
+//
+// A room the program's stand-in made a moment ago (matrix.madeRoom) counts
+// too: bridgev2 records the room's ID only once the stand-in returns it,
+// and the stand-in announces the new Chat before that, so the
+// announcement's writable reads the room being made.
 func (s *Session) heldPortal(ctx context.Context, key networkid.PortalKey) bool {
-	return s.exactPortal(ctx, key) != nil
+	portal := s.keyedPortal(ctx, key)
+	switch {
+	case portal == nil:
+		return false
+	case portal.MXID != "":
+		s.mx.roomRecorded(key)
+		return true
+	}
+	return s.mx.madeRoom(key)
 }
 
 // exactPortal is the portal bridgev2 holds under exactly key, with a room,
-// or nil. bridgev2's own lookup falls back from a key with a receiver to the
-// same ID with none, so a store row whose receiver kept history filled in
-// would otherwise find a portal the Network sent under another key.
+// or nil.
 func (s *Session) exactPortal(ctx context.Context, key networkid.PortalKey) *bridgev2.Portal {
+	portal := s.keyedPortal(ctx, key)
+	if portal == nil || portal.MXID == "" {
+		return nil
+	}
+	return portal
+}
+
+// keyedPortal is the portal bridgev2 holds under exactly key, or nil.
+// bridgev2's own lookup falls back from a key with a receiver to the same
+// ID with none, so a store row whose receiver kept history filled in would
+// otherwise find a portal the Network sent under another key.
+func (s *Session) keyedPortal(ctx context.Context, key networkid.PortalKey) *bridgev2.Portal {
 	if s.br == nil {
 		return nil
 	}
 	portal, err := s.br.GetExistingPortalByKey(ctx, key)
-	if err != nil || portal == nil || portal.MXID == "" || portal.PortalKey != key {
+	if err != nil || portal == nil || portal.PortalKey != key {
 		return nil
 	}
 	return portal

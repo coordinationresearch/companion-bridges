@@ -96,7 +96,25 @@ type matrix struct {
 	// (Slack): a reply that was not also sent to the Chat is kept out of
 	// the Chat's unread, as on the Network.
 	threads bool
+	// made holds when CreateRoom made each portal's room, by portal key,
+	// until a write check sees bridgev2 record the room's ID (madeRoom).
+	made sync.Map
 }
+
+// madeRoomWindow is how long after CreateRoom a portal with no room ID yet
+// still counts as having its room. bridgev2 records the ID as soon as
+// CreateRoom returns; the window only bounds a record nothing cleared.
+const madeRoomWindow = 30 * time.Second
+
+// madeRoom reports whether CreateRoom made key's room a moment ago, before
+// bridgev2 recorded the room's ID on the portal.
+func (m *matrix) madeRoom(key networkid.PortalKey) bool {
+	at, ok := m.made.Load(key)
+	return ok && time.Since(at.(time.Time)) < madeRoomWindow
+}
+
+// roomRecorded forgets madeRoom's record once bridgev2 holds the room's ID.
+func (m *matrix) roomRecorded(key networkid.PortalKey) { m.made.Delete(key) }
 
 // memberNoteDelay is how long member changes in one Chat are gathered into
 // one chat.changed event. bridgev2 reports a member list one person at a
@@ -937,6 +955,9 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 			return "", err
 		}
 	}
+	// bridgev2 records the room's ID once this returns; until then the
+	// write check reads the room from here.
+	a.m.made.Store(key, time.Now())
 	a.m.sink.ChatChanged(chat, "created")
 	a.m.progress()
 	return room, nil
