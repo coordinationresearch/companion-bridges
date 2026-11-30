@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	slackgo "github.com/slack-go/slack"
 	slack "go.mau.fi/mautrix-slack/pkg/connector"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 	"maunium.net/go/mautrix/bridgev2"
@@ -146,14 +147,31 @@ func (Slack) WritesExistingChats() bool { return true }
 func (Slack) KeepsSeveralReactions() bool { return true }
 
 // ConfirmChat implements ChatConfirmer through the connector's own chat
-// info, which asks Slack (conversations.info) with this sign-in's token. For
-// a Chat with no room yet the connector refuses a channel the account is not
-// in, Slack has no message requests, and the connector keys a DM or group DM
-// with the account and a channel with no one, so a stored key that differs
-// is refused, as is the workspace's space.
+// info, which asks Slack (conversations.info) with this sign-in's token.
+//
+// The connector reads only the channel out of a portal ID and posts to that
+// channel under any team, so the key's team must be this sign-in's own
+// workspace. Whether the account is in a channel comes from Slack's answer
+// now (freshConversation): the connector keeps its answers for an hour and
+// does not drop one when the account leaves. Slack has no message requests,
+// and the connector keys a DM or group DM with the account and a channel
+// with no one, so a stored key that differs is refused, as is the
+// workspace's space.
 func (Slack) ConfirmChat(ctx context.Context, login *bridgev2.UserLogin, key networkid.PortalKey) (*bridgev2.ChatInfo, error) {
 	if login == nil || login.Client == nil || login.Bridge == nil {
 		return nil, errors.New("not signed in")
+	}
+	team, channel := slackid.ParsePortalID(key.ID)
+	ownTeam, _ := slackid.ParseUserLoginID(login.ID)
+	if team == "" || channel == "" || team != ownTeam {
+		return nil, errors.New("the Chat is not in this sign-in's workspace")
+	}
+	fresh, err := freshConversation(ctx, login, channel)
+	if err != nil {
+		return nil, err
+	}
+	if fresh == nil || (fresh.IsChannel && !fresh.IsMember) {
+		return nil, errors.New("the account is not in this channel")
 	}
 	bare := &bridgev2.Portal{Portal: &database.Portal{BridgeID: login.Bridge.ID, PortalKey: key}, Bridge: login.Bridge}
 	info, err := login.Client.GetChatInfo(ctx, bare)
@@ -168,6 +186,27 @@ func (Slack) ConfirmChat(ctx context.Context, login *bridgev2.UserLogin, key net
 		return nil, errors.New("Slack keys this Chat otherwise")
 	}
 	return info, nil
+}
+
+// conversationAsker is a Slack client that asks Slack about one
+// conversation itself. The tests' stand-in for Slack is one.
+type conversationAsker interface {
+	AskConversation(ctx context.Context, channelID string) (*slackgo.Channel, error)
+}
+
+// freshConversation is Slack's answer about one conversation now
+// (conversations.info), past the connector's copy of it.
+func freshConversation(ctx context.Context, login *bridgev2.UserLogin, channelID string) (*slackgo.Channel, error) {
+	switch c := login.Client.(type) {
+	case *slack.SlackClient:
+		if c.Client == nil {
+			return nil, bridgev2.ErrNotLoggedIn
+		}
+		return c.Client.GetConversationInfoContext(ctx, &slackgo.GetConversationInfoInput{ChannelID: channelID})
+	case conversationAsker:
+		return c.AskConversation(ctx, channelID)
+	}
+	return nil, errors.New("this sign-in cannot ask Slack about a Chat")
 }
 
 // Self is the account's own user ID, which its messages carry as sender.

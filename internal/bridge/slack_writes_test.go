@@ -279,3 +279,59 @@ func TestSlackHistoryReadsAChatKeptHistoryBroughtBack(t *testing.T) {
 		t.Errorf("a history read wrote to the Network: %v", got)
 	}
 }
+
+// A Chat kept history brought back under another workspace's key gets no
+// room, though its channel is one Slack would answer for: the connector
+// asks Slack about the channel alone and posts to it under any team, so
+// the team must be this sign-in's own.
+func TestSlackHistoryRefusesAnotherWorkspacesChat(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, st := openSlack(t)
+	channel := database.RoomTypeDefault
+	conn.chatType = &channel
+	const elsewhere = "T0ELSEWHERE-C0INVENTED"
+	if err := st.EnsureChat(elsewhere, "", "group"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.historyPortal(ctx, sess.login(), elsewhere); err == nil {
+		t.Error("a Chat of another workspace got a room")
+	}
+	if p, err := sess.br.DB.Portal.GetByKey(ctx, networkid.PortalKey{ID: elsewhere}); err != nil || p != nil {
+		t.Errorf("a portal was made for another workspace's Chat: %v %v", p, err)
+	}
+	if sess.CanWrite(elsewhere) {
+		t.Error("a Chat of another workspace is writable")
+	}
+}
+
+// Whether the account is in a channel kept history brought back comes from
+// Slack's answer now, not the connector's copy of it, which it keeps for an
+// hour and does not drop when the account leaves: a channel the account
+// left gets no room, and stays shut to writes.
+func TestSlackHistoryAsksSlackAfreshWhetherTheAccountIsIn(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, st := openSlack(t)
+	channel := database.RoomTypeDefault
+	conn.chatType = &channel
+	conn.left = true
+	const kept = slTeam + "-C0KEPT"
+	if err := st.EnsureChat(kept, "", "group"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.historyPortal(ctx, sess.login(), kept); err == nil {
+		t.Error("a channel the account left got a room")
+	}
+	if conn.asked != 1 {
+		t.Errorf("Slack was asked %d times", conn.asked)
+	}
+	if sess.CanWrite(kept) {
+		t.Error("a channel the account left is writable")
+	}
+	conn.left = false
+	if p, err := sess.historyPortal(ctx, sess.login(), kept); err != nil || p == nil || p.MXID == "" {
+		t.Fatalf("a channel the account is in: %v %v", p, err)
+	}
+	if !sess.CanWrite(kept) {
+		t.Error("a channel Slack confirmed is not writable")
+	}
+}

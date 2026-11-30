@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	slackgo "github.com/slack-go/slack"
 	linkedin "go.mau.fi/mautrix-linkedin/pkg/connector"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -47,6 +48,11 @@ type liConnector struct {
 	// is not in.
 	chatType *database.RoomType
 	chatErr  error
+	// left makes Slack's own answer about a channel, asked afresh, say the
+	// account is not in it, whatever chat info says.
+	left bool
+	// asked counts those fresh answers.
+	asked int
 	// slow, when set, is how long each send and read receipt takes, and
 	// busy and overlaps count those running at once.
 	slow     time.Duration
@@ -108,6 +114,20 @@ func (c *liClient) GetChatInfo(context.Context, *bridgev2.Portal) (*bridgev2.Cha
 		return nil, c.conn.chatErr
 	}
 	return &bridgev2.ChatInfo{Type: c.conn.chatType}, nil
+}
+
+// AskConversation implements conversationAsker as Slack's
+// conversations.info would answer for a channel.
+func (c *liClient) AskConversation(_ context.Context, channelID string) (*slackgo.Channel, error) {
+	c.conn.mu.Lock()
+	defer c.conn.mu.Unlock()
+	c.conn.asked++
+	if c.conn.chatErr != nil {
+		return nil, c.conn.chatErr
+	}
+	ch := &slackgo.Channel{IsChannel: true, IsMember: !c.conn.left}
+	ch.ID = channelID
+	return ch, nil
 }
 
 func (c *liClient) GetCapabilities(context.Context, *bridgev2.Portal) *event.RoomFeatures {
