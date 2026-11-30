@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -176,8 +177,16 @@ func openSlack(t *testing.T) (*Session, *liConnector, *store.Store) {
 // openSlackWith is openSlack with the sink given.
 func openSlackWith(t *testing.T, sink core.Sink) (*Session, *liConnector, *store.Store) {
 	t.Helper()
+	return openSlackIn(t, t.TempDir(), sink)
+}
+
+// openSlackIn is openSlackWith in the account folder dir.
+func openSlackIn(t *testing.T, dir string, sink core.Sink) (*Session, *liConnector, *store.Store) {
+	t.Helper()
 	ctx := context.Background()
-	dir := t.TempDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	st, err := store.Open(filepath.Join(dir, "messages.db"))
 	if err != nil {
 		t.Fatal(err)
