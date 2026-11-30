@@ -182,3 +182,33 @@ func TestSlackReplyWhoseTargetWentSaysSo(t *testing.T) {
 		t.Errorf("the Network got %+v", conn.msgs)
 	}
 }
+
+// On a Network without threads, such as WhatsApp or Instagram, a reply whose
+// target bridgev2 loses between the check and the send also goes out plain,
+// and the send says so, so the program does not store it as a reply.
+func TestReplyWhoseTargetWentSaysSoWithoutThreads(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, st := openSlack(t)
+	sess.mx.threads = false
+	conn.caps = &event.RoomFeatures{Reply: event.CapLevelFullySupported}
+	msgs := slMessages(t, sess, st)
+	conn.onCaps = func() {
+		if err := sess.br.DB.Message.DeleteAllParts(ctx, "", slRoot); err != nil {
+			t.Error(err)
+		}
+	}
+	target := msgs[slRoot]
+	sent, err := sess.Send(ctx, slChannel, core.Outgoing{Text: "invented", ReplyTo: &target})
+	if err != nil {
+		t.Fatalf("the send had started: %v", err)
+	}
+	if !sent.NoReply || sent.ReplyTo != "" {
+		t.Errorf("the send says it replied to %q (no reply: %v)", sent.ReplyTo, sent.NoReply)
+	}
+	conn.onCaps = nil
+	other := msgs[slReply]
+	sent, err = sess.Send(ctx, slChannel, core.Outgoing{Text: "invented", ReplyTo: &other})
+	if err != nil || sent.NoReply {
+		t.Errorf("a reply whose target stayed: %+v %v", sent, err)
+	}
+}

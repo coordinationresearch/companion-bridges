@@ -639,9 +639,9 @@ write names a part as such a string, not as a number.
   delivering in the Chat, so a reply to a message Companion has just heard
   of finds it. On Slack a reply goes under its thread's first message, and
   the stored message and `result.message` name that message as `reply_to`.
-  When Slack deletes the target after the check and before the send, the
-  message goes out to the channel, and it is stored and answered with no
-  `reply_to`.
+  When the Network deletes the target after the check and before the send,
+  the message goes out as a plain one, into the channel on Slack, and it is
+  stored and answered with no `reply_to`.
 - `unreact` takes `message`, an optional `part` and an optional `account`,
   which must be the Chat's account or the answer is `bad_request`. It takes
   back the account's own reaction on the message: bridgev2 finds it in its

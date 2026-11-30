@@ -1033,13 +1033,14 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		// bridgev2 looks the target up again as it sends, and sends the
 		// reply as a plain message when the target went in between, as
 		// when the Network deleted it. Its row says where the message
-		// went: on Slack, under a thread or into the channel.
-		if out.ReplyTo != nil && s.mx.threads {
-			if row.ThreadRoot != "" {
-				sent.ReplyTo = string(row.ThreadRoot)
-			} else {
-				sent.ReplyTo, sent.NoReply = "", true
-			}
+		// went: a reply records its target, and on Slack the thread it
+		// went under, or none for the channel.
+		switch {
+		case out.ReplyTo == nil:
+		case s.mx.threads && row.ThreadRoot != "":
+			sent.ReplyTo = string(row.ThreadRoot)
+		case s.mx.threads || row.ReplyTo.MessageID == "":
+			sent.ReplyTo, sent.NoReply = "", true
 		}
 	} else {
 		// Sent, but the bridge kept no row. The event ID still names it here.
