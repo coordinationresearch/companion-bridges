@@ -83,7 +83,10 @@ which name Beeper and Element and grant this program nothing. It links
 - On Instagram, sends, replies, reacts, edits, sends files and marks read in
   any Chat Instagram sent that isn't a message request, and starts none. This
   is the Owner's decision of 2026-11-26.
-- On LinkedIn, X and Slack, sends, reacts, sends files and marks read **only in the
+- On Slack, sends, replies, reacts, sends files and marks read in any Chat
+  Slack sent, DMs, group DMs and channels, and starts none. This is the
+  Owner's decision of 2026-11-30.
+- On LinkedIn and X, sends, reacts, sends files and marks read **only in the
   account's own "message yourself" Chat**, apart from LinkedIn's Chats above. Every write passes one gate, `guardChat` in
   `internal/core/service.go`, and no flag or setting opens it. On LinkedIn
   and X, which have no such Chat, the one other write let through is a
@@ -202,10 +205,11 @@ Each line is one JSON object.
 `bad_request`.
 
 Each Network in `hello` also carries `writes`, which Chats its writes may
-reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram` (any Chat
-the Network sent that is not a message request, with no `chats.create` and no
-`contacts.check`), `created_chats` for `linkedin`, and `own_chat_only` for `x`
-and `slack`.
+reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram` and
+`slack` (any Chat the Network sent that is not a message request, with no
+`chats.create` and no `contacts.check`), `created_chats` for `linkedin`, and
+`own_chat_only` for `x`. A caller reads each Chat's `writable` to know
+whether a write may go there now.
 A caller that doesn't know a value treats it as `own_chat_only`. A Chat `chats.list` and `chats.get`
 give carries `created_chat: true` when writes reach it as one a
 `chats.create` gave, and, on a Network whose writes say `any_chat` or
@@ -627,12 +631,20 @@ write names a part as such a string, not as a number.
   `react` and `unreact`, which answer `not_own_chat`, and `deliver` refuses
   any event for it. LinkedIn, Instagram and X all mark message requests.
 - `send` takes an optional `reply_to` and `reply_to_part`, with the same rule.
+  A reply goes out only when bridgev2 holds its target in the same Chat;
+  otherwise, as for a message kept history brought back that this sign-in's
+  bridge never saw, it answers `not_done`, since bridgev2 would send it as a
+  plain message. On Slack a reply goes under its thread's first message, and
+  the stored message and `result.message` name that message as `reply_to`.
 - `unreact` takes `message`, an optional `part` and an optional `account`,
   which must be the Chat's account or the answer is `bad_request`. It takes
   back the account's own reaction on the message: bridgev2 finds it in its
   record of reactions, the one on that part first, and the program hands it
   a removal. It answers like `react`, and `not_done` when the account has no
-  reaction there that the bridge knows of.
+  reaction there that the bridge knows of. A reaction replaces the account's
+  last one on the message on every Network but Slack, which keeps each
+  emoji the account adds; there `unreact` takes back one of them, and only
+  that one leaves the stored message.
 - `edit` takes `message`, `text` and an optional `part`, and changes the
   text of a message the account sent. Only a Network whose adapter sets edit
   limits takes it, Instagram so far: within 15 minutes of the send and at
@@ -650,7 +662,11 @@ write names a part as such a string, not as a number.
   and the signed-out check come first, so another Chat answers
   `not_own_chat` whatever it holds. A mark through a message older than
   `read_up_to` leaves `read_up_to` where it is, and the unread count counts
-  from it. With no `up_to` it marks through the newest message, as before.
+  from it. An `up_to` bridgev2 holds no record of in the Chat, such as a
+  message kept history brought back, answers `not_done`, since the Network
+  would otherwise mark through now. With no `up_to` it marks through the
+  newest message, as before. When the Network refuses the mark, the answer
+  is `not_done` or `unsure` and the Chat's `unread` stays.
 
 X has no own Chat: the Owner chose to treat none as own, though the connector
 knows a Chat of the account with itself. `react` and `unreact` pass the gate
@@ -949,9 +965,18 @@ Slack ends a session with `invalid_auth`, `not_authed`, `token_revoked` or
 and removal from the workspace.
 
 Writes reach any Chat Slack has sent: DMs, group DMs and channels, as on
-Instagram (`existing_chats`, the Owner's decision of 2026-11-30). The program
-starts no Slack Chat. The own Chat is the DM with yourself, Slack's "message
-yourself"; the connector makes it only once Slack has a message in it.
+Instagram (`existing_chats`, the Owner's decision of 2026-11-30). `hello`
+says `existing_chats` for `slack`, and each Chat's `writable` says whether a
+write may go there now. The program starts no Slack Chat. The own Chat is
+the DM with yourself, Slack's "message yourself"; the connector makes it
+only once Slack has a message in it.
+
+A Chat kept history brought back is shut to writes until Slack sends it to
+the new sign-in. `messages.page` with `older` still loads its history: it
+asks Slack for the Chat as this sign-in sees it (`conversations.info`),
+which refuses a channel the account is not in, and makes the Chat's room
+from that answer, under the key Slack gives, after which the Chat is
+writable as one Slack sent. A Chat stored under another key is refused.
 
 ## Build and test
 
