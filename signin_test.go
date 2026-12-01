@@ -537,15 +537,15 @@ func TestHelloListsTheFiveNetworks(t *testing.T) {
 		n := n.(map[string]any)
 		// WhatsApp writes to any Chat, by the Owner's decision of
 		// 2026-11-22, LinkedIn to the Chats chats.create gave, by his of
-		// 2026-11-24, Instagram to the Chats it sent, by his of 2026-11-26;
-		// X keeps the own Chat only.
+		// 2026-11-24, Instagram and Slack to the Chats they sent, by his of
+		// 2026-11-26 and 2026-11-30; X keeps the own Chat only.
 		want := "own_chat_only"
 		switch n["id"] {
 		case "whatsapp":
 			want = "any_chat"
 		case "linkedin":
 			want = "created_chats"
-		case "instagram":
+		case "instagram", "slack":
 			want = "existing_chats"
 		}
 		if n["writes"] != want {
