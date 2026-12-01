@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // schema is the first layout of messages.db, as head 1ea3add made it. It
@@ -724,6 +725,30 @@ func (s *Store) EditMessageByID(chat, id, part, text string, ts int64) error {
 func (s *Store) MarkGone(ref string) error {
 	_, err := s.db.Exec(`UPDATE messages SET gone = 1, text = '', file = '' WHERE ref = ?`, ref)
 	return err
+}
+
+// MarkGoneByID marks every part of a message as removed and drops their
+// text and files, as MarkGone does for one part, and returns the parts it
+// marked, in order: those that were not removed already.
+func (s *Store) MarkGoneByID(chat, id string) ([]string, error) {
+	rows, err := s.db.Query(`UPDATE messages SET gone = 1, text = '', file = '' WHERE chat = ? AND id = ? AND gone = 0 RETURNING part`, chat, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var parts []string
+	for rows.Next() {
+		var part string
+		if err := rows.Scan(&part); err != nil {
+			return nil, err
+		}
+		parts = append(parts, part)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.Sort(parts)
+	return parts, nil
 }
 
 // PutReaction stores a reaction on the part r.Part names, replacing the

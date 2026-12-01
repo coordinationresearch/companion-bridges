@@ -15,6 +15,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/dbutil"
+	"go.mau.fi/util/jsontime"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/commands"
@@ -1221,26 +1222,67 @@ func (s *Session) sameReaction(emoji string, r *database.Reaction) bool {
 	return ok && m.SameReaction(emoji, r)
 }
 
-// editLimiter is an Adapter whose Network lets the account change a message
-// it sent: within maxAge of the send, and at most maxCount times. An Adapter
-// without it takes no edits.
-type editLimiter interface {
-	EditLimits() (maxAge time.Duration, maxCount int)
-}
-
-// TakesEdits implements core.Editor: only a Network whose Adapter sets edit
-// limits takes edits.
+// TakesEdits implements core.Editor: the Network's connector handles edits,
+// as bridgev2 asks it to. Each Chat's own rules come later, in Edit.
 func (s *Session) TakesEdits() bool {
-	_, ok := s.ad.(editLimiter)
+	login := s.login()
+	if login == nil || login.Client == nil {
+		return false
+	}
+	_, ok := login.Client.(bridgev2.EditHandlingNetworkAPI)
 	return ok
 }
 
-// Edit implements core.Editor. It checks the Network's limits in bridgev2's
-// record of the message before anything goes to the Network, and then hands
-// over a replacement of it as the Owner's.
+// TakesDeletes implements core.Deleter: the Network's connector handles the
+// removal of a message, as bridgev2 asks it to. Each Chat's own rules come
+// later, in Delete.
+func (s *Session) TakesDeletes() bool {
+	login := s.login()
+	if login == nil || login.Client == nil {
+		return false
+	}
+	_, ok := login.Client.(bridgev2.RedactionHandlingNetworkAPI)
+	return ok
+}
+
+// ownMessage finds target in bridgev2's record of the Chat's portal, and
+// the rules the connector gives the Chat. The message must be one the
+// account sent, by the sender the Network gave.
+func (s *Session) ownMessage(ctx context.Context, login *bridgev2.UserLogin, chat string, target store.Message) (*bridgev2.Portal, *database.Message, *event.RoomFeatures, error) {
+	if target.Ref == "" {
+		return nil, nil, nil, core.NotSent(errors.New("the bridge does not know this message"))
+	}
+	portal, err := s.portal(ctx, login, chat)
+	if err != nil {
+		return nil, nil, nil, core.NotSent(err)
+	}
+	row, err := s.br.DB.Message.GetPartByMXID(ctx, id.EventID(target.Ref))
+	if err != nil || row == nil || row.Room != portal.PortalKey {
+		return nil, nil, nil, core.NotSent(errors.New("the bridge has no record of this message"))
+	}
+	if !login.Client.IsThisUser(ctx, row.SenderID) {
+		return nil, nil, nil, core.NotSent(errors.New("only the account's own message can be changed"))
+	}
+	caps := login.Client.GetCapabilities(ctx, portal)
+	if caps == nil {
+		return nil, nil, nil, core.NotSent(errors.New("the connector gave no rules for this Chat"))
+	}
+	return portal, row, caps, nil
+}
+
+// tooOld reports whether a message sent at sent is past a limit of maxAge,
+// where a missing or zero limit is none.
+func tooOld(sent time.Time, maxAge *jsontime.Seconds) bool {
+	return maxAge != nil && maxAge.Duration > 0 && time.Since(sent) > maxAge.Duration
+}
+
+// Edit implements core.Editor. It checks the Chat's rules as the connector
+// gives them, the same ones bridgev2 checks (whether the Chat takes edits,
+// how long after the send and how many times), in bridgev2's record of the
+// message before anything goes to the Network, and then hands over a
+// replacement of it as the Owner's.
 func (s *Session) Edit(ctx context.Context, chat string, target store.Message, text string) error {
-	limits, ok := s.ad.(editLimiter)
-	if !ok {
+	if !s.TakesEdits() {
 		return core.NotSent(errors.New("this Network takes no edits"))
 	}
 	login, err := s.ready()
@@ -1250,25 +1292,17 @@ func (s *Session) Edit(ctx context.Context, chat string, target store.Message, t
 	if text == "" || strings.HasPrefix(text, commandPrefix) {
 		return core.NotSent(errors.New("the edit's text cannot be sent"))
 	}
-	if target.Ref == "" {
-		return core.NotSent(errors.New("the bridge does not know this message"))
-	}
-	portal, err := s.portal(ctx, login, chat)
+	portal, row, caps, err := s.ownMessage(ctx, login, chat, target)
 	if err != nil {
-		return core.NotSent(err)
+		return err
 	}
-	row, err := s.br.DB.Message.GetPartByMXID(ctx, id.EventID(target.Ref))
-	if err != nil || row == nil || row.Room != portal.PortalKey {
-		return core.NotSent(errors.New("the bridge has no record of this message"))
+	if !caps.Edit.Partial() {
+		return core.NotSent(errors.New("this Chat takes no edits"))
 	}
-	if !login.Client.IsThisUser(ctx, row.SenderID) {
-		return core.NotSent(errors.New("only the account's own message can be edited"))
-	}
-	maxAge, maxCount := limits.EditLimits()
-	if time.Since(row.Timestamp) > maxAge {
+	if tooOld(row.Timestamp, caps.EditMaxAge) {
 		return core.NotSent(errors.New("the message is too old to edit"))
 	}
-	if row.EditCount >= maxCount {
+	if caps.EditMaxCount > 0 && row.EditCount >= caps.EditMaxCount {
 		return core.NotSent(errors.New("the message has been edited as often as the Network allows"))
 	}
 	content := &event.MessageEventContent{MsgType: event.MsgText, Body: text}
@@ -1276,6 +1310,39 @@ func (s *Session) Edit(ctx context.Context, chat string, target store.Message, t
 	evt := &event.Event{
 		Type: event.EventMessage, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
 		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
+	}
+	return s.deliver(ctx, login, evt)
+}
+
+// Delete implements core.Deleter. It checks the Chat's rules as the
+// connector gives them, in bridgev2's record of the message, before anything
+// goes to the Network: the Chat must take a removal for everyone, which
+// bridgev2 itself does not check (X's connector removes a message only for
+// the account where it can do no more), and the message must be within the
+// Network's time for it. It then hands over a redaction of the message as
+// the Owner's, which bridgev2 gives the connector as a removal.
+func (s *Session) Delete(ctx context.Context, chat string, target store.Message) error {
+	if !s.TakesDeletes() {
+		return core.NotSent(errors.New("this Network takes no deletes"))
+	}
+	login, err := s.ready()
+	if err != nil {
+		return err
+	}
+	portal, row, caps, err := s.ownMessage(ctx, login, chat, target)
+	if err != nil {
+		return err
+	}
+	if !caps.Delete.Partial() {
+		return core.NotSent(errors.New("this Chat takes no delete for everyone"))
+	}
+	if tooOld(row.Timestamp, caps.DeleteMaxAge) {
+		return core.NotSent(errors.New("the message is too old to delete"))
+	}
+	evt := &event.Event{
+		Type: event.EventRedaction, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
+		Timestamp: time.Now().UnixMilli(), Redacts: id.EventID(target.Ref),
+		Content: event.Content{Parsed: &event.RedactionEventContent{Redacts: id.EventID(target.Ref)}},
 	}
 	return s.deliver(ctx, login, evt)
 }

@@ -93,6 +93,7 @@ type igFakeClient struct {
 
 var (
 	_ bridgev2.EditHandlingNetworkAPI        = (*igFakeClient)(nil)
+	_ bridgev2.RedactionHandlingNetworkAPI   = (*igFakeClient)(nil)
 	_ bridgev2.ReactionHandlingNetworkAPI    = (*igFakeClient)(nil)
 	_ bridgev2.ReadReceiptHandlingNetworkAPI = (*igFakeClient)(nil)
 )
@@ -127,6 +128,7 @@ func (c *igFakeClient) GetCapabilities(context.Context, *bridgev2.Portal) *event
 	return &event.RoomFeatures{
 		Reply: event.CapLevelFullySupported, Reaction: event.CapLevelFullySupported, ReactionCount: 1,
 		Edit: event.CapLevelFullySupported, EditMaxCount: 5, EditMaxAge: ptr.Ptr(jsontime.S(15 * time.Minute)),
+		Delete:       event.CapLevelFullySupported,
 		ReadReceipts: true,
 		File: event.FileFeatureMap{event.MsgImage: {
 			MimeTypes: map[string]event.CapabilitySupportLevel{"image/png": event.CapLevelFullySupported},
@@ -148,6 +150,11 @@ func (c *igFakeClient) HandleMatrixMessage(_ context.Context, msg *bridgev2.Matr
 
 func (c *igFakeClient) HandleMatrixEdit(_ context.Context, edit *bridgev2.MatrixEdit) error {
 	c.f.note("edit " + string(c.login.ID) + " " + string(edit.Portal.ID))
+	return nil
+}
+
+func (c *igFakeClient) HandleMatrixMessageRemove(_ context.Context, msg *bridgev2.MatrixMessageRemove) error {
+	c.f.note("delete " + string(c.login.ID) + " " + string(msg.Portal.ID))
 	return nil
 }
 
@@ -311,6 +318,9 @@ func TestInstagramWritesOnlyToChatsItSent(t *testing.T) {
 		if err := main.Edit(ctx, chat, target, "fixture edit"); !core.IsNotSent(err) {
 			t.Errorf("edit in %s: %v", chat, err)
 		}
+		if err := main.Delete(ctx, chat, target); !core.IsNotSent(err) {
+			t.Errorf("delete in %s: %v", chat, err)
+		}
 	}
 	if got := f.written(); len(got) != 0 {
 		t.Errorf("refused writes reached the Network: %v", got)
@@ -318,7 +328,7 @@ func TestInstagramWritesOnlyToChatsItSent(t *testing.T) {
 }
 
 // In the own Chat every write reaches the Network: send, reply, a file,
-// react, unreact, edit and mark read.
+// react, unreact, edit, mark read and delete.
 func TestInstagramWritesInTheOwnChat(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
@@ -358,7 +368,10 @@ func TestInstagramWritesInTheOwnChat(t *testing.T) {
 	if err := main.MarkRead(ctx, igSecond, &m, true); err != nil {
 		t.Fatalf("mark read: %v", err)
 	}
-	want := map[string]int{"send": 3, "react": 1, "unreact": 1, "edit": 1, "read": 1}
+	if err := main.Delete(ctx, igSecond, m); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	want := map[string]int{"send": 3, "react": 1, "unreact": 1, "edit": 1, "read": 1, "delete": 1}
 	got := map[string]int{}
 	for _, call := range f.written() {
 		var kind, account, chat string
@@ -376,7 +389,8 @@ func TestInstagramWritesInTheOwnChat(t *testing.T) {
 }
 
 // An edit goes only to the account's own message, within 15 minutes of the
-// send and at most 5 times, and a refused one reaches nothing.
+// send and at most 5 times, as the connector's rules for the Chat say, and a
+// refused one reaches nothing.
 func TestInstagramEditWindow(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
@@ -387,9 +401,6 @@ func TestInstagramEditWindow(t *testing.T) {
 	second, _ := openIG(t, ad, filepath.Join(base, igSecond), igSecond)
 	defer second.Close()
 	addChat(t, main, igSecond)
-	if age, count := ad.EditLimits(); age != 15*time.Minute || count != 5 {
-		t.Errorf("edit limits %v and %d, want 15 minutes and 5", age, count)
-	}
 
 	send := func() (store.Message, *database.Message) {
 		sent, err := main.Send(ctx, igSecond, core.Outgoing{Text: "fixture text"})

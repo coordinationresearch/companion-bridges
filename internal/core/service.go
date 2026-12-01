@@ -1204,7 +1204,7 @@ func decode(params json.RawMessage, into any) error {
 
 // Methods is every method Handle answers, in hello, so Companion can tell what
 // this build can do before it asks.
-var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "markRead", "contacts.check", "network.read", "chats.create", "file.get", "events.since", "shutdown"}
+var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "file.get", "events.since", "shutdown"}
 
 // Handle answers one request.
 func (s *Service) Handle(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -1241,6 +1241,8 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 		return s.unreact(ctx, params)
 	case "edit":
 		return s.edit(ctx, params)
+	case "delete":
+		return s.delete(ctx, params)
 	case "markRead":
 		return s.markRead(ctx, params)
 	case "contacts.check":
@@ -2435,9 +2437,28 @@ func (s *Service) unreact(ctx context.Context, params json.RawMessage) (any, err
 	})
 }
 
+// ownTarget is the check edit and delete run after the gate and before the
+// key is used: the part named, or the message's first part, must be stored
+// and be one the account sent, or the request is bad_request. A message
+// already removed passes here and is refused as not_done when the write
+// runs, so a key that removed it answers done when it is sent again.
+func ownTarget(message string, part *string) func(sl *slot, chat string) (*store.Message, error) {
+	return func(sl *slot, chat string) (*store.Message, error) {
+		target, err := sl.part(chat, message, part)
+		if err != nil {
+			return nil, err
+		}
+		if target == nil || !target.FromMe {
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+		return target, nil
+	}
+}
+
 // edit changes the text of a message the account sent, under the rules of
-// every write. A Network that takes no edits answers unsupported after the
-// gate and before the key is used.
+// every write. A Network whose connector takes no edits answers unsupported
+// after the gate and before the key is used. Only a text message is edited:
+// one of another kind answers bad_request.
 func (s *Service) edit(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		Chat, Key, Message, Text string
@@ -2449,19 +2470,24 @@ func (s *Service) edit(ctx context.Context, params json.RawMessage) (any, error)
 	if p.Message == "" || p.Text == "" {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
+	own := ownTarget(p.Message, p.Part)
 	check := func(sl *slot, chat string) error {
 		if ed, ok := sl.sess.(Editor); !ok || !ed.TakesEdits() {
 			return protocol.Err(protocol.CodeUnsupported)
+		}
+		target, err := own(sl, chat)
+		if err != nil {
+			return err
+		}
+		if target.Kind != "text" {
+			return protocol.Err(protocol.CodeBadRequest)
 		}
 		return nil
 	}
 	return s.write("edit", p.Chat, p.Key, check, func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
-		if err != nil || target == nil {
-			return nil, NotSent(errors.New("message unknown"))
-		}
-		if !target.FromMe {
-			return nil, NotSent(errors.New("not the account's own message"))
+		if err != nil || target == nil || !target.FromMe || target.Gone {
+			return nil, NotSent(errors.New("message unknown or removed"))
 		}
 		if err := sl.sess.(Editor).Edit(context.WithoutCancel(ctx), chat, *target, p.Text); err != nil {
 			return nil, err
@@ -2471,6 +2497,51 @@ func (s *Service) edit(ctx context.Context, params json.RawMessage) (any, error)
 			s.logf("an edit was not stored")
 		}
 		sl.MessageChanged(chat, target.ID, target.Part)
+		return map[string]any{}, nil
+	})
+}
+
+// delete removes a message the account sent, for everyone in the Chat, under
+// the rules of every write. A Network whose connector takes no deletes
+// answers unsupported after the gate and before the key is used. The
+// Network removes the whole message, so every stored part of it is marked
+// removed, with its text and file dropped, and each sends message.gone, as
+// a removal the Network reports does.
+func (s *Service) delete(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		Chat, Key, Message string
+		Part               *string
+	}
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	if p.Message == "" {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	own := ownTarget(p.Message, p.Part)
+	check := func(sl *slot, chat string) error {
+		if d, ok := sl.sess.(Deleter); !ok || !d.TakesDeletes() {
+			return protocol.Err(protocol.CodeUnsupported)
+		}
+		_, err := own(sl, chat)
+		return err
+	}
+	return s.write("delete", p.Chat, p.Key, check, func(sl *slot, chat string) (any, error) {
+		target, err := sl.part(chat, p.Message, p.Part)
+		if err != nil || target == nil || !target.FromMe || target.Gone {
+			return nil, NotSent(errors.New("message unknown or removed"))
+		}
+		if err := sl.sess.(Deleter).Delete(context.WithoutCancel(ctx), chat, *target); err != nil {
+			return nil, err
+		}
+		parts, err := sl.st.MarkGoneByID(chat, target.ID)
+		if err != nil {
+			// The Network has the removal, so the answer is still done.
+			s.logf("a delete was not stored")
+		}
+		for _, part := range parts {
+			sl.MessageGone(chat, target.ID, part)
+		}
 		return map[string]any{}, nil
 	})
 }

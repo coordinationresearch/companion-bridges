@@ -36,32 +36,62 @@ func TestEdit(t *testing.T) {
 	if res := h.ok("edit", params); res["status"] != StatusDone || h.fake.called("edit") != 1 {
 		t.Errorf("the same key again: %v, %d calls", res, h.fake.called("edit"))
 	}
-	// A message from someone else is not the account's to edit.
-	if res := h.ok("edit", map[string]any{"chat": ownChatID, "key": "E2", "message": "m9", "text": "fixture"}); res["status"] != StatusNotDone {
-		t.Errorf("an edit of another person's message: %v", res)
+	if !emitted(h, "message.changed", "m2") {
+		t.Error("the edit sent no message.changed")
 	}
-	if res := h.ok("edit", map[string]any{"chat": ownChatID, "key": "E3", "message": "nope", "text": "fixture"}); res["status"] != StatusNotDone {
-		t.Errorf("an edit of a message that is not stored: %v", res)
-	}
-	if h.fake.called("edit") != 1 {
-		t.Errorf("refused edits reached the Network: %d", h.fake.called("edit"))
-	}
+	// Before the key is used: a message from someone else, a message or a
+	// part that is not stored, a part that is not text, and empty text are
+	// bad requests; another Chat is not the own Chat.
 	for _, c := range []struct {
 		params map[string]any
 		code   string
 	}{
+		{map[string]any{"chat": ownChatID, "key": "E2", "message": "m9", "text": "fixture"}, protocol.CodeBadRequest},
+		{map[string]any{"chat": ownChatID, "key": "E3", "message": "nope", "text": "fixture"}, protocol.CodeBadRequest},
+		{map[string]any{"chat": ownChatID, "key": "E7", "message": "m1", "part": "z", "text": "fixture"}, protocol.CodeBadRequest},
+		{map[string]any{"chat": ownChatID, "key": "E8", "message": "m1", "part": "b", "text": "fixture"}, protocol.CodeBadRequest},
 		{map[string]any{"chat": otherChatID, "key": "E4", "message": "m2", "text": "fixture"}, protocol.CodeNotOwnChat},
 		{map[string]any{"chat": ownChatID, "message": "m2", "text": "fixture"}, protocol.CodeKeyRequired},
 		{map[string]any{"chat": ownChatID, "key": "E5", "message": "m2"}, protocol.CodeBadRequest},
+		{map[string]any{"chat": ownChatID, "key": "E5", "message": "m2", "text": ""}, protocol.CodeBadRequest},
 		{map[string]any{"chat": ownChatID, "key": "E6", "text": "fixture"}, protocol.CodeBadRequest},
 	} {
 		if _, code := h.call("edit", c.params); code != c.code {
 			t.Errorf("edit %v answered %q, want %q", c.params, code, c.code)
 		}
+		if key, ok := c.params["key"]; ok {
+			if res := h.ok("send.status", map[string]any{"account": accountKey, "key": key}); res["status"] != StatusNeverStarted {
+				t.Errorf("a refused edit stored its key %v: %v", key, res)
+			}
+		}
 	}
-	if res := h.ok("send.status", map[string]any{"account": accountKey, "key": "E4"}); res["status"] != StatusNeverStarted {
-		t.Errorf("a refused edit stored its key: %v", res)
+	if h.fake.called("edit") != 1 {
+		t.Errorf("refused edits reached the Network: %d", h.fake.called("edit"))
 	}
+	// The part named is the one edited.
+	if res := h.ok("edit", map[string]any{"chat": ownChatID, "key": "E9", "message": "m1", "part": "a", "text": "fixture part"}); res["status"] != StatusDone || h.fake.targeted("edit") != "m1/a" {
+		t.Errorf("edit of a part: %v, named %q", res, h.fake.targeted("edit"))
+	}
+}
+
+// emitted reports whether events.since holds an event named name whose data
+// names the message id.
+func emitted(h *harness, name, id string) bool {
+	h.t.Helper()
+	for _, item := range h.ok("events.since", map[string]any{"seq": 0, "limit": 5000})["events"].([]any) {
+		ev := item.(map[string]any)
+		if ev["event"] != name {
+			continue
+		}
+		data, _ := ev["data"].(map[string]any)
+		if data["id"] == id {
+			return true
+		}
+		if m, ok := data["message"].(map[string]any); ok && m["id"] == id {
+			return true
+		}
+	}
+	return false
 }
 
 // TakesEdits is true on the fake, as on Instagram.
