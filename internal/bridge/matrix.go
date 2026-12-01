@@ -557,8 +557,15 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 				}
 			}
 			if target != nil {
-				if err := m.st.EditMessageByID(target.Chat, target.ID, target.Part, text, ts.UnixMilli()); err != nil {
+				// A removed message stays removed: an edit the Network reports
+				// after it changes nothing and says nothing.
+				changed, err := m.st.EditLiveMessageByID(target.Chat, target.ID, target.Part, text, ts.UnixMilli())
+				if err != nil {
 					return err
+				}
+				if !changed {
+					m.calls.hit("edit dropped: message removed")
+					return nil
 				}
 				if m.mentions {
 					// The edit's new content names everyone the message
