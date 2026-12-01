@@ -720,6 +720,17 @@ func (s *Store) EditMessageByID(chat, id, part, text string, ts int64) error {
 	return err
 }
 
+// EditLiveMessageByID is EditMessageByID for a part that is not removed: a
+// removed part keeps its dropped text. It reports whether a part changed.
+func (s *Store) EditLiveMessageByID(chat, id, part, text string, ts int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE messages SET text = ?, edited_ts = ? WHERE chat = ? AND id = ? AND part = ? AND gone = 0`, text, ts, chat, id, part)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // MarkGone marks the message with a bridge handle as removed and drops its
 // text and file.
 func (s *Store) MarkGone(ref string) error {

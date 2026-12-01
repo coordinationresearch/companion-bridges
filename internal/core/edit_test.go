@@ -14,7 +14,36 @@ import (
 func (s *fakeSess) Edit(ctx context.Context, chat string, target store.Message, text string) error {
 	s.net.note("edit " + chat)
 	s.net.target("edit", &target)
+	if s.net.onEdit != nil {
+		s.net.onEdit()
+	}
 	return s.net.sendErr
+}
+
+// A delete that removes the message while an edit of it is at the Network
+// wins: the edit, done at the Network, stores no text in the removed row and
+// sends no message.changed after the delete's message.gone.
+func TestEditDoesNotBringBackADeletedMessage(t *testing.T) {
+	h, st := ownChatWithSplitMessage(t)
+	h.fake.onEdit = func() {
+		if res := h.ok("delete", map[string]any{"chat": ownChatID, "key": "ED1", "message": "m2"}); res["status"] != StatusDone {
+			t.Errorf("the delete during the edit: %v", res)
+		}
+	}
+	if res := h.ok("edit", map[string]any{"chat": ownChatID, "key": "EE1", "message": "m2", "text": "fixture edited"}); res["status"] != StatusDone {
+		t.Fatalf("edit: %v", res)
+	}
+	m, err := st.GetMessage(fakeOwnChat, "m2", "")
+	must(t, err)
+	if !m.Gone || m.Text != "" || m.EditedTS != 0 {
+		t.Errorf("the edit wrote into the removed message: %+v", m)
+	}
+	if !emitted(h, "message.gone", "m2") {
+		t.Error("the delete sent no message.gone")
+	}
+	if emitted(h, "message.changed", "m2") {
+		t.Error("the edit sent message.changed for the removed message")
+	}
 }
 
 // edit changes the text of the account's own message, under the rules of

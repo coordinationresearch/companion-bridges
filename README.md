@@ -659,8 +659,10 @@ write names a part as such a string, not as a number.
 - `edit` takes `message`, `text` and an optional `part`, and replaces the
   text of one of the account's own messages at the Network. `delete` takes
   `message` and an optional `part`, and removes one of the account's own
-  messages for everyone at the Network. Both go through bridgev2, which hands
-  the connector an edit or a removal as it would one from a Matrix client.
+  messages for everyone at the Network. An edit goes through bridgev2, which
+  hands the connector an edit as it would one from a Matrix client. A delete
+  goes to the connector as bridgev2's removal would, in the Chat's turn of
+  bridgev2's queue, through the sign-in bridgev2 counts in the Chat.
   With no `part` they name the message's first part. A request with no
   `message`, or an `edit` with empty text, answers `bad_request` first. Then
   come the own-Chat gate and the signed-out check, a missing key, and
@@ -675,13 +677,21 @@ write names a part as such a string, not as a number.
   Instagram, and at most 5 edits on Instagram; an edit or a delete within an
   hour on LinkedIn; a delete within 2 days on WhatsApp; whatever the
   workspace sets on Slack), a message already removed, and one the bridge
-  has no record of answer `not_done` and reach nothing.
+  has no record of answer `not_done` and reach nothing. The check waits its
+  turn behind what the Network is delivering in the Chat, so the account's
+  own message from another device, which Companion has just heard of, is
+  found. A delete checks in the same turn that hands the Network the
+  removal, since bridgev2 checks no rules for one: a delete held back past
+  the Network's time answers `not_done`.
 - A `done` edit stores the new text and the time of the edit, and sends
   `message.changed`. A `done` delete marks every stored part of the message
   removed and drops its text and file, since the Network removes the whole
   message, and sends `message.gone` for each part, as a removal the Network
-  reports does. The same key again answers as the first time and reaches
-  nothing.
+  reports does. bridgev2's record of every part goes too, so a reply to
+  another part answers `not_done`. An edit done at the Network while a
+  delete removed the message leaves it removed and sends no
+  `message.changed`. The same key again answers as the first time and
+  reaches nothing.
 - `markRead` takes an optional `up_to`, a message ID in the Chat, and marks
   the Chat read through that message and no further: messages from others
   after it stay unread, and `read_up_to` names it. An `up_to` the Chat does

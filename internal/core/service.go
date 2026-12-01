@@ -2492,11 +2492,17 @@ func (s *Service) edit(ctx context.Context, params json.RawMessage) (any, error)
 		if err := sl.sess.(Editor).Edit(context.WithoutCancel(ctx), chat, *target, p.Text); err != nil {
 			return nil, err
 		}
-		if err := sl.st.EditMessageByID(chat, target.ID, target.Part, p.Text, time.Now().UnixMilli()); err != nil {
+		// A delete that removed the message while the edit was at the
+		// Network wins: the removed row keeps its dropped text, and sends no
+		// message.changed after its message.gone.
+		changed, err := sl.st.EditLiveMessageByID(chat, target.ID, target.Part, p.Text, time.Now().UnixMilli())
+		if err != nil {
 			// The Network has the edit, so the answer is still done.
 			s.logf("an edit was not stored")
 		}
-		sl.MessageChanged(chat, target.ID, target.Part)
+		if changed {
+			sl.MessageChanged(chat, target.ID, target.Part)
+		}
 		return map[string]any{}, nil
 	})
 }

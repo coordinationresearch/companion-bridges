@@ -1050,22 +1050,28 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 	return sent, nil
 }
 
-// checkReply is replyTarget in the portal's turn (inTurn), so a message
-// the Network is still delivering, which Companion may already answer, is
-// in bridgev2's record before the check looks. The send itself follows in a
-// turn of its own, and Send reads bridgev2's row for where it went. A
-// sign-in bridgev2 does not count in the Chat checks outside the turn:
-// queueing a turn would record it there.
+// checkReply is replyTarget in the portal's turn (checkInTurn). The send
+// itself follows in a turn of its own, and Send reads bridgev2's row for
+// where it went.
 func (s *Session) checkReply(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, ref string) (networkid.MessageID, error) {
-	if _, err := s.readLogin(ctx, login, portal); err != nil {
-		return s.replyTarget(ctx, portal, ref)
-	}
 	var root networkid.MessageID
-	err := s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) (err error) {
+	err := s.checkInTurn(ctx, login, portal, func(ctx context.Context, portal *bridgev2.Portal) (err error) {
 		root, err = s.replyTarget(ctx, portal, ref)
 		return err
 	})
 	return root, err
+}
+
+// checkInTurn runs a write's check of bridgev2's record in the portal's turn
+// (inTurn), so a message the Network is still delivering, which Companion
+// may already answer, edit or delete, is in bridgev2's record before the
+// check looks. A sign-in bridgev2 does not count in the Chat checks outside
+// the turn: queueing a turn would record it there.
+func (s *Session) checkInTurn(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, check func(ctx context.Context, portal *bridgev2.Portal) error) error {
+	if _, err := s.readLogin(ctx, login, portal); err != nil {
+		return check(ctx, portal)
+	}
+	return s.inTurn(login, portal, check)
 }
 
 // replyTarget checks a reply's target, by its bridge handle, in bridgev2's
@@ -1237,37 +1243,49 @@ func (s *Session) TakesEdits() bool {
 // removal of a message, as bridgev2 asks it to. Each Chat's own rules come
 // later, in Delete.
 func (s *Session) TakesDeletes() bool {
-	login := s.login()
-	if login == nil || login.Client == nil {
-		return false
-	}
-	_, ok := login.Client.(bridgev2.RedactionHandlingNetworkAPI)
+	_, ok := s.remover()
 	return ok
 }
 
-// ownMessage finds target in bridgev2's record of the Chat's portal, and
-// the rules the connector gives the Chat. The message must be one the
-// account sent, by the sender the Network gave.
-func (s *Session) ownMessage(ctx context.Context, login *bridgev2.UserLogin, chat string, target store.Message) (*bridgev2.Portal, *database.Message, *event.RoomFeatures, error) {
+// remover is the signed-in connector's removal of a message, when it has one.
+func (s *Session) remover() (bridgev2.RedactionHandlingNetworkAPI, bool) {
+	login := s.login()
+	if login == nil || login.Client == nil {
+		return nil, false
+	}
+	r, ok := login.Client.(bridgev2.RedactionHandlingNetworkAPI)
+	return r, ok
+}
+
+// messagePortal is the portal of the Chat target is in, for an edit or a
+// delete of it.
+func (s *Session) messagePortal(ctx context.Context, login *bridgev2.UserLogin, chat string, target store.Message) (*bridgev2.Portal, error) {
 	if target.Ref == "" {
-		return nil, nil, nil, core.NotSent(errors.New("the bridge does not know this message"))
+		return nil, core.NotSent(errors.New("the bridge does not know this message"))
 	}
 	portal, err := s.portal(ctx, login, chat)
 	if err != nil {
-		return nil, nil, nil, core.NotSent(err)
+		return nil, core.NotSent(err)
 	}
+	return portal, nil
+}
+
+// ownMessage finds target in bridgev2's record of portal, and the rules the
+// connector gives the Chat. The message must be one the account sent, by the
+// sender the Network gave.
+func (s *Session) ownMessage(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, target store.Message) (*database.Message, *event.RoomFeatures, error) {
 	row, err := s.br.DB.Message.GetPartByMXID(ctx, id.EventID(target.Ref))
 	if err != nil || row == nil || row.Room != portal.PortalKey {
-		return nil, nil, nil, core.NotSent(errors.New("the bridge has no record of this message"))
+		return nil, nil, core.NotSent(errors.New("the bridge has no record of this message"))
 	}
 	if !login.Client.IsThisUser(ctx, row.SenderID) {
-		return nil, nil, nil, core.NotSent(errors.New("only the account's own message can be changed"))
+		return nil, nil, core.NotSent(errors.New("only the account's own message can be changed"))
 	}
 	caps := login.Client.GetCapabilities(ctx, portal)
 	if caps == nil {
-		return nil, nil, nil, core.NotSent(errors.New("the connector gave no rules for this Chat"))
+		return nil, nil, core.NotSent(errors.New("the connector gave no rules for this Chat"))
 	}
-	return portal, row, caps, nil
+	return row, caps, nil
 }
 
 // tooOld reports whether a message sent at sent is past a limit of maxAge,
@@ -1280,7 +1298,11 @@ func tooOld(sent time.Time, maxAge *jsontime.Seconds) bool {
 // gives them, the same ones bridgev2 checks (whether the Chat takes edits,
 // how long after the send and how many times), in bridgev2's record of the
 // message before anything goes to the Network, and then hands over a
-// replacement of it as the Owner's.
+// replacement of it as the Owner's. The check runs in the portal's turn
+// (checkInTurn), so the account's own message from another device, which
+// Companion may edit as soon as it hears of it, is in bridgev2's record
+// before the check looks. bridgev2 checks the same rules again in the turn
+// the replacement goes in.
 func (s *Session) Edit(ctx context.Context, chat string, target store.Message, text string) error {
 	if !s.TakesEdits() {
 		return core.NotSent(errors.New("this Network takes no edits"))
@@ -1292,18 +1314,27 @@ func (s *Session) Edit(ctx context.Context, chat string, target store.Message, t
 	if text == "" || strings.HasPrefix(text, commandPrefix) {
 		return core.NotSent(errors.New("the edit's text cannot be sent"))
 	}
-	portal, row, caps, err := s.ownMessage(ctx, login, chat, target)
+	portal, err := s.messagePortal(ctx, login, chat, target)
 	if err != nil {
 		return err
 	}
-	if !caps.Edit.Partial() {
-		return core.NotSent(errors.New("this Chat takes no edits"))
-	}
-	if tooOld(row.Timestamp, caps.EditMaxAge) {
-		return core.NotSent(errors.New("the message is too old to edit"))
-	}
-	if caps.EditMaxCount > 0 && row.EditCount >= caps.EditMaxCount {
-		return core.NotSent(errors.New("the message has been edited as often as the Network allows"))
+	err = s.checkInTurn(ctx, login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
+		row, caps, err := s.ownMessage(ctx, login, portal, target)
+		switch {
+		case err != nil:
+			return err
+		case !caps.Edit.Partial():
+			return errors.New("this Chat takes no edits")
+		case tooOld(row.Timestamp, caps.EditMaxAge):
+			return errors.New("the message is too old to edit")
+		case caps.EditMaxCount > 0 && row.EditCount >= caps.EditMaxCount:
+			return errors.New("the message has been edited as often as the Network allows")
+		}
+		return nil
+	})
+	if err != nil {
+		// Nothing has gone to the Network yet.
+		return core.NotSent(err)
 	}
 	content := &event.MessageEventContent{MsgType: event.MsgText, Body: text}
 	content.SetEdit(id.EventID(target.Ref))
@@ -1314,37 +1345,84 @@ func (s *Session) Edit(ctx context.Context, chat string, target store.Message, t
 	return s.deliver(ctx, login, evt)
 }
 
-// Delete implements core.Deleter. It checks the Chat's rules as the
-// connector gives them, in bridgev2's record of the message, before anything
-// goes to the Network: the Chat must take a removal for everyone, which
-// bridgev2 itself does not check (X's connector removes a message only for
-// the account where it can do no more), and the message must be within the
-// Network's time for it. It then hands over a redaction of the message as
-// the Owner's, which bridgev2 gives the connector as a removal.
+// Delete implements core.Deleter. It runs whole in the portal's turn of
+// bridgev2's event queue (inTurn), as MarkRead does, and hands the connector
+// the removal itself, as bridgev2's redaction handling would. bridgev2
+// checks no rules for a removal, so the turn checks them, in bridgev2's
+// record of the message, right before the removal goes: a check made sooner
+// could pass a message whose time runs out while a slow event in the Chat
+// holds the removal back. The account's own message from another device,
+// which Companion may delete as soon as it hears of it, is in bridgev2's
+// record by the turn.
+//
+// The Chat must take a removal for everyone, which bridgev2 itself does not
+// check (X's connector removes a message only for the account where it can
+// do no more), and the message must be within the Network's time for it.
+// It removes only through the sign-in bridgev2 counts in the Chat
+// (readLogin), as bridgev2 does, and past deliver's gate.
+//
+// bridgev2 drops its record of the part named only. The Network removed the
+// whole message, so the turn drops every part's: a reply to another part is
+// then refused as one to a message bridgev2 does not hold, and the Network's
+// own report of the removal finds nothing left to remove a second time.
 func (s *Session) Delete(ctx context.Context, chat string, target store.Message) error {
-	if !s.TakesDeletes() {
+	remover, ok := s.remover()
+	if !ok {
 		return core.NotSent(errors.New("this Network takes no deletes"))
 	}
 	login, err := s.ready()
 	if err != nil {
 		return err
 	}
-	portal, row, caps, err := s.ownMessage(ctx, login, chat, target)
+	portal, err := s.messagePortal(ctx, login, chat, target)
 	if err != nil {
 		return err
 	}
-	if !caps.Delete.Partial() {
-		return core.NotSent(errors.New("this Chat takes no delete for everyone"))
-	}
-	if tooOld(row.Timestamp, caps.DeleteMaxAge) {
-		return core.NotSent(errors.New("the message is too old to delete"))
-	}
+	redaction := &event.RedactionEventContent{Redacts: id.EventID(target.Ref)}
 	evt := &event.Event{
 		Type: event.EventRedaction, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
-		Timestamp: time.Now().UnixMilli(), Redacts: id.EventID(target.Ref),
-		Content: event.Content{Parsed: &event.RedactionEventContent{Redacts: id.EventID(target.Ref)}},
+		Timestamp: time.Now().UnixMilli(), Redacts: redaction.Redacts,
+		Content: event.Content{Parsed: redaction},
 	}
-	return s.deliver(ctx, login, evt)
+	if !s.allows(ctx, login, evt) {
+		return core.NotSent(errNotOwnChat)
+	}
+	// Checked before the turn too: queueing the turn records the sign-in
+	// in the portal, which is what this check reads.
+	if _, err := s.readLogin(ctx, login, portal); err != nil {
+		return core.NotSent(err)
+	}
+	return s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
+		if !s.allows(ctx, login, evt) {
+			return core.NotSent(errNotOwnChat)
+		}
+		if _, err := s.readLogin(ctx, login, portal); err != nil {
+			return core.NotSent(err)
+		}
+		row, caps, err := s.ownMessage(ctx, login, portal, target)
+		switch {
+		case err != nil:
+			return err
+		case !caps.Delete.Partial():
+			return core.NotSent(errors.New("this Chat takes no delete for everyone"))
+		case tooOld(row.Timestamp, caps.DeleteMaxAge):
+			return core.NotSent(errors.New("the message is too old to delete"))
+		}
+		err = remover.HandleMatrixMessageRemove(ctx, &bridgev2.MatrixMessageRemove{
+			MatrixEventBase: bridgev2.MatrixEventBase[*event.RedactionEventContent]{Event: evt, Content: redaction, Portal: portal},
+			TargetMessage:   row,
+		})
+		if err != nil {
+			return networkError(err)
+		}
+		// What bridgev2 does after the connector takes a removal, for every
+		// part. The Network has the removal, so a failure here still
+		// answers done.
+		if err := s.br.DB.Message.DeleteAllParts(ctx, portal.Receiver, row.ID); err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to drop a removed message's parts")
+		}
+		return nil
+	})
 }
 
 // MarkRead implements core.Session. It hands the connector the receipt
