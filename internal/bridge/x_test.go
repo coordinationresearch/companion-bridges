@@ -316,6 +316,31 @@ type xHarness struct {
 	logw    *bytes.Buffer
 	debug   *bytes.Buffer
 	calls   *bytes.Buffer
+	// onEvent, when set, runs with each event the program sends, as it
+	// sends it.
+	hookMu  sync.Mutex
+	onEvent func(protocol.Event)
+}
+
+// eventHook sets onEvent.
+func (h *xHarness) eventHook(fn func(protocol.Event)) {
+	h.hookMu.Lock()
+	h.onEvent = fn
+	h.hookMu.Unlock()
+}
+
+// Write is the program's event stream: each line goes to out, then to
+// onEvent. The protocol writer sends one line at a time.
+func (h *xHarness) Write(p []byte) (int, error) {
+	n, err := h.out.Write(p)
+	h.hookMu.Lock()
+	hook := h.onEvent
+	h.hookMu.Unlock()
+	var ev protocol.Event
+	if hook != nil && json.Unmarshal(p, &ev) == nil {
+		hook(ev)
+	}
+	return n, err
 }
 
 func startX(t *testing.T) *xHarness {
@@ -330,7 +355,7 @@ func startFake(t *testing.T, network string, adapter func(conn *xConn) Adapter) 
 	h := &xHarness{t: t, network: network, dir: filepath.Join(t.TempDir(), "data"), conn: newXConn(),
 		out: &bytes.Buffer{}, logw: &bytes.Buffer{}, debug: &bytes.Buffer{}, calls: &bytes.Buffer{}}
 	h.net = &xNet{Network: &Network{Adapter: adapter(h.conn), DebugLog: &lockedWriter{w: h.debug}, CallLog: &lockedWriter{w: h.calls}}}
-	svc, err := core.New(h.dir, core.Build{Version: "test", Commit: "abc", Source: "https://example.invalid"}, protocol.NewWriter(&lockedWriter{w: h.out}), &lockedWriter{w: h.logw}, h.net)
+	svc, err := core.New(h.dir, core.Build{Version: "test", Commit: "abc", Source: "https://example.invalid"}, protocol.NewWriter(h), &lockedWriter{w: h.logw}, h.net)
 	if err != nil {
 		t.Fatal(err)
 	}

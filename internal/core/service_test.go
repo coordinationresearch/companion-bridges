@@ -61,6 +61,8 @@ type fakeNet struct {
 	// reaction an unreact says it took back.
 	several   bool
 	unreacted string
+	// onEdit, when set, runs as the Network takes an edit, before it answers.
+	onEdit func()
 }
 
 func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4), targets: map[string]string{}} }

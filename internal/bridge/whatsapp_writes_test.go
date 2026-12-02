@@ -94,12 +94,16 @@ func TestWhatsAppWritesToAnyChat(t *testing.T) {
 				t.Errorf("%s in %s reached the Network as %v, want %q", w.method, c.chat, got, w.want)
 			}
 		}
-		// The other rules hold: one emoji only, and no edits on WhatsApp.
+		// The other rules hold: one emoji only, and no edit or delete of
+		// someone else's message.
 		if _, code := h.call("react", map[string]any{"chat": c.chat, "key": "two-" + c.portal, "message": c.theirs, "emoji": "👍👍"}); code != protocol.CodeBadRequest {
 			t.Errorf("two emoji in %s answered %q", c.chat, code)
 		}
-		if _, code := h.call("edit", map[string]any{"chat": c.chat, "key": "e-" + c.portal, "message": c.theirs, "text": "fixture edit"}); code != protocol.CodeUnsupported {
-			t.Errorf("edit in %s answered %q", c.chat, code)
+		if _, code := h.call("edit", map[string]any{"chat": c.chat, "key": "e-" + c.portal, "message": c.theirs, "text": "fixture edit"}); code != protocol.CodeBadRequest {
+			t.Errorf("edit of someone else's message in %s answered %q", c.chat, code)
+		}
+		if _, code := h.call("delete", map[string]any{"chat": c.chat, "key": "d-" + c.portal, "message": c.theirs}); code != protocol.CodeBadRequest {
+			t.Errorf("delete of someone else's message in %s answered %q", c.chat, code)
 		}
 	}
 	// A key is still a key: sent again it answers what it did, and sends nothing.

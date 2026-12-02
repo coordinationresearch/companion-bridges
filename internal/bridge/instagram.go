@@ -192,11 +192,7 @@ func (a Instagram) Watch(login *bridgev2.UserLogin, _ func(int)) { a.peers.add(l
 func (a Instagram) Forget(login *bridgev2.UserLogin) { a.peers.remove(login) }
 
 // WritesExistingChats is the Owner's decision of 2026-11-26: on Instagram
-// the program may send, reply, react, edit and mark read in any Chat the
-// Network has sent that is not a message request. It starts no Chat, so New
-// chat stays on Beeper's Instagram.
+// the program may send, reply, react, edit, delete and mark read in any
+// Chat the Network has sent that is not a message request. It starts no
+// Chat, so New chat stays on Beeper's Instagram.
 func (Instagram) WritesExistingChats() bool { return true }
-
-// EditLimits are Instagram's: an edit within 15 minutes of the send, and at
-// most 5 edits of one message.
-func (Instagram) EditLimits() (time.Duration, int) { return 15 * time.Minute, 5 }

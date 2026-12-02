@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // schema is the first layout of messages.db, as head 1ea3add made it. It
@@ -719,11 +720,46 @@ func (s *Store) EditMessageByID(chat, id, part, text string, ts int64) error {
 	return err
 }
 
+// EditLiveMessageByID is EditMessageByID for a part that is not removed: a
+// removed part keeps its dropped text. It reports whether a part changed.
+func (s *Store) EditLiveMessageByID(chat, id, part, text string, ts int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE messages SET text = ?, edited_ts = ? WHERE chat = ? AND id = ? AND part = ? AND gone = 0`, text, ts, chat, id, part)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // MarkGone marks the message with a bridge handle as removed and drops its
 // text and file.
 func (s *Store) MarkGone(ref string) error {
 	_, err := s.db.Exec(`UPDATE messages SET gone = 1, text = '', file = '' WHERE ref = ?`, ref)
 	return err
+}
+
+// MarkGoneByID marks every part of a message as removed and drops their
+// text and files, as MarkGone does for one part, and returns the parts it
+// marked, in order: those that were not removed already.
+func (s *Store) MarkGoneByID(chat, id string) ([]string, error) {
+	rows, err := s.db.Query(`UPDATE messages SET gone = 1, text = '', file = '' WHERE chat = ? AND id = ? AND gone = 0 RETURNING part`, chat, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var parts []string
+	for rows.Next() {
+		var part string
+		if err := rows.Scan(&part); err != nil {
+			return nil, err
+		}
+		parts = append(parts, part)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.Sort(parts)
+	return parts, nil
 }
 
 // PutReaction stores a reaction on the part r.Part names, replacing the

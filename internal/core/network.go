@@ -493,9 +493,20 @@ type Session interface {
 
 // Editor is a Session that may change the text of a message the account
 // sent. Every bridge Session has Edit, so TakesEdits says whether its
-// Network takes edits at all. A Session that is not one, or whose
-// TakesEdits is false, answers edit with unsupported before the key is used.
+// Network's connector takes edits at all. A Session that is not one, or
+// whose TakesEdits is false, answers edit with unsupported before the key is
+// used. A Chat whose own rules refuse the edit, such as one past the
+// Network's time for it, answers not_done.
 type Editor interface {
 	TakesEdits() bool
 	Edit(ctx context.Context, chat string, target store.Message, text string) error
+}
+
+// Deleter is a Session that may remove a message the account sent, for
+// everyone in the Chat. It answers as Editor does: unsupported before the
+// key is used when TakesDeletes is false, and not_done when the Chat's own
+// rules refuse.
+type Deleter interface {
+	TakesDeletes() bool
+	Delete(ctx context.Context, chat string, target store.Message) error
 }
