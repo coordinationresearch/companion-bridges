@@ -320,3 +320,40 @@ func TestLinkedInWritesToTheChatsItSent(t *testing.T) {
 		t.Errorf("refused writes reached LinkedIn: %v", got[before:])
 	}
 }
+
+// liReplier asks for the message a reply answers as the LinkedIn connector
+// does, and keeps the words it would quote.
+type liReplier struct {
+	*xClient
+	quoted []string
+}
+
+func (c *liReplier) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
+	if msg.ReplyTo != nil {
+		evt, err := c.conn.br.Matrix.GhostIntent(xAccount).GetEvent(ctx, msg.Event.RoomID, msg.ReplyTo.MXID)
+		if err != nil {
+			return nil, err
+		}
+		c.quoted = append(c.quoted, evt.Content.AsMessage().Body)
+	}
+	return c.xClient.HandleMatrixMessage(ctx, msg)
+}
+
+// A LinkedIn reply carries the words it answers: the connector drops the
+// quote, and sends a plain message, when it can't read them.
+func TestLinkedInReplyHasItsQuote(t *testing.T) {
+	var client *liReplier
+	h := startFake(t, "linkedin", func(conn *xConn) Adapter {
+		conn.wrap = func(c *xClient) bridgev2.NetworkAPI { client = &liReplier{xClient: c}; return client }
+		return liFake{conn: conn}
+	})
+	t.Cleanup(h.svc.Close)
+	h.signIn()
+	h.message(xDMKey, "li-dm-1", xOther, textMessage("fixture from them"), time.Now().Add(-time.Minute))
+	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "r", "text": "fixture", "reply_to": "li-dm-1"}); res["status"] != core.StatusDone {
+		t.Fatalf("reply: %v", res)
+	}
+	if len(client.quoted) != 1 || client.quoted[0] != "fixture from them" {
+		t.Errorf("the connector quoted %q", client.quoted)
+	}
+}

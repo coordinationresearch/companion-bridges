@@ -176,6 +176,13 @@ func (n *Network) MarksMentions() bool {
 	return ok
 }
 
+// ReplyQuoter is an Adapter whose connector asks for the message a reply
+// answers, and sends the reply as a plain message when it gets none.
+// LinkedIn is one.
+type ReplyQuoter interface {
+	QuotesReplies() bool
+}
+
 // BackfillTuner is an Adapter that changes the history settings every
 // account folder runs with, for its Network alone.
 type BackfillTuner interface {
@@ -324,6 +331,9 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 	s.mx = &matrix{st: st, sink: sink, dir: dir}
 	_, s.mx.channels = workspaceNetwork(n.Adapter)
 	s.mx.mentions = s.mx.channels
+	if q, ok := n.Adapter.(ReplyQuoter); ok {
+		s.mx.quotes = q.QuotesReplies()
+	}
 	s.mx.threads = s.mx.channels
 	s.mx.percent.Store(-1)
 	s.mx.isOwn = s.isOwnUser

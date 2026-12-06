@@ -92,6 +92,9 @@ type matrix struct {
 	// (Slack): a message from someone else that mentions the account is
 	// marked so.
 	mentions bool
+	// quotes is set on a Network whose connector sends a reply's quote only
+	// when GetEvent gives it the message (LinkedIn).
+	quotes bool
 	// threads is set on a Network whose Chats keep replies in threads
 	// (Slack): a reply that was not also sent to the Chat is kept out of
 	// the Chat's unread, as on the Network.
@@ -1109,8 +1112,19 @@ func (a *api) EnsureInvited(ctx context.Context, roomID id.RoomID, userID id.Use
 
 // GetEvent has nothing to read: the stand-in keeps no Matrix events. The
 // connector asks for one when a reply needs its quoted text and when a
-// caption is edited, and carries on without it.
+// caption is edited, and carries on without it. LinkedIn's carries on by
+// sending the reply as a plain message, so there the stored message answers
+// as a text event.
 func (a *api) GetEvent(ctx context.Context, roomID id.RoomID, eventID id.EventID) (*event.Event, error) {
+	if a.m.quotes {
+		key, ok := portalKeyFor(roomID)
+		m, err := a.m.st.MessageByRef(string(eventID))
+		if ok && err == nil && m != nil && m.Chat == string(key.ID) && !m.Gone {
+			a.m.calls.hit("GetEvent")
+			return &event.Event{Type: event.EventMessage, ID: eventID, RoomID: roomID, Timestamp: m.TS,
+				Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: m.Text}}}, nil
+		}
+	}
 	a.m.calls.hit("GetEvent (refused)")
 	return nil, errors.New("no event store")
 }

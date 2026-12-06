@@ -80,6 +80,10 @@ func (LinkedIn) WritesCreatedChats() bool { return true }
 // read, whatever message a mark names.
 func (LinkedIn) WritesExistingChats() bool { return true }
 
+// QuotesReplies implements ReplyQuoter: without the message a reply answers,
+// the connector sends the reply with no quote.
+func (LinkedIn) QuotesReplies() bool { return true }
+
 // ValidMember takes a profile ID as the connector does (ValidateUserID):
 // "ACoAA" and 39 characters in all, and nothing but letters, digits, "-" and
 // "_", which the connector itself doesn't check.
