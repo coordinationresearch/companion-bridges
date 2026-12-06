@@ -21,9 +21,9 @@ import (
 // the bare profile ID from their URN, and the account's own is its login ID.
 //
 // LinkedIn has no Chat of the account with itself, so no Chat is own. The
-// gate lets writes into a one-to-one Chat chats.create gave (decision 39,
-// WritesCreatedChats), and elsewhere only a reaction, or its removal, on a
-// message the account sent itself (OwnMessageReactions).
+// gate lets writes into any Chat LinkedIn has sent (WritesExistingChats) and
+// a one-to-one Chat chats.create gave (decision 39, WritesCreatedChats). A
+// message request stays shut.
 type LinkedIn struct{}
 
 func (LinkedIn) Name() string { return "linkedin" }
@@ -71,9 +71,14 @@ func (LinkedIn) ReactsOnOwnMessages() bool { return true }
 
 // WritesCreatedChats is the Owner's decision of 2026-11-24 (decision 39): on
 // LinkedIn the program may start a one-to-one Chat (chats.create) and send,
-// react and mark read in a Chat it gave. Every other LinkedIn Chat keeps the
-// own Chat rule.
+// react and mark read in a Chat it gave.
 func (LinkedIn) WritesCreatedChats() bool { return true }
+
+// WritesExistingChats is the Owner's decision of 2026-12-06: on LinkedIn the
+// program may send, reply, react and mark read in any Chat LinkedIn has sent
+// that is not a message request. The connector marks a whole conversation
+// read, whatever message a mark names.
+func (LinkedIn) WritesExistingChats() bool { return true }
 
 // ValidMember takes a profile ID as the connector does (ValidateUserID):
 // "ACoAA" and 39 characters in all, and nothing but letters, digits, "-" and

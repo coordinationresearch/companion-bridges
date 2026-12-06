@@ -20,8 +20,8 @@ import (
 // "g". Companion's chat-match.ts sorts the first and drops the "g" itself.
 //
 // X has no Chat of the account with itself that the program writes to, so
-// no Chat is own. The one write the gate lets through is a reaction, and
-// taking it back, on a message the account itself sent.
+// no Chat is own. The gate lets writes into any Chat X has sent that is not
+// a message request (WritesExistingChats).
 type X struct{}
 
 func (X) Name() string { return "x" }
@@ -50,8 +50,13 @@ func (X) OwnChats(*bridgev2.UserLogin) []networkid.PortalID { return nil }
 func (X) IsOwnChat(*bridgev2.UserLogin, networkid.PortalID) bool { return false }
 
 // ReactsOnOwnMessages is true: a reaction on a message the account sent,
-// and taking it back, is the one write X allows outside an own Chat.
+// and taking it back, passes in a Chat the existing-Chats rule shuts too.
 func (X) ReactsOnOwnMessages() bool { return true }
+
+// WritesExistingChats is the Owner's decision of 2026-12-06: on X the
+// program may send, reply, react and mark read in any Chat X has sent that
+// is not a message request. It starts no Chat.
+func (X) WritesExistingChats() bool { return true }
 
 // Self is the account's X user ID, which the connector uses as the login's ID
 // and as the sender of the account's own messages.

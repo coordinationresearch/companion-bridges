@@ -354,7 +354,23 @@ const (
 	// Network has sent, but no chats.create and no contacts.check (Instagram,
 	// the Owner's decision of 2026-11-26).
 	WritesExistingChats = "existing_chats"
+	// WritesExistingAndCreatedChats: WritesExistingChats and
+	// WritesCreatedChats together (LinkedIn, the Owner's decision of
+	// 2026-12-06). No contacts.check.
+	WritesExistingAndCreatedChats = "existing_and_created_chats"
 )
+
+// reachesSentChats reports whether writes, a WritesOf value, reach the Chats
+// the Network has sent, as the Session's CanWrite says.
+func reachesSentChats(writes string) bool {
+	return writes == WritesAnyChat || writes == WritesExistingChats || writes == WritesExistingAndCreatedChats
+}
+
+// reachesCreatedChats reports whether writes, a WritesOf value, reach the
+// Chats a chats.create gave, as the Session's IsCreatedChat says.
+func reachesCreatedChats(writes string) bool {
+	return writes == WritesCreatedChats || writes == WritesExistingAndCreatedChats
+}
 
 // WriteScope is a Network that says which Chats its writes may reach. A
 // Network that is not one, or that says anything but WritesAnyChat or
@@ -367,11 +383,18 @@ type WriteScope interface {
 func WritesOf(n Network) string {
 	if ws, ok := n.(WriteScope); ok {
 		switch w := ws.Writes(); w {
-		case WritesAnyChat, WritesCreatedChats, WritesExistingChats:
+		case WritesAnyChat, WritesCreatedChats, WritesExistingChats, WritesExistingAndCreatedChats:
 			return w
 		}
 	}
 	return WritesOwnChatOnly
+}
+
+// SentKeeper is a Network whose edit and delete reach only the own Chat and
+// the Chats chats.create gave, though its other writes reach every Chat it
+// sent.
+type SentKeeper interface {
+	KeepsSentChats() bool
 }
 
 // CreatedChats is a Session on a Network whose writes reach the Chats

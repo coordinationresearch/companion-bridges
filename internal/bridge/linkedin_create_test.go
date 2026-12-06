@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -116,21 +117,20 @@ func (h *xHarness) countWritten(prefix string) int {
 }
 
 // LinkedIn's chats.create starts the one-to-one Chat with one profile ID,
-// deletes the connector's "New chat" for everyone, and opens the gate for
-// that Chat alone: a send, a reaction and a read mark go there, and every
-// other Chat keeps the own Chat rule.
+// deletes the connector's "New chat" for everyone, and records that Chat as
+// one a create gave: a send, a reaction and a read mark go there.
 func TestLinkedInChatsCreate(t *testing.T) {
 	h := liSignedIn(t)
 	oldWait := openingWait
 	openingWait = 2 * time.Second
 	t.Cleanup(func() { openingWait = oldWait })
 
-	if got := h.ok("hello", nil)["networks"].([]any)[0].(map[string]any)["writes"]; got != core.WritesCreatedChats {
+	if got := h.ok("hello", nil)["networks"].([]any)[0].(map[string]any)["writes"]; got != core.WritesExistingAndCreatedChats {
 		t.Fatalf("hello says LinkedIn writes %v", got)
 	}
-	// Before any create, the Chat with them is not the program's to write in.
-	if _, code := h.call("send", map[string]any{"chat": liDMChat, "key": "before", "text": "fixture"}); code != protocol.CodeNotOwnChat {
-		t.Fatalf("a send before any create answered %q", code)
+	// Before any create, the Chat LinkedIn sent takes no edit or delete.
+	if _, code := h.call("delete", map[string]any{"chat": liDMChat, "key": "before", "message": "li-dm-2"}); code != protocol.CodeNotOwnChat {
+		t.Fatalf("a delete before any create answered %q", code)
 	}
 
 	// Numbers, groups, two people, a malformed ID and the account itself are
@@ -190,8 +190,8 @@ func TestLinkedInChatsCreate(t *testing.T) {
 		t.Fatalf("the retried key: %v, %v", again, h.conn.written())
 	}
 
-	// Only that Chat is open: the one-to-one Chat with someone else is not.
-	if _, code := h.call("send", map[string]any{"chat": liDMChat, "key": "still-shut", "text": "fixture"}); code != protocol.CodeNotOwnChat {
+	// Only that Chat is a created one: the other still takes no delete.
+	if _, code := h.call("delete", map[string]any{"chat": liDMChat, "key": "still-shut", "message": "li-dm-2"}); code != protocol.CodeNotOwnChat {
 		t.Fatalf("a Chat no create gave answered %q", code)
 	}
 	created := map[string]bool{}
@@ -254,5 +254,69 @@ func TestLinkedInCreatedChatGoesWithItsHistory(t *testing.T) {
 	}
 	if sess.IsCreatedChat(xDM) || sess.st.IsCreated(xDM) {
 		t.Fatal("removing the Chat kept the record")
+	}
+}
+
+// Any Chat LinkedIn sent takes a mark read, a send, a reply and a reaction,
+// and says so (writable), until it is a message request (the Owner's
+// decision of 2026-12-06).
+func TestLinkedInWritesToTheChatsItSent(t *testing.T) {
+	h := liSignedIn(t)
+	writable := func() any {
+		return h.ok("chats.get", map[string]any{"chat": liDMChat})["chat"].(map[string]any)["writable"]
+	}
+	if writable() != true {
+		t.Fatalf("a Chat LinkedIn sent reads writable %v", writable())
+	}
+	if res := h.ok("markRead", map[string]any{"chat": liDMChat, "key": "read", "up_to": "li-dm-2"}); res["status"] != core.StatusDone {
+		t.Fatalf("mark read: %v", res)
+	}
+	if n := h.ok("chats.get", map[string]any{"chat": liDMChat})["chat"].(map[string]any)["unread"]; n != float64(0) {
+		t.Errorf("unread after the mark: %v", n)
+	}
+	for _, c := range []struct {
+		method string
+		params map[string]any
+	}{
+		{"send", map[string]any{"text": "fixture"}},
+		{"send", map[string]any{"text": "fixture", "reply_to": "li-dm-1"}},
+		{"react", map[string]any{"message": "li-dm-1", "emoji": "👍"}},
+		{"unreact", map[string]any{"message": "li-dm-1"}},
+	} {
+		c.params["chat"], c.params["key"] = liDMChat, fmt.Sprint(c.method, len(c.params), c.params["reply_to"])
+		if res := h.ok(c.method, c.params); res["status"] != core.StatusDone {
+			t.Errorf("%s: %v", c.method, res)
+		}
+	}
+	before := len(h.conn.written())
+	for _, c := range []struct {
+		method string
+		params map[string]any
+	}{
+		{"edit", map[string]any{"message": "li-dm-2", "text": "fixture changed"}},
+		{"delete", map[string]any{"message": "li-dm-2"}},
+	} {
+		c.params["chat"], c.params["key"] = liDMChat, "k-"+c.method
+		if _, code := h.call(c.method, c.params); code != protocol.CodeNotOwnChat {
+			t.Errorf("%s answered %q", c.method, code)
+		}
+	}
+	sess := h.session()
+	portal, err := sess.br.GetExistingPortalByKey(context.Background(), xDMKey)
+	if err != nil || portal == nil {
+		t.Fatalf("portal: %v %v", portal, err)
+	}
+	portal.MessageRequest = true
+	if writable() != false {
+		t.Errorf("a message request reads writable %v", writable())
+	}
+	for method, params := range map[string]map[string]any{"send": {"text": "fixture"}, "markRead": {"up_to": "li-dm-2"}} {
+		params["chat"], params["key"] = liDMChat, "request-"+method
+		if _, code := h.call(method, params); code != protocol.CodeNotOwnChat {
+			t.Errorf("%s in a message request answered %q", method, code)
+		}
+	}
+	if got := h.conn.written(); len(got) != before {
+		t.Errorf("refused writes reached LinkedIn: %v", got[before:])
 	}
 }

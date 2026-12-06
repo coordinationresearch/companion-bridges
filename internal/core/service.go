@@ -1042,10 +1042,10 @@ func (sl *slot) memberOut(m store.Member) memberOut {
 func (sl *slot) chatOut(c store.Chat) (chatOut, error) {
 	account := sl.accountName()
 	out := chatOut{ID: chatID(sl.network, account, c.ID), Account: accountID(sl.network, account), Chat: c, OwnChat: sl.sess != nil && sl.sess.IsOwnChat(c.ID)}
-	if cc, ok := sl.sess.(CreatedChats); ok && !out.OwnChat && WritesOf(sl.svc.networks[sl.network]) == WritesCreatedChats {
+	if cc, ok := sl.sess.(CreatedChats); ok && !out.OwnChat && reachesCreatedChats(WritesOf(sl.svc.networks[sl.network])) {
 		out.CreatedChat = cc.IsCreatedChat(c.ID)
 	}
-	if w := WritesOf(sl.svc.networks[sl.network]); w == WritesAnyChat || w == WritesExistingChats {
+	if reachesSentChats(WritesOf(sl.svc.networks[sl.network])) {
 		writable := sl.sess != nil && sl.svc.guardChat(sl, c.ID) == nil
 		out.Writable = &writable
 	}
@@ -2125,9 +2125,10 @@ func (s *Service) messagesGet(params json.RawMessage) (any, error) {
 // or sent. A write may go to the signed-in account's own "message yourself"
 // Chat. On a Network whose code says WritesAnyChat (WhatsApp) it may also go
 // to any Chat the Session's CanWrite allows, and so may one whose code says
-// WritesExistingChats (Instagram). On one whose code says
-// WritesCreatedChats (LinkedIn) it may also go to a Chat a chats.create on
-// the account gave, as the Session's IsCreatedChat says. Every other Chat
+// WritesExistingChats (Instagram, Slack, X). On one whose code says
+// WritesCreatedChats it may also go to a Chat a chats.create on the account
+// gave, as the Session's IsCreatedChat says, and one whose code says
+// WritesExistingAndCreatedChats (LinkedIn) takes both. Every other Chat
 // keeps the own Chat rule, with one exception that guardReaction holds. No
 // flag, setting or parameter opens it.
 func (s *Service) guardChat(sl *slot, chat string) error {
@@ -2137,15 +2138,33 @@ func (s *Service) guardChat(sl *slot, chat string) error {
 	if sl.sess.IsOwnChat(chat) {
 		return nil
 	}
-	switch WritesOf(s.networks[sl.network]) {
-	case WritesAnyChat, WritesExistingChats:
+	writes := WritesOf(s.networks[sl.network])
+	if reachesSentChats(writes) {
 		if cw, ok := sl.sess.(ChatWriter); ok && cw.CanWrite(chat) {
 			return nil
 		}
-	case WritesCreatedChats:
+	}
+	if reachesCreatedChats(writes) {
 		if cc, ok := sl.sess.(CreatedChats); ok && cc.IsCreatedChat(chat) {
 			return nil
 		}
+	}
+	return protocol.Err(protocol.CodeNotOwnChat)
+}
+
+// guardChange is guardChat for edit and delete. On a Network that keeps the
+// messages of the Chats it sent as they are (SentKeeper: LinkedIn, X), they
+// reach only the own Chat and a Chat a chats.create gave.
+func (s *Service) guardChange(sl *slot, chat string) error {
+	if err := s.guardChat(sl, chat); err != nil {
+		return err
+	}
+	k, ok := s.networks[sl.network].(SentKeeper)
+	if !ok || !k.KeepsSentChats() || sl.sess.IsOwnChat(chat) {
+		return nil
+	}
+	if cc, ok := sl.sess.(CreatedChats); ok && reachesCreatedChats(WritesOf(s.networks[sl.network])) && cc.IsCreatedChat(chat) {
+		return nil
 	}
 	return protocol.Err(protocol.CodeNotOwnChat)
 }
@@ -2484,7 +2503,7 @@ func (s *Service) edit(ctx context.Context, params json.RawMessage) (any, error)
 		}
 		return nil
 	}
-	return s.write("edit", p.Chat, p.Key, check, func(sl *slot, chat string) (any, error) {
+	return s.writeGated("edit", p.Chat, p.Key, s.guardChange, check, func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil || !target.FromMe || target.Gone {
 			return nil, NotSent(errors.New("message unknown or removed"))
@@ -2532,7 +2551,7 @@ func (s *Service) delete(ctx context.Context, params json.RawMessage) (any, erro
 		_, err := own(sl, chat)
 		return err
 	}
-	return s.write("delete", p.Chat, p.Key, check, func(sl *slot, chat string) (any, error) {
+	return s.writeGated("delete", p.Chat, p.Key, s.guardChange, check, func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil || !target.FromMe || target.Gone {
 			return nil, NotSent(errors.New("message unknown or removed"))

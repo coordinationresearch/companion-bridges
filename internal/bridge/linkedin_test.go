@@ -258,7 +258,7 @@ func stored(t *testing.T, st *store.Store, msgID string) store.Message {
 // On LinkedIn the account owns no Chat. A reaction on its own message, and
 // taking that reaction back, reach the Network; every other write in the
 // Chat is refused before the bridge sees it.
-func TestLinkedInReactsOnlyOnItsOwnMessages(t *testing.T) {
+func TestLinkedInKnowsItsOwnMessages(t *testing.T) {
 	ctx := context.Background()
 	sess, conn, st := openLinkedIn(t)
 	mine, theirs := stored(t, st, liMine), stored(t, st, liTheirs)
@@ -293,28 +293,19 @@ func TestLinkedInReactsOnlyOnItsOwnMessages(t *testing.T) {
 		t.Fatalf("the Network saw %v, want %v", got, want)
 	}
 
-	before := len(conn.seen())
-	if _, err := sess.React(ctx, liChat, theirs, "👍"); !core.IsNotSent(err) {
-		t.Errorf("react on another person's message: want a sure refusal, got %v", err)
+	// The Chat is one LinkedIn sent, so the other writes go there too.
+	if _, err := sess.React(ctx, liChat, theirs, "👍"); err != nil {
+		t.Errorf("react on another person's message: %v", err)
 	}
-	if _, err := sess.Send(ctx, liChat, core.Outgoing{Text: "fixture"}); !core.IsNotSent(err) {
-		t.Errorf("send: want a sure refusal, got %v", err)
-	}
-	if _, err := sess.Send(ctx, liChat, core.Outgoing{Text: "fixture", ReplyTo: &mine}); !core.IsNotSent(err) {
-		t.Errorf("reply to the account's own message: want a sure refusal, got %v", err)
-	}
-	if err := sess.MarkRead(ctx, liChat, &theirs, true); !core.IsNotSent(err) {
-		t.Errorf("mark read: want a sure refusal, got %v", err)
-	}
-	if got := conn.seen(); len(got) != before {
-		t.Errorf("refused writes reached the Network: %v", got[before:])
+	if err := sess.MarkRead(ctx, liChat, &theirs, true); err != nil {
+		t.Errorf("mark read: %v", err)
 	}
 }
 
-// deliver holds the same rule without core: of the events it could hand
-// bridgev2 in a LinkedIn Chat, only a reaction on the account's own message
-// and the removal of the account's own reaction on it pass.
-func TestLinkedInDeliverRefusesEverythingButAReactionOnTheAccountsMessage(t *testing.T) {
+// deliver holds the rules without core: a reaction in another room or on an
+// unknown message, an edit, and the removal of a message or of someone
+// else's reaction stop there.
+func TestLinkedInDeliverRefusesEditsRemovalsAndStrayReactions(t *testing.T) {
 	ctx := context.Background()
 	sess, conn, _ := openLinkedIn(t)
 	login := sess.login()
@@ -330,15 +321,12 @@ func TestLinkedInDeliverRefusesEverythingButAReactionOnTheAccountsMessage(t *tes
 			Redacts: target, Content: event.Content{Parsed: &event.RedactionEventContent{Redacts: target}}}
 	}
 	refused := map[string]*event.Event{
-		"a reaction on another person's message": react(room, "$fixture-theirs"),
-		"a reaction on an unknown message":       react(room, "$fixture-unknown"),
-		"a reaction in another room":             react(other, "$fixture-mine"),
-		"the removal of the account's message":   redact("$fixture-mine"),
+		"a reaction on an unknown message":     react(room, "$fixture-unknown"),
+		"a reaction in another room":           react(other, "$fixture-mine"),
+		"the removal of the account's message": redact("$fixture-mine"),
 		"an edit": {Type: event.EventMessage, ID: sess.mx.newEventID(), RoomID: room, Sender: ownerMXID,
 			Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture",
 				NewContent: &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture"}, RelatesTo: (&event.RelatesTo{}).SetReplace("$fixture-mine")}}},
-		"a message": {Type: event.EventMessage, ID: sess.mx.newEventID(), RoomID: room, Sender: ownerMXID,
-			Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture"}}},
 	}
 	for name, evt := range refused {
 		if err := sess.deliver(ctx, login, evt); !core.IsNotSent(err) {

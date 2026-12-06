@@ -451,20 +451,20 @@ func TestOnlyWhatsAppChecksAndCreates(t *testing.T) {
 }
 
 // hello says what each Network lets out: WhatsApp any Chat, Instagram any
-// Chat it sent, Slack any Chat it sent, LinkedIn the Chats chats.create gave,
-// X only the own Chat.
+// Chat it sent, Slack and X any Chat they sent, LinkedIn those and the Chats
+// chats.create gave.
 func TestHelloSaysWhatEachNetworkWrites(t *testing.T) {
 	for _, c := range []struct {
 		ad   Adapter
 		want string
-	}{{WhatsApp{}, "any_chat"}, {NewInstagram(), "existing_chats"}, {Slack{}, "existing_chats"}, {LinkedIn{}, "created_chats"}, {X{}, "own_chat_only"}} {
+	}{{WhatsApp{}, "any_chat"}, {NewInstagram(), "existing_chats"}, {Slack{}, "existing_chats"}, {LinkedIn{}, "existing_and_created_chats"}, {X{}, "existing_chats"}} {
 		n := &Network{Adapter: c.ad}
 		if got := core.WritesOf(n); got != c.want {
 			t.Errorf("%s writes %q, want %q", c.ad.Name(), got, c.want)
 		}
 	}
 	// Instagram writes to the Chats it sent and starts none.
-	for _, ad := range []Adapter{NewInstagram(), Slack{}} {
+	for _, ad := range []Adapter{NewInstagram(), Slack{}, X{}} {
 		if (&Session{ad: ad}).CreatesChats() {
 			t.Errorf("%s starts Chats", ad.Name())
 		}

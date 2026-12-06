@@ -122,7 +122,8 @@ func writesAnyChat(ad Adapter) bool {
 
 // ExistingChatWriter is an Adapter whose Network lets writes reach any Chat
 // the Network has sent, as AnyChatWriter's do, but starts no Chat and checks
-// no numbers (decision of 2026-11-26). Instagram is one.
+// no numbers (decision of 2026-11-26). Instagram, Slack and X are three.
+// LinkedIn is one too, and a CreatedChatWriter, so it also starts Chats.
 type ExistingChatWriter interface {
 	WritesExistingChats() bool
 }
@@ -186,14 +187,20 @@ func (n *Network) Writes() string {
 	if writesAnyChat(n.Adapter) {
 		return core.WritesAnyChat
 	}
-	if writesExistingChats(n.Adapter) {
+	_, created := writesCreatedChats(n.Adapter)
+	switch existing := writesExistingChats(n.Adapter); {
+	case existing && created:
+		return core.WritesExistingAndCreatedChats
+	case existing:
 		return core.WritesExistingChats
-	}
-	if _, ok := writesCreatedChats(n.Adapter); ok {
+	case created:
 		return core.WritesCreatedChats
 	}
 	return core.WritesOwnChatOnly
 }
+
+// KeepsSentChats implements core.SentKeeper for LinkedIn and X.
+func (n *Network) KeepsSentChats() bool { return reactsOnOwnMessages(n.Adapter) }
 
 // Session is one account folder running one bridge.
 type Session struct {
@@ -902,7 +909,7 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 	// its older history loads for a Chat a kept history joined.
 	// That portal is the one used: GetPortalByKey would make a new one for a
 	// key the Network never sent.
-	if writesExistingChats(s.ad) && !s.ad.IsOwnChat(login, key.ID) {
+	if writesExistingChats(s.ad) && !s.ad.IsOwnChat(login, key.ID) && !s.createdChat(login, key) {
 		if portal := s.exactPortal(ctx, key); portal != nil {
 			return portal, nil
 		}
@@ -955,7 +962,7 @@ func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *e
 // passes too.
 func (s *Session) allows(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) bool {
 	key, ok := portalKeyFor(evt.RoomID)
-	return ok && !s.messageRequest(ctx, key) && (s.ad.IsOwnChat(login, key.ID) || s.anyChat(login, key) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt))
+	return ok && !s.messageRequest(ctx, key) && (s.ad.IsOwnChat(login, key.ID) || (s.anyChat(login, key) && s.fitsSentChat(ctx, login, key, evt)) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt))
 }
 
 // networkError is a write's failure as the connector gave it: a sure
