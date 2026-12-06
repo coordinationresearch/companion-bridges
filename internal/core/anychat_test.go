@@ -112,6 +112,8 @@ func TestAnyChatNeedsTheNetworkAndTheSession(t *testing.T) {
 		{"both", WritesAnyChat, true, true},
 		{"existing chats", WritesExistingChats, true, true},
 		{"existing chats, network only", WritesExistingChats, false, false},
+		{"existing and created chats", WritesExistingAndCreatedChats, true, true},
+		{"existing and created chats, network only", WritesExistingAndCreatedChats, false, false},
 		{"network only", WritesAnyChat, false, false},
 		{"session only", WritesOwnChatOnly, true, false},
 		{"unknown value", "everything", true, false},
@@ -131,7 +133,7 @@ func TestAnyChatNeedsTheNetworkAndTheSession(t *testing.T) {
 			}
 			hello := h.ok("hello", nil)
 			want := WritesOwnChatOnly
-			if c.writes == WritesAnyChat || c.writes == WritesCreatedChats || c.writes == WritesExistingChats {
+			if c.writes == WritesAnyChat || c.writes == WritesCreatedChats || c.writes == WritesExistingChats || c.writes == WritesExistingAndCreatedChats {
 				want = c.writes
 			}
 			if got := hello["networks"].([]any)[0].(map[string]any)["writes"]; got != want {
@@ -141,7 +143,7 @@ func TestAnyChatNeedsTheNetworkAndTheSession(t *testing.T) {
 			// writes reach any Chat it sent, and says nothing on the others.
 			chat := h.ok("chats.get", map[string]any{"chat": otherChatID})["chat"].(map[string]any)
 			writable, said := chat["writable"]
-			if scoped := c.writes == WritesAnyChat || c.writes == WritesExistingChats; said != scoped || (scoped && writable != c.open) {
+			if scoped := c.writes == WritesAnyChat || c.writes == WritesExistingChats || c.writes == WritesExistingAndCreatedChats; said != scoped || (scoped && writable != c.open) {
 				t.Errorf("chats.get writable %v (said %v), want %v", writable, said, c.open)
 			}
 			// A Chat the store does not hold stays shut either way.

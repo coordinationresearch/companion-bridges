@@ -406,7 +406,7 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 			return nil, protocol.Err(protocol.CodeUnsupported)
 		}
 		checker = c
-	case WritesCreatedChats:
+	case WritesCreatedChats, WritesExistingAndCreatedChats:
 		// One person by their user ID: such a Network checks no numbers, and
 		// the program makes no group on it.
 		mc, ok := sl.sess.(MemberChecker)

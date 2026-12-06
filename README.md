@@ -16,9 +16,8 @@ the Matrix side and no homeserver. LinkedIn
 each of the four the program has a full adapter. Once signed in, each
 connector connects, and the Chats and history it brings in are stored in the
 account's folder as WhatsApp's are. Instagram has the own Chat it defines
-below. LinkedIn and X have none. On X the one write allowed is a reaction, and
-its removal, on a message the account itself sent. LinkedIn allows that too,
-and writes in a one-to-one Chat its `chats.create` gave. Slack writes in any
+below. LinkedIn and X have none, and write in any Chat the Network has sent.
+LinkedIn also starts one-to-one Chats with `chats.create`. Slack writes in any
 Chat Slack has sent and starts none (see Slack below).
 
 ## Licence
@@ -90,12 +89,14 @@ which name Beeper and Element and grant this program nothing. It links
   deletes the account's own messages in any Chat Slack sent, DMs, group DMs
   and channels, and starts none. This is the Owner's decision of
   2026-11-30.
-- On LinkedIn and X, sends, reacts, sends files and marks read **only in the
-  account's own "message yourself" Chat**, apart from LinkedIn's Chats above. Every write passes one gate, `guardChat` in
-  `internal/core/service.go`, and no flag or setting opens it. On LinkedIn
-  and X, which have no such Chat, the one other write let through is a
-  reaction, or its removal, on a message the account sent itself
-  (`guardReaction`).
+- On LinkedIn and X, sends, replies, reacts, sends files and marks read in
+  any Chat the Network sent that isn't a message request, and edits and
+  deletes nothing there, apart from LinkedIn's Chats above. This is the
+  Owner's decision of 2026-12-06.
+- Every write passes one gate, `guardChat` in `internal/core/service.go`, and
+  no flag or setting opens it. `guardChange` narrows it for edits and
+  deletes, and `guardReaction` also lets through a reaction, or its removal,
+  on a message the account sent itself on LinkedIn and X.
 - Never sends the same request twice: each write carries a key, and
   `send.status` says whether a key never started, is done, is not done, or is
   unsure. Keys are kept per Network and account in `writes.db`, which signing
@@ -209,15 +210,15 @@ Each line is one JSON object.
 `bad_request`.
 
 Each Network in `hello` also carries `writes`, which Chats its writes may
-reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram` and
-`slack` (any Chat the Network sent that is not a message request, with no
-`chats.create` and no `contacts.check`), `created_chats` for `linkedin`, and
-`own_chat_only` for `x`. A caller reads each Chat's `writable` to know
+reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram`, `slack`
+and `x` (any Chat the Network sent that is not a message request, with no
+`chats.create` and no `contacts.check`), and `existing_and_created_chats` for
+`linkedin` (the same, and `chats.create` for a one-to-one Chat). A caller reads each Chat's `writable` to know
 whether a write may go there now.
 A caller that doesn't know a value treats it as `own_chat_only`. A Chat `chats.list` and `chats.get`
 give carries `created_chat: true` when writes reach it as one a
-`chats.create` gave, and, on a Network whose writes say `any_chat` or
-`existing_chats`, `writable`: whether a write may go there now, false for a
+`chats.create` gave, and, on a Network whose writes say `any_chat`,
+`existing_chats` or `existing_and_created_chats`, `writable`: whether a write may go there now, false for a
 message request. A new Chat's `chat.changed` with the reason `created`
 already says `writable: true` when it is. `contacts.check`, `chats.create`, `network.read` and `delete` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
@@ -711,12 +712,9 @@ write names a part as such a string, not as a number.
   as one an earlier sign-in shared, the mark answers `not_done`.
 
 X has no own Chat: the Owner chose to treat none as own, though the connector
-knows a Chat of the account with itself. `react` and `unreact` pass the gate
-in any X Chat when the message is one the account sent, by the same rule as
-LinkedIn's below: bridgev2's own record must say the account sent it, in the
-room the reaction goes to. Every other write on X, `send` with text, a reply
-or a file, `markRead`, `edit`, `delete`, and a reaction on someone else's
-message, answers `not_own_chat` and stores no key. The connector would edit
+knows a Chat of the account with itself. `send`, `react`, `unreact` and
+`markRead` reach any Chat X has sent that is not a message request. `edit` and
+`delete` answer `not_own_chat` and store no key. The connector would edit
 or delete for everyone only in a Chat that has its encryption keys, and
 elsewhere would delete for the account alone. X's Chat ID is the
 connector's portal ID: a one-to-one Chat's two user IDs joined by `-` in
@@ -934,19 +932,15 @@ the Owner's decision of 2026-11-24.
 - The Chat it gives is recorded in the account's `messages.db` as one a
   `chats.create` gave, and `send`, `react`, `unreact`, `edit`, `delete` and
   `markRead` reach it after that, whether the conversation was new or not.
-  Every other LinkedIn Chat keeps the own-Chat rule. Signing out removes the record with
+  Every other LinkedIn Chat takes no `edit` or `delete`. Signing out removes the record with
   the folder, and a Chat the Network deletes loses it.
 
-No LinkedIn Chat is own. `react` and `unreact` work in any Chat on a message
-the account sent itself, and on nothing else. Whose message it is comes from
-bridgev2's record of the message, the sender the Network gave, never from
-the store's `from_me`. Every other write in a LinkedIn Chat, `send` with or
-without `reply_to` or a file, `markRead`, and a reaction on someone else's
-message or on a message the store does not hold, answers `not_own_chat` and
-leaves no key. `deliver` holds the same rule: of the events it hands
-bridgev2 in a LinkedIn Chat, only such a reaction and the removal of the
-account's own reaction on such a message pass. `edit` and `delete` reach
-only a Chat a `chats.create` gave, as `send` does. Edits and removals
+No LinkedIn Chat is own. `send`, `react`, `unreact` and `markRead` reach any
+Chat LinkedIn has sent that is not a message request, the Owner's decision of
+2026-12-06. The connector marks the whole conversation read, whatever `up_to`
+names. `edit` and `delete` reach only a Chat a `chats.create` gave. `deliver`
+holds the same rules (`fitsSentChat`), and lets a reaction through only with
+one emoji, on a message bridgev2 holds in that Chat. Edits and removals
 LinkedIn sends are stored as for WhatsApp.
 
 `messages.page` answers `start: true` once the Chat's history task is done,

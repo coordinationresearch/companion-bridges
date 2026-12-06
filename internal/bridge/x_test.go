@@ -598,24 +598,20 @@ func TestXSkipsUnknownEvents(t *testing.T) {
 	}
 }
 
-// On X the gate lets through a reaction on the account's own message, and
-// taking it back, and nothing else. Every refused write answers
-// not_own_chat, stores no key and reaches nothing.
+// On X the gate lets a send, a reply, a mark read and a reaction into any
+// Chat X sent, and its reaction rules hold in it. An edit, a delete and any
+// write in a Chat X never sent answer not_own_chat, store no key and reach
+// nothing.
 func TestXGate(t *testing.T) {
 	h := xSignedInWithChats(t)
 	refused := []struct {
 		method string
 		params map[string]any
 	}{
-		{"send", map[string]any{"chat": xDMChat, "key": "k-send", "text": "fixture"}},
-		{"send", map[string]any{"chat": xDMChat, "key": "k-reply", "text": "fixture", "reply_to": "x-dm-1"}},
-		{"send", map[string]any{"chat": xDMChat, "key": "k-file", "file": map[string]any{"path": "/dev/null"}}},
-		{"send", map[string]any{"chat": xGroupChat, "key": "k-gsend", "text": "fixture"}},
-		{"markRead", map[string]any{"chat": xDMChat, "key": "k-read"}},
-		{"markRead", map[string]any{"chat": xGroupChat, "key": "k-gread", "up_to": "x-g-1"}},
-		{"react", map[string]any{"chat": xDMChat, "key": "k-react-them", "message": "x-dm-1", "emoji": "👍"}},
-		{"react", map[string]any{"chat": xGroupChat, "key": "k-greact-them", "message": "x-g-1", "emoji": "👍"}},
-		{"unreact", map[string]any{"chat": xDMChat, "key": "k-unreact-them", "message": "x-dm-1"}},
+		{"edit", map[string]any{"chat": xDMChat, "key": "k-edit", "message": "x-dm-2", "text": "fixture"}},
+		{"delete", map[string]any{"chat": xDMChat, "key": "k-delete", "message": "x-dm-2"}},
+		{"send", map[string]any{"chat": "x##" + xAccount + "##nobody", "key": "k-nobody", "text": "fixture"}},
+		{"markRead", map[string]any{"chat": "x##" + xAccount + "##nobody", "key": "k-nobody-read"}},
 	}
 	for _, c := range refused {
 		if _, code := h.call(c.method, c.params); code != protocol.CodeNotOwnChat {
@@ -629,6 +625,23 @@ func TestXGate(t *testing.T) {
 	if w := h.conn.written(); len(w) != 0 {
 		t.Fatalf("refused writes reached the Network: %v", w)
 	}
+	for _, c := range []struct{ chat, msg, portal string }{{xDMChat, "x-dm-1", xDM}, {xGroupChat, "x-g-1", xGroup}} {
+		before := len(h.conn.written())
+		if st := h.ok("markRead", map[string]any{"chat": c.chat, "key": "read-" + c.msg, "up_to": c.msg}); st["status"] != core.StatusDone {
+			t.Errorf("mark read in %s: %v", c.chat, st)
+		}
+		if st := h.ok("send", map[string]any{"chat": c.chat, "key": "reply-" + c.msg, "text": "fixture", "reply_to": c.msg}); st["status"] != core.StatusDone {
+			t.Errorf("reply in %s: %v", c.chat, st)
+		}
+		if st := h.ok("react", map[string]any{"chat": c.chat, "key": "react-" + c.msg, "message": c.msg, "emoji": "👍"}); st["status"] != core.StatusDone {
+			t.Errorf("reaction in %s: %v", c.chat, st)
+		}
+		want := []string{"read " + c.portal, "send " + c.portal, "react " + c.portal + " " + c.msg}
+		if w := h.conn.written()[before:]; strings.Join(w, "|") != strings.Join(want, "|") {
+			t.Errorf("what reached the Network: %v, want %v", w, want)
+		}
+	}
+	before := len(h.conn.written())
 
 	for _, c := range []struct{ chat, msg, portal string }{{xDMChat, "x-dm-2", xDM}, {xGroupChat, "x-g-2", xGroup}} {
 		if st := h.ok("react", map[string]any{"chat": c.chat, "key": "r-" + c.msg, "message": c.msg, "emoji": "👍"}); st["status"] != core.StatusDone {
@@ -645,33 +658,22 @@ func TestXGate(t *testing.T) {
 		}
 	}
 	want := []string{"react " + xDM + " x-dm-2", "unreact " + xDM + " x-dm-2", "react " + xGroup + " x-g-2", "unreact " + xGroup + " x-g-2"}
-	if w := h.conn.written(); strings.Join(w, "|") != strings.Join(want, "|") {
+	if w := h.conn.written()[before:]; strings.Join(w, "|") != strings.Join(want, "|") {
 		t.Errorf("what reached the Network: %v, want %v", w, want)
 	}
 }
 
-// The bridge's own gate in deliver holds when core's is passed by: a send,
-// a reaction on someone else's message, a reaction whose room is not the
-// message's, a deletion of the account's own message and a read mark all
-// stop there.
-func TestXDeliverRefusesAllButAReactionOnTheAccountsOwnMessage(t *testing.T) {
+// The bridge's own gate in deliver holds when core's is passed by: a
+// reaction whose room is not the message's and a deletion of the account's
+// own message stop there.
+func TestXDeliverRefusesADeleteAndAStrayReaction(t *testing.T) {
 	h := xSignedInWithChats(t)
 	ctx := context.Background()
 	sess := h.session()
 	st := sess.st
-	them, _ := st.FirstPart(xDM, "x-dm-1")
 	mine, _ := st.FirstPart(xDM, "x-dm-2")
-	if them == nil || mine == nil || mine.Ref == "" {
-		t.Fatalf("stored messages: %+v %+v", them, mine)
-	}
-	if _, err := sess.Send(ctx, xDM, core.Outgoing{Text: "fixture"}); !core.IsNotSent(err) {
-		t.Errorf("send: want a sure refusal, got %v", err)
-	}
-	if _, err := sess.React(ctx, xDM, *them, "👍"); !core.IsNotSent(err) {
-		t.Errorf("react on someone else's message: want a sure refusal, got %v", err)
-	}
-	if err := sess.MarkRead(ctx, xDM, them, true); !core.IsNotSent(err) {
-		t.Errorf("read mark: want a sure refusal, got %v", err)
+	if mine == nil || mine.Ref == "" {
+		t.Fatalf("stored message: %+v", mine)
 	}
 	login := sess.login()
 	groupRoom := roomIDFor(xGroupKey)
