@@ -239,4 +239,3 @@ func (c *RoamClient) typing(chatID string, ind []roam.TypingIndicator) {
 		})
 	}
 }
-

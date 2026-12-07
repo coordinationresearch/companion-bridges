@@ -215,9 +215,9 @@ func (rc *RoamConnector) sameHost(raw string) bool {
 // brokenClient stands in for a login with no token, which cannot connect.
 type brokenClient struct{}
 
-func (*brokenClient) Connect(ctx context.Context) {}
-func (*brokenClient) Disconnect()                 {}
-func (*brokenClient) IsLoggedIn() bool            { return false }
+func (*brokenClient) Connect(ctx context.Context)  {}
+func (*brokenClient) Disconnect()                  {}
+func (*brokenClient) IsLoggedIn() bool             { return false }
 func (*brokenClient) LogoutRemote(context.Context) {}
 func (*brokenClient) IsThisUser(context.Context, networkid.UserID) bool {
 	return false

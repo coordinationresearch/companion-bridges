@@ -185,13 +185,13 @@ type GetChatMessagesRequest struct {
 func (GetChatMessagesRequest) Kind() string { return "crpc_msg_GetChatMessages" }
 
 type GetChatMessagesResponse struct {
-	ChatID          string             `json:"chatId"`
-	ThreadTimestamp int64              `json:"threadTimestamp,omitempty"`
-	Messages        []Message          `json:"messages"`
+	ChatID          string                        `json:"chatId"`
+	ThreadTimestamp int64                         `json:"threadTimestamp,omitempty"`
+	Messages        []Message                     `json:"messages"`
 	TimestampRange  struct{ Start, End RangeEnd } `json:"timestampRange"`
-	Reactions       []MessageReactions `json:"reactions"`
-	ThreadSummaries []ThreadSummary    `json:"threadSummaries"`
-	ExtraAddresses  []Address          `json:"extraAddresses"`
+	Reactions       []MessageReactions            `json:"reactions"`
+	ThreadSummaries []ThreadSummary               `json:"threadSummaries"`
+	ExtraAddresses  []Address                     `json:"extraAddresses"`
 }
 
 // ReachedFirst reports whether the page holds the Chat's first message.

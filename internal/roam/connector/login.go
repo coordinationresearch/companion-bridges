@@ -37,10 +37,10 @@ const CouponField = "coupon"
 
 // Fixed sign-in refusals, which the program maps to its own codes.
 var (
-	ErrLoginTimedOut = bridgev2.RespError{ErrCode: "COM.ROAM.LOGIN_TIMED_OUT", Err: "Roam did not finish the sign-in in time", StatusCode: http.StatusGatewayTimeout}
-	ErrLoginRefused  = bridgev2.RespError{ErrCode: "COM.ROAM.LOGIN_REFUSED", Err: "Roam refused the sign-in", StatusCode: http.StatusUnauthorized}
+	ErrLoginTimedOut  = bridgev2.RespError{ErrCode: "COM.ROAM.LOGIN_TIMED_OUT", Err: "Roam did not finish the sign-in in time", StatusCode: http.StatusGatewayTimeout}
+	ErrLoginRefused   = bridgev2.RespError{ErrCode: "COM.ROAM.LOGIN_REFUSED", Err: "Roam refused the sign-in", StatusCode: http.StatusUnauthorized}
 	ErrLoginThrottled = bridgev2.RespError{ErrCode: "COM.ROAM.LOGIN_THROTTLED", Err: "Roam asked to wait before signing in again", StatusCode: http.StatusTooManyRequests}
-	ErrLoginNoTokens = bridgev2.RespError{ErrCode: "COM.ROAM.LOGIN_NO_TOKENS", Err: "Roam gave no account", StatusCode: http.StatusBadGateway}
+	ErrLoginNoTokens  = bridgev2.RespError{ErrCode: "COM.ROAM.LOGIN_NO_TOKENS", Err: "Roam gave no account", StatusCode: http.StatusBadGateway}
 )
 
 var (

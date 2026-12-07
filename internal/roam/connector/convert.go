@@ -220,4 +220,3 @@ func (c *RoamClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, i
 	}
 	return edit, nil
 }
-
