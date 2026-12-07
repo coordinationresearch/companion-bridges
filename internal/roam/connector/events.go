@@ -75,6 +75,14 @@ func (c *RoamClient) echoed(m roam.Message) {
 // (content "deleted").
 func (c *RoamClient) chatMessage(ctx context.Context, p roam.ChatMessagePush) {
 	m := p.Message
+	// A Chat the list leaves out, such as a confidential one, stays out. A
+	// Chat Roam could not say anything about makes no portal, and its
+	// message lands only in one that exists.
+	chat, err := c.chat(ctx, m.ChatID)
+	if err == nil && !listable(chat) {
+		return
+	}
+	create := err == nil
 	addrs := append([]roam.Address{p.SenderAddress}, p.ExtraAddresses...)
 	c.absorb(nil, nil, addrs)
 	c.mu.Lock()
@@ -101,7 +109,7 @@ func (c *RoamClient) chatMessage(ctx context.Context, p roam.ChatMessagePush) {
 			ConvertEditFunc: c.convertEdit,
 		})
 	default:
-		meta.Type, meta.CreatePortal = bridgev2.RemoteEventMessage, true
+		meta.Type, meta.CreatePortal = bridgev2.RemoteEventMessage, create
 		c.login.QueueRemoteEvent(&simplevent.Message[roam.Message]{
 			EventMeta: meta, Data: m, ID: MakeMessageID(m.MessageID), ConvertMessageFunc: c.convertMessage,
 		})

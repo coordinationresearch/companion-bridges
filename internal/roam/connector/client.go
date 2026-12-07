@@ -351,6 +351,9 @@ func (c *RoamClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (
 	if err != nil {
 		return nil, err
 	}
+	if !listable(chat) {
+		return nil, errorf("a Chat the bridge leaves out")
+	}
 	return c.chatInfo(chat), nil
 }
 

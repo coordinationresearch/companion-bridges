@@ -725,3 +725,29 @@ func TestRoamMailboxBacklog(t *testing.T) {
 		t.Errorf("the backlog's first page is missing")
 	}
 }
+
+// A confidential Chat, whose messages Roam does not keep, stays out when
+// a live message arrives in it, as it does from the Chat list.
+func TestRoamConfidentialLiveMessage(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	const secret = "00000000-0000-4000-8000-00000000c0f1"
+	fake.Handle("crpc_chat_GetChatsById", func(json.RawMessage) (any, error) {
+		return map[string]any{"chats": []any{map[string]any{"id": secret, "chatType": "confidential",
+			"sortedAddressIds": []string{roSelf, roFriend}, "clientAddressIds": []string{roSelf}}}}, nil
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	now := time.Now().UnixMicro()
+	fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": r.world.msg(secret, "m-s1", roFriend, "invented confidential", now), "senderAddress": friend})
+	fake.Notify(2, map[string]any{"kind": "srv_not_ChatMessage", "message": r.world.msg(roDM, "m-after", roFriend, "invented after", now+1), "senderAddress": friend})
+	r.waitFor("the DM's message after it", func() bool { return r.message(roDM, "m-after") != nil })
+	time.Sleep(100 * time.Millisecond)
+	if c := r.chats()[roChatID(secret)]; c != nil {
+		t.Errorf("the confidential Chat was made: %v", c)
+	}
+	if msgs := r.messages(secret); len(msgs) != 0 {
+		t.Errorf("the confidential Chat holds %d messages", len(msgs))
+	}
+}
