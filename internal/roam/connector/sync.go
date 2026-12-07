@@ -104,7 +104,7 @@ func (c *RoamClient) listPage(ctx context.Context, req roam.InboxRequest) (resp 
 
 // tries makes a call at the account's pace, up to listTries times: after
 // a throttle once it runs out, otherwise after a backoff. A closed socket
-// ends it at once.
+// ends it at once, and the last try's error returns with no wait.
 func (c *RoamClient) tries(ctx context.Context, call func() error) error {
 	var err error
 	for try := 0; try < listTries; try++ {
@@ -114,7 +114,7 @@ func (c *RoamClient) tries(ctx context.Context, call func() error) error {
 		if err = call(); err == nil {
 			return nil
 		}
-		if errors.Is(err, roam.ErrNotConnected) || errors.Is(err, roam.ErrClosed) {
+		if errors.Is(err, roam.ErrNotConnected) || errors.Is(err, roam.ErrClosed) || try == listTries-1 {
 			return err
 		}
 		wait := roam.Backoff(try)

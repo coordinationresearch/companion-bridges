@@ -1219,6 +1219,39 @@ func TestRoamInboxPageRetried(t *testing.T) {
 	r.waitFor("the group DM from the list's second page", func() bool { return r.chats()[roChatID(roGroupDM)] != nil })
 }
 
+// A page of the Chat list that fails every try gives up at once after the
+// last one: no backoff follows a try that is not made.
+func TestRoamLastTryDoesNotWait(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	var mu sync.Mutex
+	var lastFail, groups time.Time
+	fake.Handle("crpc_chat_ListInboxEntries", func(raw json.RawMessage) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case strings.Contains(string(raw), `"listMode":"chats"`) && strings.Contains(string(raw), "beforeTimestamp"):
+			lastFail = time.Now()
+			return nil, errors.New("internal")
+		case strings.Contains(string(raw), `"listMode":"groups"`) && groups.IsZero():
+			groups = time.Now()
+		}
+		return r.world.inbox(raw)
+	})
+	r.signIn()
+	r.waitFor("the next list", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return !groups.IsZero()
+	})
+	mu.Lock()
+	gap := groups.Sub(lastFail)
+	mu.Unlock()
+	if gap > 500*time.Millisecond {
+		t.Errorf("the next list came %v after the last try failed", gap)
+	}
+}
+
 // A full read of the Chat list that a new mailbox asks for and that fails
 // partway is read whole again at the next connect, though the mailbox is
 // the same by then.
