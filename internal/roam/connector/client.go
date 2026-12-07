@@ -58,6 +58,21 @@ type RoamClient struct {
 	// is those whose work has run, which is saved.
 	mailbox *mailbox
 	handled *mailbox
+
+	// replay holds back the mailbox's live pushes until this socket's
+	// mailbox read is done (caughtUp), so they apply after the older
+	// pushes the read brings and in sequence with them.
+	replay   sync.Mutex
+	caughtUp bool
+	held     []heldPush
+}
+
+// heldPush is a live mailbox push that came before the socket's mailbox
+// read was done.
+type heldPush struct {
+	mailboxID string
+	seq       int64
+	payload   json.RawMessage
 }
 
 var (
@@ -251,6 +266,11 @@ func (c *RoamClient) Disconnected(err error) {
 		c.connStop = nil
 	}
 	c.mu.Unlock()
+	// The next socket reads the mailbox again, which brings back what was
+	// held: none of it was counted as received.
+	c.replay.Lock()
+	c.caughtUp, c.held = false, nil
+	c.replay.Unlock()
 	if roam.Fatal(err) {
 		return
 	}

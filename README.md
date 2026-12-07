@@ -1043,7 +1043,8 @@ A socket Roam closes with code 4002 means Roam updated its protocol: the
 account stops with `stopped_by_network` and makes no retry, as do 1008
 (blocked) and a refused upgrade. Code 4003 (throttled) reads as
 `temporarily_banned`. Throttle frames hold back that kind of call until they
-run out.
+run out. Each socket reads the mailbox when it opens, and a push that comes
+live before that read is done waits for it, so pushes apply in mailbox order.
 
 - account: `roam:<email>`, the email in lower case, such as
   `roam:owner@example.invalid`. Two emails are two accounts.

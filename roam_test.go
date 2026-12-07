@@ -1760,3 +1760,60 @@ func TestRoamOwnNameChange(t *testing.T) {
 	}})
 	r.waitFor("the new name", func() bool { return name() == "Invented Renamed" })
 }
+
+// Pushes that come live while a reconnect still reads the mailbox wait
+// for it, so they apply in sequence after the pushes the read brings: a
+// removal and an edit that overtake their messages are not lost.
+func TestRoamLivePushesWaitForTheMailboxRead(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	ts := time.Now().UnixMicro()
+	push := func(m map[string]any) map[string]any {
+		return map[string]any{"kind": "srv_not_ChatMessage", "message": m, "senderAddress": friend}
+	}
+	doomed := r.world.msg(roDM, "m-doomed", roFriend, "invented doomed", ts)
+	first := r.world.msg(roDM, "m-edited", roFriend, "invented first", ts+1)
+	removed := r.world.msg(roDM, "m-doomed", roFriend, "", ts)
+	removed["content"] = map[string]any{"contentType": "deleted"}
+	removed["version"] = 2
+	second := r.world.msg(roDM, "m-edited", roFriend, "invented second", ts+1)
+	second["version"] = 2
+	entry := func(seq int64, m map[string]any) map[string]any {
+		return map[string]any{"pushId": fmt.Sprintf("push-%d", seq), "sequence": seq, "payload": push(m)}
+	}
+	var mu sync.Mutex
+	replayed := false
+	fake.Handle("crpc_push_CheckMailbox", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			AfterSequence *int64 `json:"afterSequence"`
+		}
+		json.Unmarshal(raw, &req)
+		out := map[string]any{"mailboxId": "mailbox-1", "addressIds": []string{roSelf}, "highestDelivered": 0,
+			"entries": []any{}, "remainingEntries": "none"}
+		mu.Lock()
+		replay := req.AfterSequence != nil && *req.AfterSequence == 0 && !replayed
+		replayed = replayed || replay
+		mu.Unlock()
+		if replay {
+			// The removal and the edit come live before the read answers.
+			fake.Notify(3, push(removed))
+			fake.Notify(4, push(second))
+			time.Sleep(100 * time.Millisecond)
+			out["entries"] = []any{entry(1, doomed), entry(2, first), entry(3, removed), entry(4, second)}
+		}
+		return out, nil
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake.CloseAll(1001)
+	r.waitFor("the replayed messages", func() bool { return r.message(roDM, "m-edited") != nil })
+	fake.Notify(5, push(r.world.msg(roDM, "m-next", roFriend, "invented next", ts+10)))
+	r.waitFor("the message after them", func() bool { return r.message(roDM, "m-next") != nil })
+	if m := r.message(roDM, "m-doomed"); m != nil && m["gone"] != true {
+		t.Errorf("a message removed while the mailbox was read: %v", m)
+	}
+	if got := r.message(roDM, "m-edited")["text"]; got != "invented second" {
+		t.Errorf("a message edited while the mailbox was read reads %q", got)
+	}
+}

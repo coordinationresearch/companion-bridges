@@ -25,6 +25,14 @@ func (c *RoamClient) Push(kind string, payload json.RawMessage) {
 			c.handle("", 0, p.Payload)
 			return
 		}
+		c.replay.Lock()
+		defer c.replay.Unlock()
+		if !c.caughtUp {
+			// The mailbox read under way may still bring older pushes,
+			// such as the message this one edits or removes.
+			c.held = append(c.held, heldPush{p.Sequence.MailboxID, p.Sequence.Sequence, p.Payload})
+			return
+		}
 		if !c.mailbox.deliver(p.Sequence.MailboxID, p.Sequence.Sequence) {
 			return
 		}

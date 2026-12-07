@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 	"time"
 
 	"maunium.net/go/mautrix/bridgev2"
@@ -279,6 +280,7 @@ const maxMailboxPages = 100
 // until nothing remains. It reports whether the mailbox is new, after
 // which the whole Chat list is read again, as Roam's app does.
 func (c *RoamClient) readMailbox(ctx context.Context) bool {
+	defer c.release()
 	id, highest := c.mailbox.state()
 	req := roam.CheckMailboxRequest{ResetMailbox: id == ""}
 	if !req.ResetMailbox {
@@ -338,6 +340,22 @@ func (c *RoamClient) readMailbox(ctx context.Context) bool {
 		})
 	}
 	return fresh
+}
+
+// release hands on the live pushes held while the mailbox was read, in
+// sequence, past those the read already brought, and lets the next ones
+// through as they come.
+func (c *RoamClient) release() {
+	c.replay.Lock()
+	defer c.replay.Unlock()
+	held := c.held
+	c.held, c.caughtUp = nil, true
+	sort.SliceStable(held, func(i, j int) bool { return held[i].seq < held[j].seq })
+	for _, h := range held {
+		if c.mailbox.deliver(h.mailboxID, h.seq) {
+			c.handle(h.mailboxID, h.seq, h.payload)
+		}
+	}
 }
 
 // saveMailbox saves how far the handled pushes reach. It runs on the
