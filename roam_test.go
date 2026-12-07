@@ -832,6 +832,60 @@ func TestRoamMailboxPlaceFollowsHandling(t *testing.T) {
 	}
 }
 
+// A new mailbox's first read can hold pushes at or below the sequence it
+// says was delivered. Its place is saved past them only once they were
+// handled: a quit while the first is being handled leaves the place before
+// it.
+func TestRoamFreshMailboxPlaceFollowsHandling(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	const other = "00000000-0000-4000-8000-00000000c0a1"
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	asked := make(chan struct{}, 1)
+	fake.Handle("crpc_chat_GetChatsById", func(raw json.RawMessage) (any, error) {
+		if strings.Contains(string(raw), other) {
+			asked <- struct{}{}
+			<-hold
+		}
+		return map[string]any{"chats": []any{}}, nil
+	})
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	now := time.Now().UnixMicro()
+	fake.Handle("crpc_push_CheckMailbox", func(raw json.RawMessage) (any, error) {
+		out := map[string]any{"mailboxId": "mailbox-1", "addressIds": []string{roSelf}, "highestDelivered": 2,
+			"entries": []any{}, "remainingEntries": "none"}
+		if strings.Contains(string(raw), `"resetMailbox":true`) {
+			out["entries"] = []any{
+				map[string]any{"pushId": "push-1", "sequence": 1, "payload": map[string]any{
+					"kind": "srv_not_ChatMessage", "message": r.world.msg(other, "m-o1", roFriend, "invented held", now), "senderAddress": friend}},
+				map[string]any{"pushId": "push-2", "sequence": 2, "payload": map[string]any{
+					"kind": "srv_not_ChatMessage", "message": r.world.msg(roDM, "m-o2", roFriend, "invented after", now+1), "senderAddress": friend}},
+			}
+		}
+		return out, nil
+	})
+	r.signIn()
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the mailbox's first push was never handled")
+	}
+	time.Sleep(100 * time.Millisecond)
+	n := len(fake.Of("crpc_push_CheckMailbox"))
+	r.restart()
+	var req struct {
+		AfterSequence *int64 `json:"afterSequence"`
+	}
+	json.Unmarshal(fake.WaitKind("crpc_push_CheckMailbox", n+1, 10*time.Second), &req)
+	if req.AfterSequence == nil {
+		t.Fatal("the next start read the mailbox from no place")
+	}
+	if *req.AfterSequence != 0 {
+		t.Errorf("the next start read the mailbox after %d, want after 0", *req.AfterSequence)
+	}
+}
+
 // When Roam signs the account out everywhere, the socket closes and stays
 // closed, the account reads as signed out by the Network, and a send
 // reaches nothing.

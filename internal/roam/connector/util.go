@@ -178,6 +178,25 @@ func (m *mailbox) reset(id string, highest int64) {
 	m.id, m.highest, m.seen = id, highest, nil
 }
 
+// raise moves the mailbox past through, as delivered, when it is at id.
+func (m *mailbox) raise(id string, through int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id != m.id || through <= m.highest {
+		return
+	}
+	m.highest = through
+	for s := range m.seen {
+		if s <= through {
+			delete(m.seen, s)
+		}
+	}
+	for m.seen[m.highest+1] {
+		delete(m.seen, m.highest+1)
+		m.highest++
+	}
+}
+
 func (m *mailbox) state() (string, int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

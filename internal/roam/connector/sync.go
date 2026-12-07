@@ -277,7 +277,12 @@ func (c *RoamClient) readMailbox(ctx context.Context) bool {
 		req.AfterSequence = &highest
 		req.NackSequences = c.mailbox.gaps()
 	}
-	fresh := false
+	fresh, complete := false, false
+	// A new mailbox's handled place starts before the first push this read
+	// holds at or below the sequence Roam says was delivered, and moves to
+	// that sequence only once every push the read holds was handled.
+	var newID string
+	var delivered, base int64
 	for page := 0; page < maxMailboxPages; page++ {
 		resp, err := c.api().CheckMailbox(ctx, req)
 		if err != nil {
@@ -291,7 +296,13 @@ func (c *RoamClient) readMailbox(ctx context.Context) bool {
 			fresh = resp.MailboxID != id
 			if fresh {
 				c.mailbox.reset(resp.MailboxID, resp.HighestDelivered)
-				mailboxID, from := resp.MailboxID, resp.HighestDelivered
+				newID, delivered, base = resp.MailboxID, resp.HighestDelivered, resp.HighestDelivered
+				for _, e := range resp.Entries {
+					if e.Sequence > 0 && e.Sequence <= base {
+						base = e.Sequence - 1
+					}
+				}
+				mailboxID, from := newID, base
 				c.queue.add(func(ctx context.Context) {
 					c.handled.reset(mailboxID, from)
 					c.saveMailbox(ctx)
@@ -310,9 +321,16 @@ func (c *RoamClient) readMailbox(ctx context.Context) bool {
 			c.handledThrough(resp.MailboxID, e.Sequence)
 		}
 		if last == 0 || resp.RemainingEntries == "" || resp.RemainingEntries == "none" {
+			complete = true
 			break
 		}
 		req = roam.CheckMailboxRequest{AfterSequence: &last}
+	}
+	if fresh && complete && base < delivered {
+		c.queue.add(func(ctx context.Context) {
+			c.handled.raise(newID, delivered)
+			c.saveMailbox(ctx)
+		})
 	}
 	return fresh
 }
