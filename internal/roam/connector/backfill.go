@@ -57,9 +57,11 @@ func (c *RoamClient) FetchMessages(ctx context.Context, p bridgev2.FetchMessages
 	if err != nil {
 		return nil, err
 	}
-	msgs := keep(resp.Messages, func(ts int64) bool { return anchor == 0 || ts < anchor })
+	// The cursor moves by the page as Roam gave it, removals included: a
+	// page of nothing but removals still has history before it.
+	msgs := inRange(resp.Messages, func(ts int64) bool { return anchor == 0 || ts < anchor })
 	out := &bridgev2.FetchMessagesResponse{Forward: false}
-	out.Messages = c.backfillMessages(ctx, p, resp, msgs)
+	out.Messages = c.backfillMessages(ctx, p, resp, live(msgs))
 	if len(msgs) > 0 {
 		out.Cursor = networkid.PaginationCursor(strconv.FormatInt(msgs[0].Timestamp, 10))
 		out.HasMore = !resp.ReachedFirst()
@@ -74,8 +76,8 @@ func (c *RoamClient) fetchForward(ctx context.Context, p bridgev2.FetchMessagesP
 		if err != nil {
 			return nil, err
 		}
-		msgs := keep(resp.Messages, func(int64) bool { return true })
-		out.Messages = c.backfillMessages(ctx, p, resp, msgs)
+		msgs := inRange(resp.Messages, func(int64) bool { return true })
+		out.Messages = c.backfillMessages(ctx, p, resp, live(msgs))
 		out.HasMore = len(msgs) > 0 && !resp.ReachedFirst()
 		c.readState(p, out)
 		return out, nil
@@ -91,8 +93,8 @@ func (c *RoamClient) fetchForward(ctx context.Context, p bridgev2.FetchMessagesP
 			}
 			return nil, err
 		}
-		msgs := keep(resp.Messages, func(ts int64) bool { return ts > from })
-		out.Messages = append(out.Messages, c.backfillMessages(ctx, p, resp, msgs)...)
+		msgs := inRange(resp.Messages, func(ts int64) bool { return ts > from })
+		out.Messages = append(out.Messages, c.backfillMessages(ctx, p, resp, live(msgs))...)
 		if len(msgs) == 0 || resp.TimestampRange.End.Edge == "last" {
 			break
 		}
@@ -132,17 +134,28 @@ func (c *RoamClient) page(ctx context.Context, req roam.GetChatMessagesRequest) 
 	return resp, nil
 }
 
-// keep sorts a page oldest first and keeps the messages within the range,
-// without removals.
-func keep(msgs []roam.Message, in func(ts int64) bool) []roam.Message {
+// inRange sorts a page oldest first and keeps the messages within the
+// range, removals among them, which paging goes by.
+func inRange(msgs []roam.Message, in func(ts int64) bool) []roam.Message {
 	out := make([]roam.Message, 0, len(msgs))
 	for _, m := range msgs {
-		if m.Timestamp == 0 || m.Content.ContentType == roam.ContentDeleted || !in(m.Timestamp) {
+		if m.Timestamp == 0 || !in(m.Timestamp) {
 			continue
 		}
 		out = append(out, m)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Timestamp < out[j].Timestamp })
+	return out
+}
+
+// live leaves out removed messages, which bridgev2 is never handed.
+func live(msgs []roam.Message) []roam.Message {
+	out := make([]roam.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Content.ContentType != roam.ContentDeleted {
+			out = append(out, m)
+		}
+	}
 	return out
 }
 

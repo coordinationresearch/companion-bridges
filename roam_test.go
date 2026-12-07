@@ -901,3 +901,64 @@ func TestRoamInboxPageRetried(t *testing.T) {
 	r.signIn()
 	r.waitFor("the group DM from the list's second page", func() bool { return r.chats()[roChatID(roGroupDM)] != nil })
 }
+
+// A page of history that holds only removed messages still moves the
+// cursor back: the messages before it come in too.
+func TestRoamHistoryPastRemovedMessages(t *testing.T) {
+	r := newRoRun(t)
+	w := r.world
+	hour := int64(time.Hour / time.Microsecond)
+	gone := func(id string, ts int64) map[string]any {
+		m := w.msg(roDM, id, roFriend, "", ts)
+		m["content"] = map[string]any{"contentType": "deleted"}
+		return m
+	}
+	all := []map[string]any{
+		w.msg(roDM, "o-1", roFriend, "invented old one", w.now-9*hour),
+		w.msg(roDM, "o-2", roFriend, "invented old two", w.now-8*hour),
+		gone("d-1", w.now-7*hour),
+		gone("d-2", w.now-6*hour),
+	}
+	w.mu.Lock()
+	w.history[roDM] = append(all, w.history[roDM]...)
+	w.mu.Unlock()
+	// Pages of two, newest first.
+	w.fake.Handle("crpc_msg_GetChatMessages", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			ChatID    string `json:"chatId"`
+			Timestamp int64  `json:"timestamp"`
+			Direction string `json:"direction"`
+		}
+		json.Unmarshal(raw, &req)
+		w.mu.Lock()
+		hist := append([]map[string]any(nil), w.history[req.ChatID]...)
+		w.mu.Unlock()
+		end := len(hist)
+		if req.Direction != "onOrAfter" && req.Timestamp != 0 {
+			end = 0
+			for end < len(hist) && hist[end]["timestamp"].(int64) < req.Timestamp {
+				end++
+			}
+		}
+		var page []map[string]any
+		var start any = "first"
+		if req.Direction == "onOrAfter" {
+			page = []map[string]any{}
+		} else {
+			from := max(end-2, 0)
+			page = hist[from:end]
+			if from > 0 {
+				start = hist[from]["timestamp"]
+			}
+		}
+		return map[string]any{"chatId": req.ChatID, "messages": page, "reactions": []any{},
+			"timestampRange": map[string]any{"start": start, "end": "last"}}, nil
+	})
+	r.signIn()
+	r.waitFor("the DM's newest page", func() bool { return len(r.messages(roDM)) >= 2 })
+	r.waitFor("the messages before the removed ones", func() bool {
+		r.call("messages.page", map[string]any{"chat": roChatID(roDM), "limit": 50, "older": true})
+		_, code := r.call("messages.get", map[string]any{"chat": roChatID(roDM), "id": "o-1"})
+		return code == ""
+	})
+}
