@@ -214,7 +214,7 @@ func (c *RoamClient) mentions(ctx context.Context, m roam.Message) *event.Mentio
 	return out
 }
 
-// convertEdit replaces the text of an edited message.
+// convertEdit applies an edited message to the parts stored for it.
 func (c *RoamClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, m roam.Message) (*bridgev2.ConvertedEdit, error) {
 	if len(existing) == 0 {
 		return nil, bridgev2.ErrIgnoringRemoteEvent
@@ -230,21 +230,37 @@ func (c *RoamClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, i
 	if err != nil || len(conv.Parts) == 0 {
 		return nil, bridgev2.ErrIgnoringRemoteEvent
 	}
+	// A part in both is changed, a new one, such as a caption added to a
+	// file, is added, and one the edit dropped is removed.
 	edit := &bridgev2.ConvertedEdit{}
+	have := make(map[networkid.PartID]*database.Message, len(existing))
 	for _, part := range existing {
-		for _, np := range conv.Parts {
-			if np.ID != part.PartID {
-				continue
+		have[part.PartID] = part
+	}
+	kept := make(map[networkid.PartID]bool, len(conv.Parts))
+	for _, np := range conv.Parts {
+		kept[np.ID] = true
+		part, ok := have[np.ID]
+		if !ok {
+			if edit.AddedParts == nil {
+				edit.AddedParts = &bridgev2.ConvertedMessage{ThreadRoot: conv.ThreadRoot}
 			}
-			if meta, ok := part.Metadata.(*MessageMetadata); ok {
-				meta.Version = m.Version
-			}
-			edit.ModifiedParts = append(edit.ModifiedParts, &bridgev2.ConvertedEditPart{
-				Part: part, Type: np.Type, Content: np.Content, NewMentions: np.Content.Mentions,
-			})
+			edit.AddedParts.Parts = append(edit.AddedParts.Parts, np)
+			continue
+		}
+		if meta, ok := part.Metadata.(*MessageMetadata); ok {
+			meta.Version = m.Version
+		}
+		edit.ModifiedParts = append(edit.ModifiedParts, &bridgev2.ConvertedEditPart{
+			Part: part, Type: np.Type, Content: np.Content, NewMentions: np.Content.Mentions,
+		})
+	}
+	for _, part := range existing {
+		if !kept[part.PartID] {
+			edit.DeletedParts = append(edit.DeletedParts, part)
 		}
 	}
-	if len(edit.ModifiedParts) == 0 {
+	if len(edit.ModifiedParts) == 0 && edit.AddedParts == nil && len(edit.DeletedParts) == 0 {
 		return nil, bridgev2.ErrIgnoringRemoteEvent
 	}
 	return edit, nil

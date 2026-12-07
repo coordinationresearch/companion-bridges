@@ -1148,3 +1148,35 @@ func TestRoamStaleEditIgnored(t *testing.T) {
 		t.Errorf("after a late older edit the text is %q", got)
 	}
 }
+
+// An edit that adds a caption to a file adds the text, and one that takes
+// the caption away removes it.
+func TestRoamEditAddsAndRemovesText(t *testing.T) {
+	r := newRoRun(t)
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake := r.world.fake
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	ts := time.Now().UnixMicro()
+	version := func(seq int64, text string, v int) {
+		m := r.world.msg(roDM, "m-f", roFriend, text, ts)
+		m["version"] = v
+		m["content"].(map[string]any)["items"] = []any{map[string]any{"contentType": "item", "itemId": "item-1", "itemType": "asset"}}
+		fake.Notify(seq, map[string]any{"kind": "srv_not_ChatMessage", "message": m, "senderAddress": friend})
+	}
+	text := func() (string, bool) {
+		for _, m := range r.messages(roDM) {
+			if m["id"] == "m-f" && (m["part"] == nil || m["part"] == "") {
+				g, _ := m["gone"].(bool)
+				return m["text"].(string), !g
+			}
+		}
+		return "", false
+	}
+	version(1, "", 1)
+	r.waitFor("the file", func() bool { return r.message(roDM, "m-f") != nil })
+	version(2, "invented caption", 2)
+	r.waitFor("the added caption", func() bool { got, ok := text(); return ok && got == "invented caption" })
+	version(3, "", 3)
+	r.waitFor("the caption's removal", func() bool { _, ok := text(); return !ok })
+}
