@@ -55,7 +55,7 @@ func (c *RoamClient) convertMessage(ctx context.Context, portal *bridgev2.Portal
 		if body != "" || len(m.Content.Items) == 0 {
 			out.Parts = append(out.Parts, &bridgev2.ConvertedMessagePart{
 				Type: event.EventMessage, DBMetadata: meta(),
-				Content: &event.MessageEventContent{MsgType: event.MsgText, Body: body, Mentions: mentions},
+				Content: &event.MessageEventContent{MsgType: event.MsgText, Body: body},
 			})
 		}
 		for _, it := range m.Content.Items {
@@ -79,6 +79,12 @@ func (c *RoamClient) convertMessage(ctx context.Context, portal *bridgev2.Portal
 			Type: unsupportedType, DBMetadata: meta(),
 			Content: &event.MessageEventContent{MsgType: event.MsgNotice},
 		})
+	}
+	// Every part says whom the message mentions: the program keeps one
+	// mark per message, and an edit sets it from each part it changes, so
+	// a file's part must not clear what its caption says.
+	for _, part := range out.Parts {
+		part.Content.Mentions = mentions
 	}
 	c.remember(m.ChatID, m.Timestamp, MakeMessageID(m.MessageID))
 	return out, nil

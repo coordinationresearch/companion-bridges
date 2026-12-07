@@ -1819,3 +1819,44 @@ func TestRoamLivePushesWaitForTheMailboxRead(t *testing.T) {
 		t.Errorf("a message edited while the mailbox was read reads %q", got)
 	}
 }
+
+// An edit that adds a mention of the account to a file's caption marks the
+// message as mentioning the account, and one that takes it away clears it:
+// the file's own part does not undo the caption's.
+func TestRoamCaptionEditMentions(t *testing.T) {
+	r := newRoRun(t)
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake := r.world.fake
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	ts := time.Now().UnixMicro()
+	version := func(seq int64, text string, v int, mention bool) {
+		m := r.world.msg(roDM, "m-f", roFriend, text, ts)
+		m["version"] = v
+		m["content"].(map[string]any)["items"] = []any{map[string]any{"contentType": "item", "itemId": "item-1", "itemType": "asset"}}
+		if mention {
+			m["mentionedAddressIds"] = []string{roSelf}
+		}
+		fake.Notify(seq, map[string]any{"kind": "srv_not_ChatMessage", "message": m, "senderAddress": friend})
+	}
+	caption := func() map[string]any {
+		for _, m := range r.messages(roDM) {
+			if m["id"] == "m-f" && (m["part"] == nil || m["part"] == "") {
+				return m
+			}
+		}
+		return nil
+	}
+	version(1, "invented caption", 1, false)
+	r.waitFor("the file", func() bool { return caption() != nil })
+	version(2, "invented caption <!<@owner@@example.invalid|||Invented Owner>!>", 2, true)
+	r.waitFor("the edited caption", func() bool { m := caption(); return m != nil && m["text"] == "invented caption @Invented Owner" })
+	if m := caption(); m["mentions_me"] != true {
+		t.Errorf("a caption edited to mention the account: %v", m)
+	}
+	version(3, "invented caption", 3, false)
+	r.waitFor("the caption edited back", func() bool { m := caption(); return m != nil && m["text"] == "invented caption" })
+	if m := caption(); m["mentions_me"] == true {
+		t.Errorf("a caption edited to mention no one: %v", m)
+	}
+}

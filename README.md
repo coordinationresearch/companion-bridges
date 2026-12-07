@@ -622,8 +622,10 @@ a sender and a time and no text, so the Chat shows that something arrived.
 On Slack a message from someone else carries `mentions_me: true` when it tags
 the account's user, a user group the account is in, or `@here`, `@channel` or
 `@everyone`. It is set when the message is stored and kept on every part of
-it, and an edit that adds or removes a mention sets or clears it. On every
-other Network it is absent.
+it, and an edit that adds or removes a mention sets or clears it. On Roam it
+works the same way for a mention of the account's address, `@all`, or the
+channel's own group, a mention in a file's caption included. On every other
+Network it is absent.
 
 ### Writes
 
