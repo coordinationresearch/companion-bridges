@@ -313,10 +313,14 @@ func (c *RoamClient) ownAddress(chatID string) (roam.Address, bool) {
 	return roam.Address{}, false
 }
 
-func (c *RoamClient) IsLoggedIn() bool {
+func (c *RoamClient) IsLoggedIn() bool { return c.token() != "" }
+
+// token is the account's token, read under the lock Roam's sign-out
+// clears it under.
+func (c *RoamClient) token() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.meta.Token != ""
+	return c.meta.Token
 }
 
 // LogoutRemote closes the socket. Roam has no call that ends one client's

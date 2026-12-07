@@ -1007,6 +1007,50 @@ func TestRoamLogoutAllEmails(t *testing.T) {
 	}
 }
 
+// A file read while Roam signs the account out reads the token the
+// sign-out clears under the same lock. Run with -race, which catches the
+// token read bare as the sign-out clears it.
+func TestRoamDownloadDuringSignOut(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	fake.Asset("asset-v", []byte("invented voice"))
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	voice := r.world.msg(roDM, "m-v", roFriend, "", time.Now().UnixMicro())
+	voice["content"] = map[string]any{"contentType": "voice", "assetId": "asset-v", "duration": 3}
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": voice, "senderAddress": friend})
+	r.waitFor("the voice message", func() bool { return r.message(roDM, "m-v") != nil })
+	r.ok("file.get", map[string]any{"chat": roChatID(roDM), "id": "m-v"})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				r.call("file.get", map[string]any{"chat": roChatID(roDM), "id": "m-v"})
+			}
+		}()
+	}
+	fake.Push(map[string]any{"kind": "srv_auth_LogoutAllEmails"})
+	r.waitFor("the account's state", func() bool {
+		for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+			if a.(map[string]any)["state"] == core.StateSignedOutByNetwork {
+				return true
+			}
+		}
+		return false
+	})
+	close(stop)
+	wg.Wait()
+}
+
 // A thread under a message that comes in with history comes in with it:
 // bridgev2 asks for the thread before it has stored the first message.
 func TestRoamThreadInHistory(t *testing.T) {

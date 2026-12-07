@@ -178,6 +178,7 @@ func (rc *RoamConnector) Download(ctx context.Context, mediaID networkid.MediaID
 	if !ok {
 		return nil, mautrix.MNotFound.WithMessage("The sign-in is not connected")
 	}
+	// Roam's sign-out clears the token under the client's lock.
 	var target, token string
 	switch ref.Kind {
 	case mediaItem:
@@ -188,13 +189,13 @@ func (rc *RoamConnector) Download(ctx context.Context, mediaID networkid.MediaID
 		if len(items) == 0 || items[0].Data.AssetID == "" {
 			return nil, mautrix.MNotFound.WithMessage("Roam has no such file")
 		}
-		target, token = roam.AssetURL(rc.Config.WebURL, items[0].Data.AssetID, items[0].Name), c.meta.Token
+		target, token = roam.AssetURL(rc.Config.WebURL, items[0].Data.AssetID, items[0].Name), c.token()
 	case mediaAsset:
-		target, token = roam.AssetURL(rc.Config.WebURL, ref.ID, ref.Name), c.meta.Token
+		target, token = roam.AssetURL(rc.Config.WebURL, ref.ID, ref.Name), c.token()
 	case mediaAvatar:
 		target = ref.URL
 		if rc.sameHost(target) {
-			token = c.meta.Token
+			token = c.token()
 		}
 	default:
 		return nil, mautrix.MNotFound.WithMessage("Unknown media")
