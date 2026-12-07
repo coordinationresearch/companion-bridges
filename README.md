@@ -100,7 +100,8 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
 - Signs in to Roam through the window on Roam's own sign-in page. It brings
   in every DM, group DM, channel and meeting Chat, with history (decision 51
   of 2026-12-07; see Roam below). It sends, replies, reacts, sends files and
-  marks read in any Chat Roam sent, and starts none. Edits and deletes are
+  marks read in any Chat Roam sent, and starts none; each of those passed a
+  live check on the Owner's account on 2026-12-07. Edits and deletes are
   off.
 - On LinkedIn and X, sends, replies, reacts, sends files and marks read in
   any Chat the Network sent that isn't a message request, and edits and

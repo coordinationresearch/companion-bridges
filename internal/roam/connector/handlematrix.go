@@ -72,7 +72,17 @@ func (c *RoamClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 		if msg.Content.FileName != "" && msg.Content.Body != msg.Content.FileName {
 			content.Text = msg.Content.Body
 		}
-		content.Items = []roam.ItemRef{{ContentType: roam.ContentItem, ItemID: item.ID, ItemType: item.ItemType}}
+		// Roam's app names an asset item in a message by its legacy kind, or
+		// "blob" (its renderer's item-to-content step); a message naming it
+		// "asset" is refused as invalidMessage (live, 2026-12-07).
+		ref := item.ItemType
+		if ref == "asset" || ref == "" {
+			ref = item.Data.LegacyItemType
+			if ref == "" {
+				ref = "blob"
+			}
+		}
+		content.Items = []roam.ItemRef{{ContentType: roam.ContentItem, ItemID: item.ID, ItemType: ref}}
 	}
 	now := time.Now()
 	out := roam.Message{

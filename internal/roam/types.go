@@ -94,6 +94,19 @@ type ItemRef struct {
 	Dimensions  *Dimensions `json:"dimensions,omitempty"`
 }
 
+// MarshalJSON writes a text content's text even when it is empty, as a file
+// with no caption has: Roam's text content requires the field.
+func (c Content) MarshalJSON() ([]byte, error) {
+	type plain Content
+	if c.ContentType != ContentText {
+		return json.Marshal(plain(c))
+	}
+	return json.Marshal(struct {
+		plain
+		Text string `json:"text"`
+	}{plain(c), c.Text})
+}
+
 type Dimensions struct {
 	Width  float64 `json:"width"`
 	Height float64 `json:"height"`

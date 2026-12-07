@@ -627,6 +627,14 @@ func TestRoamWrites(t *testing.T) {
 	if len(items) != 1 || items[0].(map[string]any)["itemId"] != it["id"] {
 		t.Errorf("file message %v", fileMsg)
 	}
+	// Roam refuses an asset item named "asset" in a message, and a text
+	// content with no text field (live, 2026-12-07).
+	if items[0].(map[string]any)["itemType"] != "blob" {
+		t.Errorf("file message item type %v, want blob", items[0])
+	}
+	if text, ok := fileMsg["content"].(map[string]any)["text"]; !ok || text != "" {
+		t.Errorf("file message text %v (present %v), want an empty string", text, ok)
+	}
 }
 
 // Close code 4002 stops the account with no reconnect, and says Roam
