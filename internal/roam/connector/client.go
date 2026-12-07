@@ -229,6 +229,9 @@ func (c *RoamClient) Disconnected(err error) {
 }
 
 func (c *RoamClient) saveJWTs() {
+	if c.rc == nil {
+		return
+	}
 	opts := c.rc.Options()
 	if opts.ClientDataJWT == c.meta.ClientDataJWT && opts.SessionJWT == c.meta.SessionJWT {
 		return

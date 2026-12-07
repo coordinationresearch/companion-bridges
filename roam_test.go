@@ -442,8 +442,8 @@ func TestRoamSignInListsChatsAndHistory(t *testing.T) {
 	}
 }
 
-// Live pushes: a new message, its edit (a higher version), and a removal
-// (content "deleted"), in mailbox order.
+// Live pushes: a new message that mentions the account, its edit (a
+// higher version), and a removal (content "deleted"), in mailbox order.
 func TestRoamLivePushes(t *testing.T) {
 	r := newRoRun(t)
 	r.signIn()
@@ -451,9 +451,13 @@ func TestRoamLivePushes(t *testing.T) {
 	fake := r.world.fake
 	ts := time.Now().UnixMicro()
 	m4 := r.world.msg(roDM, "m-4", roFriend, "invented live", ts)
+	m4["mentionedAddressIds"] = []string{roSelf}
 	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
 	fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": m4, "senderAddress": friend, "listModes": []string{"chats"}})
 	r.waitFor("the live message", func() bool { m := r.message(roDM, "m-4"); return m != nil && m["text"] == "invented live" })
+	if m := r.message(roDM, "m-4"); m["mentions_me"] != true {
+		t.Errorf("a message mentioning the account: %v", m)
+	}
 	edited := r.world.msg(roDM, "m-4", roFriend, "invented edited", ts)
 	edited["version"] = 2
 	fake.Notify(2, map[string]any{"kind": "srv_not_ChatMessage", "message": edited, "senderAddress": friend, "listModes": []string{"chats"}})
