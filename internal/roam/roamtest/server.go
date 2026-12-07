@@ -29,7 +29,8 @@ type Handler func(req json.RawMessage) (any, error)
 // stream stays open until the client cancels it or the socket closes.
 type StreamHandler func(id string, req json.RawMessage, send func(update any))
 
-// Seen is one request the fake received.
+// Seen is one request the fake received. A cancel is "cancel rpc" or
+// "cancel streamingRpc", its Body the request ID as a JSON string.
 type Seen struct {
 	Kind string
 	Body json.RawMessage
@@ -303,6 +304,18 @@ func (s *Server) frame(ws *websocket.Conn, raw []byte) {
 	case "rpc", "streamingRpc":
 		var p inner
 		json.Unmarshal(f.Payload, &p)
+		if p.Kind == "cancel" {
+			var c struct {
+				RequestID string `json:"requestId"`
+			}
+			json.Unmarshal(f.Payload, &c)
+			b, _ := json.Marshal(c.RequestID)
+			s.mu.Lock()
+			s.seen = append(s.seen, Seen{Kind: "cancel " + f.Kind, Body: b})
+			s.mu.Unlock()
+			s.note()
+			return
+		}
 		if p.Kind != "request" {
 			return
 		}

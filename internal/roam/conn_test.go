@@ -447,3 +447,45 @@ func TestUploadStaysOnTheUploadHost(t *testing.T) {
 		t.Errorf("the other host received %d requests", len(away))
 	}
 }
+
+// A stream whose reader falls too far behind ends, and Roam is told to
+// stop sending it.
+func TestOverflowedStreamIsCancelled(t *testing.T) {
+	fake := roamtest.New(t)
+	ids := make(chan string, 1)
+	fake.HandleStream("crpc_msg_GetChatMessagesAndSubscribe", func(id string, req json.RawMessage, send func(any)) {
+		ids <- id
+		for i := 0; i < 400; i++ {
+			send(map[string]any{"kind": "cresp_msg_GetChatMessagesAndSubscribe", "update": map[string]any{"kind": "TypingIndicatorUpdate"}})
+		}
+	})
+	conn, _, err := roam.Dial(context.Background(), options(fake, fixtureToken), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	s, err := roam.API{RPC: conn}.Subscribe(context.Background(), "chat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := <-ids
+	want, _ := json.Marshal(id)
+	fake.WaitFor(2*time.Second, "the stream's cancel", func() bool {
+		for _, c := range fake.Of("cancel streamingRpc") {
+			if string(c) == string(want) {
+				return true
+			}
+		}
+		return false
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for {
+		if _, err := s.Next(ctx); err != nil {
+			if !errors.Is(err, roam.ErrStreamOverflow) {
+				t.Errorf("the stream ended with %v", err)
+			}
+			break
+		}
+	}
+}

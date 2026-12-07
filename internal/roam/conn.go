@@ -416,6 +416,9 @@ func (c *Conn) streamed(payload json.RawMessage) {
 				delete(c.streams, id)
 				c.mu.Unlock()
 				s.end(ErrStreamOverflow)
+				// Roam would keep sending what nobody reads. The cancel
+				// goes off the reader, which must not wait on a write.
+				go c.cancelStream(id)
 			}
 		case "close":
 			var err error
@@ -664,6 +667,11 @@ func (s *Stream) Close() {
 	s.conn.mu.Unlock()
 	s.end(nil)
 	if open {
-		s.conn.write(context.Background(), mustJSON(map[string]any{"kind": "streamingRpc", "payload": map[string]any{"kind": "cancel", "requestId": s.id}}))
+		s.conn.cancelStream(s.id)
 	}
+}
+
+// cancelStream tells Roam to stop a stream.
+func (c *Conn) cancelStream(id string) {
+	c.write(context.Background(), mustJSON(map[string]any{"kind": "streamingRpc", "payload": map[string]any{"kind": "cancel", "requestId": id}}))
 }
