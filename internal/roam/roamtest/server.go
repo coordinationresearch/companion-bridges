@@ -66,6 +66,8 @@ type Server struct {
 	assetsTo  string
 	socketTo  string
 	uploadsTo string
+	stall     chan struct{}
+	closed    chan struct{}
 
 	// ConnectData is the connect frame's data for a socket opened with
 	// the token header, or nil for the default: one address, one email.
@@ -81,6 +83,7 @@ const (
 // New starts the fake. It closes with the test.
 func New(t testing.TB) *Server {
 	s := &Server{t: t, handlers: map[string]Handler{}, streams: map[string]StreamHandler{}, changed: make(chan struct{}, 1),
+		closed:  make(chan struct{}),
 		uploads: map[string][]byte{}, assets: map[string][]byte{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/messaging", s.socket)
@@ -175,6 +178,11 @@ func (s *Server) Close() {
 	s.mu.Lock()
 	conns := s.conns
 	s.conns = nil
+	select {
+	case <-s.closed:
+	default:
+		close(s.closed)
+	}
 	s.mu.Unlock()
 	for _, c := range conns {
 		c.Close(websocket.StatusGoingAway, "")
@@ -202,6 +210,25 @@ func (s *Server) RejectUpgrades(n int) {
 	s.mu.Lock()
 	s.reject = n
 	s.mu.Unlock()
+}
+
+// Stall stops reading every socket, as a peer that hangs does: the
+// client's writes back up until they block.
+func (s *Server) Stall() {
+	s.mu.Lock()
+	if s.stall == nil {
+		s.stall = make(chan struct{})
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) stalled() {
+	s.mu.Lock()
+	st := s.stall
+	s.mu.Unlock()
+	if st != nil {
+		<-s.closed
+	}
 }
 
 // Asset sets the bytes an asset download gives.
@@ -256,6 +283,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	ctx := context.Background()
 	s.write(ws, map[string]any{"kind": "connect", "connectionId": "conn-1", "data": data})
 	for {
+		s.stalled()
 		_, raw, err := ws.Read(ctx)
 		if err != nil {
 			s.mu.Lock()

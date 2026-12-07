@@ -284,7 +284,13 @@ func (c *Conn) shut(code int, why error) {
 		calls, streams := c.pending, c.streams
 		c.pending, c.streams = map[string]*pending{}, map[string]*Stream{}
 		c.mu.Unlock()
-		c.ws.Close(websocket.StatusCode(code), "")
+		if code == ClosePongTimeout {
+			// The peer stopped answering: a close handshake would wait on
+			// it too.
+			c.ws.CloseNow()
+		} else {
+			c.ws.Close(websocket.StatusCode(code), "")
+		}
 		for _, p := range calls {
 			p.ch <- result{err: why}
 		}
@@ -308,6 +314,21 @@ func (c *Conn) readError(err error) error {
 
 func (c *Conn) write(ctx context.Context, b []byte) error {
 	return c.ws.Write(ctx, websocket.MessageText, b)
+}
+
+// control writes a frame the client sends on its own, such as a ping or a
+// cancel, within a bound: a write that cannot finish means the peer
+// stopped reading, and the socket closes so the Client reconnects.
+func (c *Conn) control(b []byte) {
+	every := c.opts.PingInterval
+	if every <= 0 {
+		every = DefaultPingInterval
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), max(2*every, time.Second))
+	defer cancel()
+	if err := c.write(ctx, b); err != nil {
+		c.shut(ClosePongTimeout, ErrPongTimeout)
+	}
 }
 
 func (c *Conn) readLoop() {
@@ -338,7 +359,7 @@ func (c *Conn) handle(raw []byte) {
 	}
 	switch f.Kind {
 	case "ping":
-		go c.write(context.Background(), []byte(`{"kind":"pong"}`))
+		go c.control([]byte(`{"kind":"pong"}`))
 	case "pong":
 		c.mu.Lock()
 		c.missed = 0
@@ -451,7 +472,7 @@ func (c *Conn) pingLoop() {
 			c.shut(ClosePongTimeout, ErrPongTimeout)
 			return
 		}
-		c.write(context.Background(), []byte(`{"kind":"ping"}`))
+		c.control([]byte(`{"kind":"ping"}`))
 	}
 }
 
@@ -533,7 +554,7 @@ func (c *Conn) Call(ctx context.Context, req Request, resp any) error {
 		return nil
 	case <-ctx.Done():
 		c.drop(id)
-		c.write(context.Background(), mustJSON(map[string]any{"kind": "rpc", "payload": map[string]any{"kind": "cancel", "requestId": id}}))
+		go c.control(mustJSON(map[string]any{"kind": "rpc", "payload": map[string]any{"kind": "cancel", "requestId": id}}))
 		return fmt.Errorf("roam: %s: %w", kind, ctx.Err())
 	}
 }
@@ -673,5 +694,5 @@ func (s *Stream) Close() {
 
 // cancelStream tells Roam to stop a stream.
 func (c *Conn) cancelStream(id string) {
-	c.write(context.Background(), mustJSON(map[string]any{"kind": "streamingRpc", "payload": map[string]any{"kind": "cancel", "requestId": id}}))
+	c.control(mustJSON(map[string]any{"kind": "streamingRpc", "payload": map[string]any{"kind": "cancel", "requestId": id}}))
 }

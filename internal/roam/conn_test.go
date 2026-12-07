@@ -489,3 +489,29 @@ func TestOverflowedStreamIsCancelled(t *testing.T) {
 		}
 	}
 }
+
+// A peer that stops reading makes writes block. The heartbeat's write
+// gives up, and the socket closes, so the client reconnects; it does not
+// wait for a call's own deadline.
+func TestStalledPeerClosesTheSocket(t *testing.T) {
+	fake := roamtest.New(t)
+	opts := options(fake, fixtureToken)
+	opts.CallTimeout = time.Minute
+	conn, _, err := roam.Dial(context.Background(), opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fake.Stall()
+	// A call big enough to fill the socket's buffers holds the writer.
+	big := strings.Repeat("x", 48<<20)
+	go roam.API{RPC: conn}.SendMessage(context.Background(), roam.Message{ChatID: "c", MessageID: "m", AddressID: "a", Content: roam.Content{ContentType: "text", Text: big}})
+	select {
+	case <-conn.Done():
+		if !errors.Is(conn.Err(), roam.ErrPongTimeout) {
+			t.Errorf("the socket closed with %v", conn.Err())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the socket stayed open on a stalled peer")
+	}
+}
