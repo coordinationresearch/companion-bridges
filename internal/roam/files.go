@@ -131,6 +131,31 @@ func keepToken(hc *http.Client) *http.Client {
 	return &out
 }
 
+// sameOrigin is hc with a redirect rule that refuses any redirect to
+// another origin: for a request whose address or body must not leave the
+// host it was meant for, such as the socket's upgrade, whose query holds
+// the client's JWTs, or a tus upload.
+func sameOrigin(hc *http.Client) *http.Client {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	out := *hc
+	prev := hc.CheckRedirect
+	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && origin(req.URL) != origin(via[0].URL) {
+			return errors.New("roam: a redirect to another host")
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("roam: stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &out
+}
+
 func origin(u *url.URL) string {
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {

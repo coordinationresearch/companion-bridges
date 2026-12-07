@@ -408,8 +408,7 @@ func (h *handler) wait(t *testing.T, n int) {
 }
 
 // The account's token goes only to the host it was meant for: a download
-// or a socket upgrade that Roam redirects to another host follows the
-// redirect without it.
+// that Roam redirects to another host follows the redirect without it.
 func TestTokenStaysOffRedirects(t *testing.T) {
 	fake := roamtest.New(t)
 	fake.Asset("asset-1", []byte("invented file"))
@@ -419,18 +418,27 @@ func TestTokenStaysOffRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
+	away := fake.Elsewhere()
+	if len(away) != 1 {
+		t.Fatalf("the other host saw %d requests, want 1", len(away))
+	}
+	if away[0].Header.Get(roam.TokenHeader) != "" {
+		t.Errorf("the download reached the other host with the token")
+	}
+}
+
+// A socket upgrade that Roam redirects to another host is refused before
+// it goes: its query carries the client's JWTs, which a redirect keeps.
+func TestSocketRefusesRedirectElsewhere(t *testing.T) {
+	fake := roamtest.New(t)
 	fake.RedirectSocket(fake.ElsewhereURL())
-	if _, _, err := roam.Dial(context.Background(), options(fake, fixtureToken), nil); err == nil {
+	opts := options(fake, fixtureToken)
+	opts.SessionJWT = "session-jwt-0"
+	if _, _, err := roam.Dial(context.Background(), opts, nil); err == nil {
 		t.Fatal("a socket opened on a host that is not a socket")
 	}
-	away := fake.Elsewhere()
-	if len(away) != 2 {
-		t.Fatalf("the other host saw %d requests, want 2", len(away))
-	}
-	for _, a := range away {
-		if a.Header.Get(roam.TokenHeader) != "" {
-			t.Errorf("%s %s reached the other host with the token", a.Method, a.Path)
-		}
+	if away := fake.Elsewhere(); len(away) != 0 {
+		t.Errorf("the other host received %d requests", len(away))
 	}
 }
 
