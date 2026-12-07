@@ -814,3 +814,33 @@ func TestRoamMailboxPlaceFollowsHandling(t *testing.T) {
 		t.Errorf("the next start read the mailbox after %d, want after 0", *req.AfterSequence)
 	}
 }
+
+// When Roam signs the account out everywhere, the socket closes and stays
+// closed, the account reads as signed out by the Network, and a send
+// reaches nothing.
+func TestRoamLogoutAllEmails(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake.Push(map[string]any{"kind": "srv_auth_LogoutAllEmails"})
+	r.waitFor("the account's state", func() bool {
+		for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+			if a.(map[string]any)["state"] == core.StateSignedOutByNetwork {
+				return true
+			}
+		}
+		return false
+	})
+	r.waitFor("the socket to close", func() bool { return fake.Open() == 0 })
+	ups := len(fake.Upgrades())
+	sends := len(fake.Of("crpc_msg_SendMessage"))
+	r.call("send", map[string]any{"chat": roChatID(roDM), "key": "k-1", "text": "invented after sign-out"})
+	time.Sleep(300 * time.Millisecond)
+	if n := len(fake.Upgrades()); n != ups {
+		t.Errorf("%d sockets opened after Roam signed the account out", n-ups)
+	}
+	if n := len(fake.Of("crpc_msg_SendMessage")); n != sends {
+		t.Errorf("a send reached Roam after it signed the account out")
+	}
+}

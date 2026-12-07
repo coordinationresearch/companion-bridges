@@ -124,6 +124,12 @@ func (c *RoamClient) Connect(ctx context.Context) {
 		c.mu.Unlock()
 		return
 	}
+	if c.meta.Token == "" {
+		// Roam signed the account out: a socket now would be anonymous.
+		c.mu.Unlock()
+		c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials, Error: ErrCodeRefused})
+		return
+	}
 	cfg := c.Main.Config
 	opts := roam.Options{
 		URL: cfg.SocketURL, Token: c.meta.Token, ClientGUID: c.meta.ClientGUID,
@@ -305,7 +311,11 @@ func (c *RoamClient) ownAddress(chatID string) (roam.Address, bool) {
 	return roam.Address{}, false
 }
 
-func (c *RoamClient) IsLoggedIn() bool { return c.meta.Token != "" }
+func (c *RoamClient) IsLoggedIn() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.meta.Token != ""
+}
 
 // LogoutRemote closes the socket. Roam has no call that ends one client's
 // token; the account removes this sign-in from Roam's own session list.

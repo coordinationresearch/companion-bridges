@@ -29,9 +29,22 @@ func (c *RoamClient) Push(kind string, payload json.RawMessage) {
 			c.handledThrough(p.Sequence.MailboxID, p.Sequence.Sequence)
 		}
 	case "srv_auth_LogoutAllEmails":
-		c.queue.add(func(context.Context) {
-			c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials, Error: ErrCodeRefused})
-		})
+		c.queue.add(c.signedOutByRoam)
+	}
+}
+
+// signedOutByRoam ends this sign-in when Roam signs the account out
+// everywhere: the token goes, as Roam's own app wipes its copy, and the
+// socket closes with no retry. Nothing reaches Roam until a new sign-in.
+func (c *RoamClient) signedOutByRoam(ctx context.Context) {
+	c.mu.Lock()
+	c.meta.Token = ""
+	cancel := c.cancel
+	c.mu.Unlock()
+	c.login.Save(ctx)
+	c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials, Error: ErrCodeRefused})
+	if cancel != nil {
+		cancel()
 	}
 }
 
