@@ -1860,3 +1860,57 @@ func TestRoamCaptionEditMentions(t *testing.T) {
 		t.Errorf("a caption edited to mention no one: %v", m)
 	}
 }
+
+// A file the account sends is stored under the part Roam's own copy of it
+// takes, so an edit from Roam's app that adds a caption, or the same
+// message read again from history, leaves one file and not two.
+func TestRoamSentFileKeepsRoamsPart(t *testing.T) {
+	r := newRoRun(t)
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake := r.world.fake
+	file := filepath.Join(t.TempDir(), "invented.txt")
+	os.WriteFile(file, []byte("invented file"), 0o600)
+	if res := r.ok("send", map[string]any{"chat": roChatID(roDM), "key": "k-f", "file": map[string]any{"path": file, "name": "invented.txt", "mime": "text/plain"}}); res["status"] != core.StatusDone {
+		t.Fatalf("file send %v", res)
+	}
+	sent := body(t, fake.Of("crpc_msg_SendMessage")[0])["message"].(map[string]any)
+	id := sent["messageId"].(string)
+	itemID := sent["content"].(map[string]any)["items"].([]any)[0].(map[string]any)["itemId"].(string)
+	parts := func() (files, texts int) {
+		for _, m := range r.messages(roDM) {
+			if m["id"] != id || m["gone"] == true {
+				continue
+			}
+			if m["kind"] == "file" {
+				files++
+			} else if m["text"] != "" {
+				texts++
+			}
+		}
+		return
+	}
+	if files, _ := parts(); files != 1 {
+		t.Fatalf("the sent file is stored as %d files", files)
+	}
+	self := map[string]any{"addressId": roSelf, "targetType": "email", "displayName": "Invented Owner"}
+	edited := r.world.msg(roDM, id, roSelf, "invented caption", int64(sent["clientTimestamp"].(float64)))
+	r.world.mu.Lock()
+	edited["timestamp"] = r.world.sentTS
+	r.world.mu.Unlock()
+	edited["version"] = 2
+	edited["content"].(map[string]any)["items"] = []any{map[string]any{"contentType": "item", "itemId": itemID, "itemType": "asset"}}
+	fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": edited, "senderAddress": self})
+	r.waitFor("the added caption", func() bool {
+		for _, m := range r.messages(roDM) {
+			if m["id"] == id && m["text"] == "invented caption" {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(100 * time.Millisecond)
+	if files, texts := parts(); files != 1 || texts != 1 {
+		t.Errorf("after a caption was added in Roam's app the sent file is %d files and %d captions", files, texts)
+	}
+}

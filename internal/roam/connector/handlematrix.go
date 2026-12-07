@@ -106,6 +106,11 @@ func (c *RoamClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 		Metadata: &MessageMetadata{Timestamp: ts, ThreadTimestamp: threadTS, Version: 1},
 	}
 	row.ThreadRoot = rootID
+	if len(content.Items) > 0 && content.Text == "" {
+		// A file with no caption is the part Roam's own copy of it takes,
+		// so an edit or a later read of it finds this one.
+		row.PartID = networkid.PartID("item-" + content.Items[0].ItemID)
+	}
 	resp := &bridgev2.MatrixMessageResponse{DB: row}
 	if ts == 0 {
 		// An echo that comes after the wait but before bridgev2 saves the
