@@ -48,6 +48,11 @@ func Upload(ctx context.Context, hc *http.Client, endpoint, uploadToken string, 
 	}
 	base, _ := url.Parse(endpoint)
 	target := base.ResolveReference(loc)
+	// The bytes and the upload token go only where the creation went: a
+	// Location on another host, or one that drops https, is refused.
+	if origin(target) != origin(base) {
+		return fmt.Errorf("roam: the upload server named another host")
+	}
 	patch, err := http.NewRequestWithContext(ctx, http.MethodPatch, target.String(), body)
 	if err != nil {
 		return err

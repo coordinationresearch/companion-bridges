@@ -433,3 +433,17 @@ func TestTokenStaysOffRedirects(t *testing.T) {
 		}
 	}
 }
+
+// A tus Location on another origin, another host or a scheme other than
+// the upload server's own, gets neither the file nor the upload token.
+func TestUploadStaysOnTheUploadHost(t *testing.T) {
+	fake := roamtest.New(t)
+	fake.UploadLocation(fake.ElsewhereURL() + "/files/upload-1")
+	data := []byte("invented file")
+	if err := roam.Upload(context.Background(), fake.Client(), fake.UploadURL(), "upload-token", bytes.NewReader(data), int64(len(data))); err == nil {
+		t.Errorf("an upload to another host went through")
+	}
+	if away := fake.Elsewhere(); len(away) != 0 {
+		t.Errorf("the other host received %d requests", len(away))
+	}
+}
