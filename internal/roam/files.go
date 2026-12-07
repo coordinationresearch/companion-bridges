@@ -19,11 +19,10 @@ const (
 
 // Upload sends a file to Roam's tus 1.0 server, as Roam's app does with
 // tus-js-client: one creation request with the asset's upload token, then
-// one PATCH with the whole body.
+// one PATCH with the whole body. Neither follows a redirect to another
+// host, where Go would replay the file.
 func Upload(ctx context.Context, hc *http.Client, endpoint, uploadToken string, body io.Reader, size int64) error {
-	if hc == nil {
-		hc = http.DefaultClient
-	}
+	hc = sameOrigin(hc)
 	if endpoint == "" {
 		endpoint = DefaultUploadURL
 	}

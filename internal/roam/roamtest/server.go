@@ -66,6 +66,7 @@ type Server struct {
 	assetsTo  string
 	socketTo  string
 	uploadsTo string
+	tusTo     map[string]string
 	stall     chan struct{}
 	closed    chan struct{}
 
@@ -157,6 +158,18 @@ func (s *Server) RedirectSocket(base string) {
 func (s *Server) UploadLocation(loc string) {
 	s.mu.Lock()
 	s.uploadsTo = loc
+	s.mu.Unlock()
+}
+
+// RedirectUploads answers every tus request of one method, POST or
+// PATCH, with a 307 to base plus the same path, which keeps the method
+// and the body.
+func (s *Server) RedirectUploads(method, base string) {
+	s.mu.Lock()
+	if s.tusTo == nil {
+		s.tusTo = map[string]string{}
+	}
+	s.tusTo[method] = base
 	s.mu.Unlock()
 }
 
@@ -523,8 +536,13 @@ func (s *Server) WaitKind(kind string, n int, timeout time.Duration) json.RawMes
 func (s *Server) tus(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.paths = append(s.paths, r.Method+" "+r.URL.Path)
+	to := s.tusTo[r.Method]
 	s.mu.Unlock()
 	s.note()
+	if to != "" {
+		http.Redirect(w, r, to+r.URL.Path, http.StatusTemporaryRedirect)
+		return
+	}
 	if r.Header.Get("Tus-Resumable") != "1.0.0" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		http.Error(w, "bad tus request", http.StatusBadRequest)
 		return

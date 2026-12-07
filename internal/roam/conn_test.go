@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -453,6 +454,24 @@ func TestUploadStaysOnTheUploadHost(t *testing.T) {
 	}
 	if away := fake.Elsewhere(); len(away) != 0 {
 		t.Errorf("the other host received %d requests", len(away))
+	}
+}
+
+// A tus request that the upload server redirects to another host is
+// refused before it goes, the creation and the PATCH with the file alike.
+func TestUploadRefusesRedirectElsewhere(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+		t.Run(method, func(t *testing.T) {
+			fake := roamtest.New(t)
+			fake.RedirectUploads(method, fake.ElsewhereURL())
+			data := []byte("invented file")
+			if err := roam.Upload(context.Background(), fake.Client(), fake.UploadURL(), "upload-token", bytes.NewReader(data), int64(len(data))); err == nil {
+				t.Errorf("an upload redirected to another host went through")
+			}
+			if away := fake.Elsewhere(); len(away) != 0 {
+				t.Errorf("the other host received %d requests, %d bytes in the first", len(away), away[0].Bytes)
+			}
+		})
 	}
 }
 
