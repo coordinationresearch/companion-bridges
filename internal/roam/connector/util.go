@@ -121,8 +121,9 @@ func (q *workQueue) run(ctx context.Context) {
 	}
 }
 
-// mailbox is how far the account's push mailbox has been read: its ID and
-// the sequences seen past the highest one with none missing below it.
+// mailbox is how far the account's push mailbox has come: its ID and the
+// sequences seen past the highest one with none missing below it. The
+// client keeps two, one for the pushes received and one for those handled.
 type mailbox struct {
 	mu      sync.Mutex
 	id      string
@@ -167,6 +168,14 @@ func (m *mailbox) gaps() []int64 {
 		}
 	}
 	return out
+}
+
+// reset starts the mailbox over at id, with everything through highest
+// already delivered.
+func (m *mailbox) reset(id string, highest int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.id, m.highest, m.seen = id, highest, nil
 }
 
 func (m *mailbox) state() (string, int64) {

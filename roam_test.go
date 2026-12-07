@@ -213,6 +213,7 @@ type roRun struct {
 	logw  *lockedWriter
 	// debug is the libraries' full log, which may hold IDs.
 	debug *lockedWriter
+	cfg   roam.Config
 }
 
 // call is signinRun.call without its copy to the wire, which events
@@ -254,31 +255,51 @@ func (r *roRun) debugText() string {
 	return r.debug.w.(*bytes.Buffer).String()
 }
 
-func newRoRun(t *testing.T) *roRun {
+func newRoRun(t *testing.T) *roRun { return newRoRunWith(t, nil) }
+
+// newRoRunWith starts the program with the fake's config, which tune may
+// change first.
+func newRoRunWith(t *testing.T, tune func(*roam.Config)) *roRun {
 	t.Helper()
 	w := newRoWorld(t)
 	dir := filepath.Join(t.TempDir(), "data")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	r := &signinRun{t: t, dir: dir, wire: &bytes.Buffer{}, logs: &bytes.Buffer{}}
-	logs := &lockedWriter{w: r.logs}
-	cfg := roam.Config{
+	r := &roRun{signinRun: &signinRun{t: t, dir: dir, wire: &bytes.Buffer{}, logs: &bytes.Buffer{}}, world: w}
+	r.logw = &lockedWriter{w: r.logs}
+	r.debug = &lockedWriter{w: &bytes.Buffer{}}
+	r.cfg = roam.Config{
 		SocketURL: w.fake.SocketURL(), WebURL: w.fake.WebURL(), UploadURL: w.fake.UploadURL(), HTTPClient: w.fake.Client(),
 		HistoryGap: time.Millisecond, PingInterval: time.Second, SubmitWait: 3 * time.Second,
 	}
-	debug := &lockedWriter{w: &bytes.Buffer{}}
-	network := &bridge.Network{Adapter: bridge.Roam{Config: cfg}, CallLog: logs, DebugLog: debug}
-	svc, err := core.New(dir, core.Build{Version: "test"}, protocol.NewWriter(&lockedWriter{w: r.wire}), logs, network)
+	if tune != nil {
+		tune(&r.cfg)
+	}
+	r.start()
+	t.Cleanup(func() { closeService(r.svc) })
+	return r
+}
+
+func (r *roRun) start() {
+	r.t.Helper()
+	network := &bridge.Network{Adapter: bridge.Roam{Config: r.cfg}, CallLog: r.logw, DebugLog: r.debug}
+	svc, err := core.New(r.dir, core.Build{Version: "test"}, protocol.NewWriter(&lockedWriter{w: r.wire}), r.logw, network)
 	if err != nil {
-		t.Fatal(err)
+		r.t.Fatal(err)
 	}
 	if err := svc.Start(context.Background()); err != nil {
-		t.Fatal(err)
+		r.t.Fatal(err)
 	}
 	r.svc = svc
-	t.Cleanup(func() { closeService(svc) })
-	return &roRun{signinRun: r, world: w, logw: logs, debug: debug}
+}
+
+// restart closes the program and starts it again on the same folder, as
+// a quit and a relaunch do.
+func (r *roRun) restart() {
+	r.t.Helper()
+	closeService(r.svc)
+	r.start()
 }
 
 // signIn runs the roam flow: the cookies step, the tokens pushed to the
@@ -687,9 +708,10 @@ func TestRoamLogoutDuringACall(t *testing.T) {
 	}
 }
 
-// A mailbox read follows Roam's continuation until nothing remains, from
-// the sequence after the last one it holds. A push Roam does not wrap in
-// srv_not_PushMessage, such as a calendar change, is passed over.
+// A mailbox read on a reconnect follows Roam's continuation until nothing
+// remains, from the sequence after the last one it holds. A push Roam does
+// not wrap in srv_not_PushMessage, such as a calendar change, is passed
+// over.
 func TestRoamMailboxBacklog(t *testing.T) {
 	r := newRoRun(t)
 	fake := r.world.fake
@@ -704,22 +726,22 @@ func TestRoamMailboxBacklog(t *testing.T) {
 			AfterSequence *int64 `json:"afterSequence"`
 		}
 		json.Unmarshal(raw, &req)
-		out := map[string]any{"mailboxId": "mailbox-1", "addressIds": []string{roSelf}, "highestDelivered": 2}
+		out := map[string]any{"mailboxId": "mailbox-1", "addressIds": []string{roSelf}, "highestDelivered": 0,
+			"entries": []any{}, "remainingEntries": "none"}
 		switch {
 		case req.AfterSequence == nil:
+		case *req.AfterSequence == 0:
 			out["entries"] = []any{entry(1, "m-b1", now-2000)}
 			out["remainingEntries"] = "low"
 		case *req.AfterSequence == 1:
 			out["entries"] = []any{entry(2, "m-b2", now-1000)}
-			out["remainingEntries"] = "none"
-		default:
-			out["entries"] = []any{}
-			out["remainingEntries"] = "none"
 		}
 		return out, nil
 	})
 	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
 	fake.Push(map[string]any{"kind": "srv_cal_CalendarEventsChanged"})
+	fake.CloseAll(1001)
 	r.waitFor("the backlog's second page", func() bool { return r.message(roDM, "m-b2") != nil })
 	if r.message(roDM, "m-b1") == nil {
 		t.Errorf("the backlog's first page is missing")
@@ -749,5 +771,46 @@ func TestRoamConfidentialLiveMessage(t *testing.T) {
 	}
 	if msgs := r.messages(secret); len(msgs) != 0 {
 		t.Errorf("the confidential Chat holds %d messages", len(msgs))
+	}
+}
+
+// The mailbox's place is saved only once the push before it was handled.
+// A quit while one is being handled leaves the place before it, so the
+// next start reads that push again.
+func TestRoamMailboxPlaceFollowsHandling(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	const other = "00000000-0000-4000-8000-00000000c0a1"
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	asked := make(chan struct{}, 1)
+	fake.Handle("crpc_chat_GetChatsById", func(raw json.RawMessage) (any, error) {
+		if strings.Contains(string(raw), other) {
+			asked <- struct{}{}
+			<-hold
+		}
+		return map[string]any{"chats": []any{}}, nil
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": r.world.msg(other, "m-o1", roFriend, "invented held", time.Now().UnixMicro()), "senderAddress": friend})
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the push was never handled")
+	}
+	time.Sleep(100 * time.Millisecond)
+	n := len(fake.Of("crpc_push_CheckMailbox"))
+	r.restart()
+	var req struct {
+		AfterSequence *int64 `json:"afterSequence"`
+	}
+	json.Unmarshal(fake.WaitKind("crpc_push_CheckMailbox", n+1, 10*time.Second), &req)
+	if req.AfterSequence == nil {
+		t.Fatal("the next start read the mailbox from no place")
+	}
+	if *req.AfterSequence != 0 {
+		t.Errorf("the next start read the mailbox after %d, want after 0", *req.AfterSequence)
 	}
 }

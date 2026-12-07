@@ -239,9 +239,12 @@ func (c *RoamClient) readMailbox(ctx context.Context) bool {
 		if page == 0 {
 			fresh = resp.MailboxID != id
 			if fresh {
-				c.mailbox.mu.Lock()
-				c.mailbox.id, c.mailbox.highest, c.mailbox.seen = resp.MailboxID, resp.HighestDelivered, nil
-				c.mailbox.mu.Unlock()
+				c.mailbox.reset(resp.MailboxID, resp.HighestDelivered)
+				mailboxID, from := resp.MailboxID, resp.HighestDelivered
+				c.queue.add(func(ctx context.Context) {
+					c.handled.reset(mailboxID, from)
+					c.saveMailbox(ctx)
+				})
 			}
 		}
 		last := int64(0)
@@ -253,23 +256,36 @@ func (c *RoamClient) readMailbox(ctx context.Context) bool {
 			if len(e.Payload) > 0 {
 				c.notification(e.Payload)
 			}
+			c.handledThrough(resp.MailboxID, e.Sequence)
 		}
 		if last == 0 || resp.RemainingEntries == "" || resp.RemainingEntries == "none" {
 			break
 		}
 		req = roam.CheckMailboxRequest{AfterSequence: &last}
 	}
-	c.saveMailbox()
 	return fresh
 }
 
-func (c *RoamClient) saveMailbox() {
-	id, highest := c.mailbox.state()
+// handledThrough marks a push handled once the work its notification
+// queued has run: it goes on the same queue, after that work. Only then
+// does the mailbox's saved place move past it, so a quit before then reads
+// the push again at the next start.
+func (c *RoamClient) handledThrough(mailboxID string, seq int64) {
+	c.queue.add(func(ctx context.Context) {
+		c.handled.deliver(mailboxID, seq)
+		c.saveMailbox(ctx)
+	})
+}
+
+// saveMailbox saves how far the handled pushes reach. It runs on the
+// queue, so saves keep their order.
+func (c *RoamClient) saveMailbox(ctx context.Context) {
+	id, highest := c.handled.state()
 	if id == c.meta.MailboxID && highest == c.meta.Sequence {
 		return
 	}
 	c.meta.MailboxID, c.meta.Sequence = id, highest
-	c.queue.add(func(ctx context.Context) { c.login.Save(ctx) })
+	c.login.Save(ctx)
 }
 
 // peekKind reads a payload's kind.

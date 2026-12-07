@@ -54,7 +54,10 @@ type RoamClient struct {
 	connCtx   context.Context
 	connStop  context.CancelFunc
 	synced    bool
-	mailbox   *mailbox
+	// mailbox is the pushes received, which a read asks after; handled
+	// is those whose work has run, which is saved.
+	mailbox *mailbox
+	handled *mailbox
 }
 
 var (
@@ -80,6 +83,7 @@ func newClient(rc *RoamConnector, login *bridgev2.UserLogin, meta *UserLoginMeta
 		c.self[meta.AddressID] = true
 	}
 	c.mailbox = &mailbox{id: meta.MailboxID, highest: meta.Sequence}
+	c.handled = &mailbox{id: meta.MailboxID, highest: meta.Sequence}
 	return c
 }
 

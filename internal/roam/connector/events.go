@@ -24,10 +24,10 @@ func (c *RoamClient) Push(kind string, payload json.RawMessage) {
 		if p.Sequence != nil && !c.mailbox.deliver(p.Sequence.MailboxID, p.Sequence.Sequence) {
 			return
 		}
-		if p.Sequence != nil {
-			c.saveMailbox()
-		}
 		c.notification(p.Payload)
+		if p.Sequence != nil {
+			c.handledThrough(p.Sequence.MailboxID, p.Sequence.Sequence)
+		}
 	case "srv_auth_LogoutAllEmails":
 		c.queue.add(func(context.Context) {
 			c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials, Error: ErrCodeRefused})
