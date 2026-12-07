@@ -962,3 +962,81 @@ func TestRoamHistoryPastRemovedMessages(t *testing.T) {
 		return code == ""
 	})
 }
+
+// A catch-up after a time away brings in the whole gap, however many
+// messages it holds, before anything newer: bridgev2 asks once per
+// resync, and keeps nothing older than its newest message after that.
+func TestRoamCatchUpBringsTheWholeGap(t *testing.T) {
+	r := newRoRun(t)
+	w := r.world
+	const pageSize = 100
+	w.fake.Handle("crpc_msg_GetChatMessages", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			ChatID    string `json:"chatId"`
+			Timestamp int64  `json:"timestamp"`
+			Direction string `json:"direction"`
+		}
+		json.Unmarshal(raw, &req)
+		w.mu.Lock()
+		hist := append([]map[string]any(nil), w.history[req.ChatID]...)
+		w.mu.Unlock()
+		var page []map[string]any
+		var start, end any = "first", "last"
+		if req.Direction == "onOrAfter" {
+			from := 0
+			for from < len(hist) && hist[from]["timestamp"].(int64) < req.Timestamp {
+				from++
+			}
+			to := min(from+pageSize, len(hist))
+			page, start = hist[from:to], req.Timestamp
+			if to < len(hist) {
+				end = hist[to-1]["timestamp"]
+			}
+		} else {
+			to := len(hist)
+			if req.Timestamp != 0 {
+				to = 0
+				for to < len(hist) && hist[to]["timestamp"].(int64) < req.Timestamp {
+					to++
+				}
+			}
+			from := max(to-pageSize, 0)
+			page = hist[from:to]
+			if from > 0 {
+				start = hist[from]["timestamp"]
+			}
+		}
+		if page == nil {
+			page = []map[string]any{}
+		}
+		return map[string]any{"chatId": req.ChatID, "messages": page, "reactions": []any{},
+			"timestampRange": map[string]any{"start": start, "end": end}}, nil
+	})
+	// The DM's status names its newest message.
+	w.fake.Handle("crpc_chat_ListInboxEntries", func(raw json.RawMessage) (any, error) {
+		out, err := w.inbox(raw)
+		w.mu.Lock()
+		hist := w.history[roDM]
+		last := hist[len(hist)-1]["timestamp"].(int64)
+		w.mu.Unlock()
+		for _, st := range out.(map[string]any)["statuses"].([]any) {
+			if m := st.(map[string]any); m["chatId"] == roDM {
+				m["lastMessageTime"], m["clientReadThrough"] = last, last
+			}
+		}
+		return out, err
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return r.message(roDM, "m-3") != nil })
+	m3ts := w.history[roDM][2]["timestamp"].(int64)
+	w.mu.Lock()
+	for i := 1; i <= 650; i++ {
+		w.history[roDM] = append(w.history[roDM], w.msg(roDM, fmt.Sprintf("g-%d", i), roFriend, "invented gap", m3ts+int64(i)*1000))
+	}
+	w.mu.Unlock()
+	w.fake.CloseAll(1001)
+	r.waitFor("the gap's newest message", func() bool { return r.message(roDM, "g-650") != nil })
+	if _, code := r.call("messages.get", map[string]any{"chat": roChatID(roDM), "id": "g-1"}); code != "" {
+		t.Errorf("the gap's oldest message is missing: %s", code)
+	}
+}

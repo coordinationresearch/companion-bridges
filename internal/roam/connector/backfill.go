@@ -11,13 +11,14 @@ import (
 	"github.com/coordinationresearch/companion-bridges/internal/roam"
 )
 
-// maxCatchupPages bounds a catch-up after a time away, at the pace.
-const maxCatchupPages = 20
+// maxCatchupPages bounds a catch-up after a time away, at the pace,
+// against a server that never says it reached the newest message.
+const maxCatchupPages = 500
 
 // FetchMessages reads one page of a Chat's history, or of a thread's.
 //
 // Forward with no anchor is a new Chat's newest page. Forward with an
-// anchor catches up from it, a page at a time, up to Count messages.
+// anchor catches up from it, a page at a time, to the newest message.
 // Backward reads the page before the cursor, or before the oldest message
 // bridgev2 holds, and has more until Roam says the page holds the first
 // message. Every call waits its turn at the account's pace.
@@ -82,17 +83,28 @@ func (c *RoamClient) fetchForward(ctx context.Context, p bridgev2.FetchMessagesP
 		c.readState(p, out)
 		return out, nil
 	}
+	// The whole gap comes in this one call, past Count: bridgev2 asks once
+	// per resync, live messages wait behind it, and after it bridgev2
+	// keeps nothing older than its newest message, so a gap left now
+	// stays. A page that fails is asked again; one that keeps failing ends
+	// the catch-up with what came.
 	req.Direction = roam.DirectionOnOrAfter
 	from := anchor
-	for page := 0; page < maxCatchupPages && (p.Count <= 0 || len(out.Messages) < p.Count); page++ {
+	for page := 0; page < maxCatchupPages; page++ {
 		req.Timestamp = from
-		resp, err := c.page(ctx, req)
+		var resp *roam.GetChatMessagesResponse
+		err := c.tries(ctx, func() (err error) {
+			resp, err = c.api().GetChatMessages(ctx, req)
+			return err
+		})
 		if err != nil {
 			if len(out.Messages) > 0 {
+				c.login.Log.Debug().Int("page", page).Msg("roam catch-up ended early")
 				break
 			}
 			return nil, err
 		}
+		c.absorbPage(resp)
 		msgs := inRange(resp.Messages, func(ts int64) bool { return ts > from })
 		out.Messages = append(out.Messages, c.backfillMessages(ctx, p, resp, live(msgs))...)
 		if len(msgs) == 0 || resp.TimestampRange.End.Edge == "last" {
@@ -129,9 +141,13 @@ func (c *RoamClient) page(ctx context.Context, req roam.GetChatMessagesRequest) 
 	if err != nil {
 		return nil, err
 	}
+	c.absorbPage(resp)
+	return resp, nil
+}
+
+func (c *RoamClient) absorbPage(resp *roam.GetChatMessagesResponse) {
 	c.absorb(nil, nil, resp.ExtraAddresses)
 	c.absorbThreads(resp.ThreadSummaries)
-	return resp, nil
 }
 
 // inRange sorts a page oldest first and keeps the messages within the

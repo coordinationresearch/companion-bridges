@@ -86,20 +86,29 @@ func (c *RoamClient) syncChats(ctx context.Context, full bool) {
 }
 
 // listPage reads one page of a list at the account's pace, and asks again
-// after a failure: after a throttle once it runs out, otherwise after a
-// backoff.
-func (c *RoamClient) listPage(ctx context.Context, req roam.InboxRequest) (*roam.ListInboxEntriesResponse, error) {
+// after a failure.
+func (c *RoamClient) listPage(ctx context.Context, req roam.InboxRequest) (resp *roam.ListInboxEntriesResponse, err error) {
+	err = c.tries(ctx, func() error {
+		resp, err = c.api().ListInboxEntries(ctx, req)
+		return err
+	})
+	return resp, err
+}
+
+// tries makes a call at the account's pace, up to listTries times: after
+// a throttle once it runs out, otherwise after a backoff. A closed socket
+// ends it at once.
+func (c *RoamClient) tries(ctx context.Context, call func() error) error {
 	var err error
 	for try := 0; try < listTries; try++ {
 		if err = c.pace.wait(ctx); err != nil {
-			return nil, err
+			return err
 		}
-		var resp *roam.ListInboxEntriesResponse
-		if resp, err = c.api().ListInboxEntries(ctx, req); err == nil {
-			return resp, nil
+		if err = call(); err == nil {
+			return nil
 		}
 		if errors.Is(err, roam.ErrNotConnected) || errors.Is(err, roam.ErrClosed) {
-			return nil, err
+			return err
 		}
 		wait := roam.Backoff(try)
 		var te *roam.ThrottledError
@@ -110,11 +119,11 @@ func (c *RoamClient) listPage(ctx context.Context, req roam.InboxRequest) (*roam
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-t.C:
 		}
 	}
-	return nil, err
+	return err
 }
 
 // listable leaves out Chats with nothing to keep: a confidential Chat's
