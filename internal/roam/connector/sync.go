@@ -40,6 +40,13 @@ const listTries = 4
 // room and brings in its history. full reads every page; otherwise each
 // list's first page only, which a reconnect needs.
 func (c *RoamClient) syncChats(ctx context.Context, full bool) {
+	if full {
+		// A full read under way, or cut short, leaves the list unread:
+		// the next connect reads it whole again.
+		c.mu.Lock()
+		c.synced = false
+		c.mu.Unlock()
+	}
 	seen := map[string]bool{}
 	complete := true
 	for _, lm := range listModes {

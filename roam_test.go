@@ -1219,6 +1219,59 @@ func TestRoamInboxPageRetried(t *testing.T) {
 	r.waitFor("the group DM from the list's second page", func() bool { return r.chats()[roChatID(roGroupDM)] != nil })
 }
 
+// A full read of the Chat list that a new mailbox asks for and that fails
+// partway is read whole again at the next connect, though the mailbox is
+// the same by then.
+func TestRoamFailedFullListReadAgain(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	var mu sync.Mutex
+	mailbox, failing := "mailbox-1", false
+	fake.Handle("crpc_push_CheckMailbox", func(json.RawMessage) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return map[string]any{"mailboxId": mailbox, "entries": []any{}, "addressIds": []string{roSelf}, "highestDelivered": 0}, nil
+	})
+	secondPage := func(raw string) bool {
+		return strings.Contains(raw, `"listMode":"chats"`) && strings.Contains(raw, "beforeTimestamp")
+	}
+	fake.Handle("crpc_chat_ListInboxEntries", func(raw json.RawMessage) (any, error) {
+		mu.Lock()
+		fail := failing && secondPage(string(raw))
+		mu.Unlock()
+		if fail {
+			return nil, errors.New("internal")
+		}
+		return r.world.inbox(raw)
+	})
+	count := func(match func(string) bool) int {
+		n := 0
+		for _, raw := range fake.Of("crpc_chat_ListInboxEntries") {
+			if match(string(raw)) {
+				n++
+			}
+		}
+		return n
+	}
+	meetings := func(raw string) bool { return strings.Contains(raw, `"listMode":"meetings"`) }
+	r.signIn()
+	r.waitFor("the sign-in's list", func() bool { return count(meetings) == 1 })
+	mu.Lock()
+	mailbox, failing = "mailbox-2", true
+	mu.Unlock()
+	fake.CloseAll(1001)
+	r.waitFor("the new mailbox's full list", func() bool { return count(meetings) == 2 })
+	mu.Lock()
+	failing = false
+	mu.Unlock()
+	before := count(secondPage)
+	fake.CloseAll(1001)
+	r.waitFor("the next connect's list", func() bool { return count(meetings) == 3 })
+	if count(secondPage) == before {
+		t.Errorf("the next connect read only the list's first page after a full read failed")
+	}
+}
+
 // A page of history that holds only removed messages still moves the
 // cursor back: the messages before it come in too.
 func TestRoamHistoryPastRemovedMessages(t *testing.T) {
