@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 	roam "github.com/coordinationresearch/companion-bridges/internal/roam/connector"
 	"github.com/coordinationresearch/companion-bridges/internal/roam/roamtest"
+	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
 // The Roam fixture: the account, one friend, a DM, a group DM, a channel
@@ -389,6 +392,45 @@ func (r *roRun) message(chat, id string) map[string]any {
 		}
 	}
 	return nil
+}
+
+// accountDB opens one of the program's SQLite files for the account,
+// messages.db or bridge.db, beside the program.
+func (r *roRun) accountDB(name string) *sql.DB {
+	r.t.Helper()
+	var path string
+	filepath.WalkDir(r.dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == name {
+			path = p
+		}
+		return nil
+	})
+	if path == "" {
+		r.t.Fatalf("no %s under the data folder", name)
+	}
+	db, err := store.OpenDB(path)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { db.Close() })
+	return db
+}
+
+// poison makes the store refuse to save a message with this text, as a
+// full disk would, until the func it gives runs.
+func (r *roRun) poison(text string) func() {
+	r.t.Helper()
+	db := r.accountDB("messages.db")
+	q := strings.ReplaceAll(text, "'", "''")
+	if _, err := db.Exec(`CREATE TRIGGER poison_insert BEFORE INSERT ON messages WHEN NEW.text = '` + q + `' BEGIN SELECT RAISE(ABORT, 'injected'); END;
+		CREATE TRIGGER poison_update BEFORE UPDATE ON messages WHEN NEW.text = '` + q + `' BEGIN SELECT RAISE(ABORT, 'injected'); END;`); err != nil {
+		r.t.Fatal(err)
+	}
+	return func() {
+		if _, err := db.Exec(`DROP TRIGGER poison_insert; DROP TRIGGER poison_update`); err != nil {
+			r.t.Fatal(err)
+		}
+	}
 }
 
 func body(t *testing.T, raw json.RawMessage) map[string]any {
@@ -884,6 +926,55 @@ func TestRoamFreshMailboxPlaceFollowsHandling(t *testing.T) {
 	if *req.AfterSequence != 0 {
 		t.Errorf("the next start read the mailbox after %d, want after 0", *req.AfterSequence)
 	}
+}
+
+// A push whose handling fails, here an edit the store could not save,
+// keeps the mailbox's saved place before it, so the next start reads it
+// again and the edit lands.
+func TestRoamFailedPushIsReadAgain(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	ts := time.Now().UnixMicro()
+	edit := r.world.msg(roDM, "m-e", roFriend, "invented poisoned", ts)
+	edit["version"] = 2
+	next := r.world.msg(roDM, "m-next", roFriend, "invented next", ts+10)
+	fake.Handle("crpc_push_CheckMailbox", func(raw json.RawMessage) (any, error) {
+		out := map[string]any{"mailboxId": "mailbox-1", "addressIds": []string{roSelf}, "highestDelivered": 0,
+			"entries": []any{}, "remainingEntries": "none"}
+		if strings.Contains(string(raw), `"afterSequence":1`) {
+			out["entries"] = []any{
+				map[string]any{"pushId": "push-2", "sequence": 2, "payload": map[string]any{"kind": "srv_not_ChatMessage", "message": edit, "senderAddress": friend}},
+				map[string]any{"pushId": "push-3", "sequence": 3, "payload": map[string]any{"kind": "srv_not_ChatMessage", "message": next, "senderAddress": friend}},
+			}
+		}
+		return out, nil
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": r.world.msg(roDM, "m-e", roFriend, "invented first", ts), "senderAddress": friend})
+	r.waitFor("the message", func() bool { return r.message(roDM, "m-e") != nil })
+	undo := r.poison("invented poisoned")
+	fake.Notify(2, map[string]any{"kind": "srv_not_ChatMessage", "message": edit, "senderAddress": friend})
+	fake.Notify(3, map[string]any{"kind": "srv_not_ChatMessage", "message": next, "senderAddress": friend})
+	r.waitFor("the message after the edit", func() bool { return r.message(roDM, "m-next") != nil })
+	if got := r.message(roDM, "m-e")["text"]; got != "invented first" {
+		t.Fatalf("the poisoned edit was saved: %q", got)
+	}
+	undo()
+	n := len(fake.Of("crpc_push_CheckMailbox"))
+	r.restart()
+	var req struct {
+		AfterSequence *int64 `json:"afterSequence"`
+	}
+	json.Unmarshal(fake.WaitKind("crpc_push_CheckMailbox", n+1, 10*time.Second), &req)
+	if req.AfterSequence == nil {
+		t.Fatal("the next start read the mailbox from no place")
+	}
+	if *req.AfterSequence != 1 {
+		t.Fatalf("the next start read the mailbox after %d, want after 1", *req.AfterSequence)
+	}
+	r.waitFor("the edit read again", func() bool { return r.message(roDM, "m-e")["text"] == "invented poisoned" })
 }
 
 // When Roam signs the account out everywhere, the socket closes and stays

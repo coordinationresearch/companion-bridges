@@ -156,21 +156,22 @@ func (c *RoamClient) status(chatID string) (roam.ChatStatus, bool) {
 }
 
 // queueResync hands bridgev2 one Chat. A Chat with a newer message than
-// bridgev2 holds is caught up; a new one gets its room and history.
-func (c *RoamClient) queueResync(chat roam.Chat) {
+// bridgev2 holds is caught up; a new one gets its room and history. It
+// reports whether bridgev2 took it.
+func (c *RoamClient) queueResync(chat roam.Chat) bool {
 	st, _ := c.status(chat.ID)
 	latest := st.LastMessageTime
 	if latest == 0 {
 		latest = chat.StartedTimestamp
 	}
-	c.login.QueueRemoteEvent(&simplevent.ChatResync{
+	return c.login.QueueRemoteEvent(&simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type: bridgev2.RemoteEventChatResync, PortalKey: MakePortalKey(chat.ID, c.login.ID),
 			CreatePortal: true, Timestamp: UnixMicro(latest),
 		},
 		ChatInfo:        c.chatInfo(chat),
 		LatestMessageTS: UnixMicro(latest),
-	})
+	}).Success
 }
 
 // chatInfo describes a Chat for bridgev2. A channel or meeting Chat is a
@@ -315,10 +316,7 @@ func (c *RoamClient) readMailbox(ctx context.Context) bool {
 			if !c.mailbox.deliver(resp.MailboxID, e.Sequence) && !fresh {
 				continue
 			}
-			if len(e.Payload) > 0 {
-				c.notification(e.Payload)
-			}
-			c.handledThrough(resp.MailboxID, e.Sequence)
+			c.handle(resp.MailboxID, e.Sequence, e.Payload)
 		}
 		if last == 0 || resp.RemainingEntries == "" || resp.RemainingEntries == "none" {
 			complete = true
@@ -333,17 +331,6 @@ func (c *RoamClient) readMailbox(ctx context.Context) bool {
 		})
 	}
 	return fresh
-}
-
-// handledThrough marks a push handled once the work its notification
-// queued has run: it goes on the same queue, after that work. Only then
-// does the mailbox's saved place move past it, so a quit before then reads
-// the push again at the next start.
-func (c *RoamClient) handledThrough(mailboxID string, seq int64) {
-	c.queue.add(func(ctx context.Context) {
-		c.handled.deliver(mailboxID, seq)
-		c.saveMailbox(ctx)
-	})
 }
 
 // saveMailbox saves how far the handled pushes reach. It runs on the
