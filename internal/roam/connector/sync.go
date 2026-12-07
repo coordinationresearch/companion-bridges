@@ -3,6 +3,8 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"time"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -30,20 +32,26 @@ var listModes = []struct {
 // it is done.
 const maxListPages = 400
 
+// listTries is how many times one page of a list is asked for before the
+// list is left incomplete until the next connect.
+const listTries = 4
+
 // syncChats lists the Chats and hands each to bridgev2, which makes its
 // room and brings in its history. full reads every page; otherwise each
 // list's first page only, which a reconnect needs.
 func (c *RoamClient) syncChats(ctx context.Context, full bool) {
 	seen := map[string]bool{}
+	complete := true
 	for _, lm := range listModes {
 		var before int64
 		for page := 0; page < maxListPages; page++ {
-			if c.pace.wait(ctx) != nil {
+			resp, err := c.listPage(ctx, roam.InboxRequest{ListMode: lm.mode, Limit: lm.limit, BeforeTimestamp: before})
+			if ctx.Err() != nil {
 				return
 			}
-			resp, err := c.api().ListInboxEntries(ctx, roam.InboxRequest{ListMode: lm.mode, Limit: lm.limit, BeforeTimestamp: before})
 			if err != nil {
-				c.login.Log.Debug().Str("list_mode", lm.mode).Msg("roam inbox list failed")
+				c.login.Log.Debug().Str("list_mode", lm.mode).Int("page", page).Msg("roam inbox list failed")
+				complete = false
 				break
 			}
 			c.absorb(resp.Chats, resp.Statuses, resp.Addresses)
@@ -67,12 +75,46 @@ func (c *RoamClient) syncChats(ctx context.Context, full bool) {
 			before = next
 		}
 	}
+	// Only a list read to its end counts: one cut short is read whole
+	// again at the next connect.
 	c.mu.Lock()
-	if full {
+	if full && complete {
 		c.synced = true
 	}
 	c.mu.Unlock()
-	c.login.Log.Debug().Int("chats", len(seen)).Bool("full", full).Msg("roam chat list read")
+	c.login.Log.Debug().Int("chats", len(seen)).Bool("full", full).Bool("complete", complete).Msg("roam chat list read")
+}
+
+// listPage reads one page of a list at the account's pace, and asks again
+// after a failure: after a throttle once it runs out, otherwise after a
+// backoff.
+func (c *RoamClient) listPage(ctx context.Context, req roam.InboxRequest) (*roam.ListInboxEntriesResponse, error) {
+	var err error
+	for try := 0; try < listTries; try++ {
+		if err = c.pace.wait(ctx); err != nil {
+			return nil, err
+		}
+		var resp *roam.ListInboxEntriesResponse
+		if resp, err = c.api().ListInboxEntries(ctx, req); err == nil {
+			return resp, nil
+		}
+		if errors.Is(err, roam.ErrNotConnected) || errors.Is(err, roam.ErrClosed) {
+			return nil, err
+		}
+		wait := roam.Backoff(try)
+		var te *roam.ThrottledError
+		if errors.As(err, &te) {
+			wait = max(time.Until(te.Until), wait)
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+	return nil, err
 }
 
 // listable leaves out Chats with nothing to keep: a confidential Chat's

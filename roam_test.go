@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -54,6 +55,8 @@ type roWorld struct {
 	// threads holds each thread's replies, by its first message's time.
 	threads map[int64][]map[string]any
 	sentTS  int64
+	// inbox is the fake's answer to ListInboxEntries, for a test to wrap.
+	inbox roamtest.Handler
 }
 
 func (w *roWorld) msg(chat, id, from, text string, ts int64) map[string]any {
@@ -100,7 +103,7 @@ func newRoWorld(t *testing.T) *roWorld {
 		return map[string]any{"mailboxId": "mailbox-1", "entries": []any{}, "addressIds": []string{roSelf}, "highestDelivered": 0}, nil
 	})
 	// The chats list comes in two pages, the others in one.
-	fake.Handle("crpc_chat_ListInboxEntries", func(raw json.RawMessage) (any, error) {
+	w.inbox = func(raw json.RawMessage) (any, error) {
 		var req struct {
 			Requests []struct {
 				ListMode        string `json:"listMode"`
@@ -130,7 +133,8 @@ func newRoWorld(t *testing.T) *roWorld {
 		}
 		out["nextBeforeTimestamps"] = next
 		return out, nil
-	})
+	}
+	fake.Handle("crpc_chat_ListInboxEntries", w.inbox)
 	fake.Handle("crpc_chat_GetChatsById", func(raw json.RawMessage) (any, error) {
 		var req struct {
 			ChatIDs []string `json:"chatIds"`
@@ -873,4 +877,27 @@ func TestRoamThreadInHistory(t *testing.T) {
 		_, code := r.call("messages.get", map[string]any{"chat": roChatID(roDM), "id": "r-2"})
 		return code == ""
 	})
+}
+
+// A page of the Chat list that fails is asked for again, and the sign-in's
+// list counts as read only once every page came.
+func TestRoamInboxPageRetried(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	var mu sync.Mutex
+	failed := false
+	fake.Handle("crpc_chat_ListInboxEntries", func(raw json.RawMessage) (any, error) {
+		if strings.Contains(string(raw), `"listMode":"chats"`) && strings.Contains(string(raw), "beforeTimestamp") {
+			mu.Lock()
+			first := !failed
+			failed = true
+			mu.Unlock()
+			if first {
+				return nil, errors.New("internal")
+			}
+		}
+		return r.world.inbox(raw)
+	})
+	r.signIn()
+	r.waitFor("the group DM from the list's second page", func() bool { return r.chats()[roChatID(roGroupDM)] != nil })
 }
