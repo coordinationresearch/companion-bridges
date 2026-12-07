@@ -10,6 +10,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
+	roam "github.com/coordinationresearch/companion-bridges/internal/roam/connector"
 )
 
 // refusalCodes maps the connectors' fixed error codes, bridgev2's
@@ -38,6 +39,8 @@ var refusalCodes = map[string]string{
 	slack.ErrLoginAccountInactive.ErrCode:    protocol.CodeAccountSuspended,
 	slack.ErrLoginTeamDisabled.ErrCode:       protocol.CodeAccountSuspended,
 	twitter.ErrJuiceboxLocked.ErrCode:        protocol.CodePasscodeLocked,
+	roam.ErrLoginRefused.ErrCode:             protocol.CodeCookiesRejected,
+	roam.ErrLoginThrottled.ErrCode:           protocol.CodeRateLimited,
 }
 
 // refusalCode is the wire's code for a connector's refusal: the one its

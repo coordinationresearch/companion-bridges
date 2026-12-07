@@ -1,0 +1,652 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coordinationresearch/companion-bridges/internal/bridge"
+	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
+	roam "github.com/coordinationresearch/companion-bridges/internal/roam/connector"
+	"github.com/coordinationresearch/companion-bridges/internal/roam/roamtest"
+)
+
+// The Roam fixture: the account, one friend, a DM, a group DM, a channel
+// and a meeting Chat, all invented.
+const (
+	roSelf     = roamtest.SelfAddress
+	roEmail    = roamtest.SelfEmail
+	roFriend   = "00000000-0000-4000-8000-00000000a002"
+	roThird    = "00000000-0000-4000-8000-00000000a003"
+	roGroup    = "00000000-0000-4000-8000-00000000b001"
+	roMeetGrp  = "00000000-0000-4000-8000-00000000b002"
+	roDM       = "00000000-0000-4000-8000-00000000c001"
+	roGroupDM  = "00000000-0000-4000-8000-00000000c002"
+	roChannel  = "00000000-0000-4000-8000-00000000c003"
+	roMeeting  = "00000000-0000-4000-8000-00000000c004"
+	roAccount  = "roam:" + roEmail
+	roFriendNm = "Invented Friend"
+)
+
+func roJWT() string {
+	claims, _ := json.Marshal(map[string]any{"addressId": roSelf, "email": roEmail})
+	return "eyJhbGciOiJIUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(claims) + ".fixture-signature"
+}
+
+func roChatID(id string) string { return "roam##" + roEmail + "##" + id }
+
+// roWorld is the fake's data and its answers.
+type roWorld struct {
+	fake *roamtest.Server
+	now  int64
+
+	mu      sync.Mutex
+	history map[string][]map[string]any
+	sentTS  int64
+}
+
+func (w *roWorld) msg(chat, id, from, text string, ts int64) map[string]any {
+	return map[string]any{"chatId": chat, "messageId": id, "addressId": from, "timestamp": ts, "version": 1,
+		"content": map[string]any{"contentType": "text", "text": text}}
+}
+
+func newRoWorld(t *testing.T) *roWorld {
+	fake := roamtest.New(t)
+	now := time.Now().UnixMicro()
+	w := &roWorld{fake: fake, now: now, history: map[string][]map[string]any{}, sentTS: now}
+	hour := int64(time.Hour / time.Microsecond)
+	w.history[roDM] = []map[string]any{
+		w.msg(roDM, "m-1", roFriend, "invented one", now-5*hour),
+		w.msg(roDM, "m-2", roSelf, "invented two", now-4*hour),
+		w.msg(roDM, "m-3", roFriend, "invented three <!<@friend@@example.invalid|||Invented Friend>!>", now-3*hour),
+	}
+	addrs := []map[string]any{
+		{"addressId": roSelf, "targetType": "email", "email": roEmail, "displayName": "Invented Owner"},
+		{"addressId": roFriend, "targetType": "email", "email": "friend@example.invalid", "displayName": roFriendNm},
+		{"addressId": roThird, "targetType": "email", "email": "third@example.invalid", "displayName": "Invented Third"},
+		{"addressId": roGroup, "targetType": "group", "displayName": "invented-channel"},
+		{"addressId": roMeetGrp, "targetType": "group", "displayName": "Invented Meeting"},
+	}
+	chats := map[string]map[string]any{
+		roDM:      {"id": roDM, "chatType": "address", "sortedAddressIds": []string{roSelf, roFriend}, "clientAddressIds": []string{roSelf}},
+		roGroupDM: {"id": roGroupDM, "chatType": "address", "sortedAddressIds": []string{roSelf, roFriend, roThird}, "clientAddressIds": []string{roSelf}},
+		roChannel: {"id": roChannel, "chatType": "channel", "sortedAddressIds": []string{roGroup}, "clientAddressIds": []string{roSelf}},
+		roMeeting: {"id": roMeeting, "chatType": "meetingChannel", "sortedAddressIds": []string{roMeetGrp}, "clientAddressIds": []string{roSelf}},
+	}
+	status := func(id string, last int64) map[string]any {
+		return map[string]any{"chatId": id, "lastMessageTime": last, "clientReadThrough": last, "unreadCount": 0}
+	}
+	fake.Handle("crpc_auth_StartElectronLogin", func(json.RawMessage) (any, error) {
+		return map[string]any{"loginUrl": "https://ro.am/r/#/login/desktop?ela=invented"}, nil
+	})
+	fake.Handle("crpc_add_GetChatSenderAddresses", func(json.RawMessage) (any, error) {
+		return map[string]any{"senderAddresses": addrs[:1]}, nil
+	})
+	fake.Handle("crpc_add_GetAddresses", func(json.RawMessage) (any, error) {
+		return map[string]any{"addresses": addrs}, nil
+	})
+	fake.Handle("crpc_push_CheckMailbox", func(json.RawMessage) (any, error) {
+		return map[string]any{"mailboxId": "mailbox-1", "entries": []any{}, "addressIds": []string{roSelf}, "highestDelivered": 0}, nil
+	})
+	// The chats list comes in two pages, the others in one.
+	fake.Handle("crpc_chat_ListInboxEntries", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			Requests []struct {
+				ListMode        string `json:"listMode"`
+				BeforeTimestamp int64  `json:"beforeTimestamp"`
+			} `json:"requests"`
+		}
+		json.Unmarshal(raw, &req)
+		r := req.Requests[0]
+		out := map[string]any{"addresses": addrs, "threadSummaries": []any{}}
+		next := []map[string]any{{"listMode": r.ListMode, "unread": false}}
+		switch {
+		case r.ListMode == "chats" && r.BeforeTimestamp == 0:
+			out["chats"] = []any{chats[roDM]}
+			out["statuses"] = []any{status(roDM, now-3*hour)}
+			next[0]["nextBeforeTimestamp"] = now - 3*hour
+		case r.ListMode == "chats":
+			out["chats"] = []any{chats[roGroupDM]}
+			out["statuses"] = []any{status(roGroupDM, now-6*hour)}
+		case r.ListMode == "groups":
+			out["chats"] = []any{chats[roChannel]}
+			out["statuses"] = []any{status(roChannel, now-48*hour)}
+		case r.ListMode == "meetings":
+			out["chats"] = []any{chats[roMeeting]}
+			out["statuses"] = []any{status(roMeeting, now-48*hour)}
+		default:
+			out["chats"] = []any{}
+		}
+		out["nextBeforeTimestamps"] = next
+		return out, nil
+	})
+	fake.Handle("crpc_chat_GetChatsById", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			ChatIDs []string `json:"chatIds"`
+		}
+		json.Unmarshal(raw, &req)
+		var out []any
+		for _, id := range req.ChatIDs {
+			if c, ok := chats[id]; ok {
+				out = append(out, c)
+			}
+		}
+		return map[string]any{"chats": out, "addresses": addrs}, nil
+	})
+	// History: the newest two of the DM, then the first before them.
+	fake.Handle("crpc_msg_GetChatMessages", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			ChatID    string `json:"chatId"`
+			Timestamp int64  `json:"timestamp"`
+			Direction string `json:"direction"`
+		}
+		json.Unmarshal(raw, &req)
+		w.mu.Lock()
+		all := append([]map[string]any(nil), w.history[req.ChatID]...)
+		w.mu.Unlock()
+		var page []map[string]any
+		start := any("first")
+		switch {
+		case req.Direction == "onOrAfter":
+			for _, m := range all {
+				if m["timestamp"].(int64) >= req.Timestamp {
+					page = append(page, m)
+				}
+			}
+			start = req.Timestamp
+		case req.Timestamp == 0 && len(all) > 2:
+			page = all[len(all)-2:]
+			start = page[0]["timestamp"]
+		default:
+			for _, m := range all {
+				if req.Timestamp == 0 || m["timestamp"].(int64) < req.Timestamp {
+					page = append(page, m)
+				}
+			}
+		}
+		if page == nil {
+			page = []map[string]any{}
+		}
+		return map[string]any{"chatId": req.ChatID, "messages": page, "reactions": []any{},
+			"timestampRange": map[string]any{"start": start, "end": "last"}}, nil
+	})
+	// A send is echoed back with the time Roam gives it.
+	fake.Handle("crpc_msg_SendMessage", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			Message map[string]any `json:"message"`
+		}
+		json.Unmarshal(raw, &req)
+		w.mu.Lock()
+		w.sentTS += 10
+		req.Message["timestamp"] = w.sentTS
+		w.mu.Unlock()
+		req.Message["sendStatus"] = "sent"
+		go fake.Notify(0, map[string]any{"kind": "srv_not_ChatMessage", "message": req.Message, "senderAddress": addrs[0], "listModes": []string{"chats"}})
+		return map[string]any{}, nil
+	})
+	fake.Handle("crpc_asset_CreateAsset", func(json.RawMessage) (any, error) {
+		return map[string]any{"assetId": "asset-1", "uploadToken": "upload-token-1"}, nil
+	})
+	fake.Handle("crpc_item_CreateItem", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			Item map[string]any `json:"item"`
+		}
+		json.Unmarshal(raw, &req)
+		req.Item["status"] = "Uploading"
+		return map[string]any{"item": req.Item}, nil
+	})
+	return w
+}
+
+type roRun struct {
+	*signinRun
+	world *roWorld
+	logw  *lockedWriter
+	// debug is the libraries' full log, which may hold IDs.
+	debug *lockedWriter
+}
+
+// call is signinRun.call without its copy to the wire, which events
+// written in the background share.
+func (r *roRun) call(method string, params any) (map[string]any, string) {
+	r.t.Helper()
+	raw, _ := json.Marshal(params)
+	result, err := r.svc.Handle(context.Background(), method, raw)
+	if err != nil {
+		return nil, protocol.CodeOf(err)
+	}
+	out := map[string]any{}
+	b, _ := json.Marshal(result)
+	if err := json.Unmarshal(b, &out); err != nil {
+		r.t.Fatalf("%s result is not an object: %s", method, b)
+	}
+	return out, ""
+}
+
+func (r *roRun) ok(method string, params any) map[string]any {
+	r.t.Helper()
+	out, code := r.call(method, params)
+	if code != "" {
+		r.t.Fatalf("%s failed with %s", method, code)
+	}
+	return out
+}
+
+// logText is what the program has written to its stderr so far.
+func (r *roRun) logText() string {
+	r.logw.mu.Lock()
+	defer r.logw.mu.Unlock()
+	return r.logs.String()
+}
+
+func (r *roRun) debugText() string {
+	r.debug.mu.Lock()
+	defer r.debug.mu.Unlock()
+	return r.debug.w.(*bytes.Buffer).String()
+}
+
+func newRoRun(t *testing.T) *roRun {
+	t.Helper()
+	w := newRoWorld(t)
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &signinRun{t: t, dir: dir, wire: &bytes.Buffer{}, logs: &bytes.Buffer{}}
+	logs := &lockedWriter{w: r.logs}
+	cfg := roam.Config{
+		SocketURL: w.fake.SocketURL(), WebURL: w.fake.WebURL(), UploadURL: w.fake.UploadURL(), HTTPClient: w.fake.Client(),
+		HistoryGap: time.Millisecond, PingInterval: time.Second, SubmitWait: 3 * time.Second,
+	}
+	debug := &lockedWriter{w: &bytes.Buffer{}}
+	network := &bridge.Network{Adapter: bridge.Roam{Config: cfg}, CallLog: logs, DebugLog: debug}
+	svc, err := core.New(dir, core.Build{Version: "test"}, protocol.NewWriter(&lockedWriter{w: r.wire}), logs, network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.svc = svc
+	t.Cleanup(func() { closeService(svc) })
+	return &roRun{signinRun: r, world: w, logw: logs, debug: debug}
+}
+
+// signIn runs the roam flow: the cookies step, the tokens pushed to the
+// sign-in's own socket, and the submit that finishes on them.
+func (r *roRun) signIn() map[string]any {
+	r.t.Helper()
+	started := r.ok("login.start", map[string]any{"network": "roam", "flow": "roam"})
+	step := started["step"].(map[string]any)
+	cookies, _ := step["cookies"].(map[string]any)
+	if step["type"] != core.StepCookies || cookies == nil {
+		r.t.Fatalf("first step %v", step)
+	}
+	if cookies["url"] != "https://ro.am/r/#/login/desktop?ela=invented" || cookies["wait_for_url_pattern"] != roam.SuccessURLPattern {
+		r.t.Errorf("cookies step %v", cookies)
+	}
+	if f, ok := cookies["fields"].([]any); !ok || len(f) != 0 {
+		r.t.Errorf("the step's fields %v, want an empty list", cookies["fields"])
+	}
+	r.world.fake.WaitKind("crpc_auth_StartElectronLogin", 1, 2*time.Second)
+	if up := r.world.fake.Upgrades(); len(up) != 1 || up[0].Header.Get("Roam-Address-Email-Tokens") != "" {
+		r.t.Fatalf("the sign-in's socket: %v", up)
+	}
+	r.world.fake.Push(map[string]any{"kind": "srv_auth_AddTokens", "addressEmailTokens": map[string]string{roEmail: roJWT()}})
+	done := r.ok("login.submit", map[string]any{"login": started["login"], "fields": map[string]string{}})
+	return done["step"].(map[string]any)
+}
+
+func (r *roRun) waitFor(what string, cond func() bool) {
+	r.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			r.t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (r *roRun) chats() map[string]map[string]any {
+	out := map[string]map[string]any{}
+	res, code := r.call("chats.list", map[string]any{"account": roAccount, "limit": 50})
+	if code != "" {
+		return out
+	}
+	list, _ := res["chats"].([]any)
+	for _, c := range list {
+		m := c.(map[string]any)
+		out[m["id"].(string)] = m
+	}
+	return out
+}
+
+func (r *roRun) messages(chat string) []map[string]any {
+	res, code := r.call("messages.page", map[string]any{"chat": roChatID(chat), "limit": 50})
+	if code != "" {
+		return nil
+	}
+	var out []map[string]any
+	list, _ := res["messages"].([]any)
+	for _, m := range list {
+		out = append(out, m.(map[string]any))
+	}
+	return out
+}
+
+func (r *roRun) message(chat, id string) map[string]any {
+	for _, m := range r.messages(chat) {
+		if m["id"] == id {
+			return m
+		}
+	}
+	return nil
+}
+
+func body(t *testing.T, raw json.RawMessage) map[string]any {
+	t.Helper()
+	out := map[string]any{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// Sign-in finishes on the tokens Roam pushes to the sign-in's socket, and
+// the account is named by its email. The account's own socket then carries
+// the token in its header, reads its sender addresses and its mailbox, and
+// lists every Chat across the chats, groups and meetings lists, paging the
+// chats list. Channels and meeting Chats are marked channels; DMs and
+// group DMs are not. A DM's history comes in page by page, oldest last.
+func TestRoamSignInListsChatsAndHistory(t *testing.T) {
+	r := newRoRun(t)
+	done := r.signIn()
+	if done["type"] != core.StepComplete || done["account"] != roAccount {
+		t.Fatalf("after the tokens: %v", done)
+	}
+	fake := r.world.fake
+	r.waitFor("the account's socket", func() bool { return len(fake.Upgrades()) >= 2 })
+	if got := fake.Upgrades()[1].Header.Get("Roam-Address-Email-Tokens"); got != roJWT() {
+		t.Errorf("the account's socket sent token %q", got)
+	}
+	fake.WaitKind("crpc_add_GetChatSenderAddresses", 1, 5*time.Second)
+	mb := body(t, fake.WaitKind("crpc_push_CheckMailbox", 1, 5*time.Second))
+	if mb["resetMailbox"] != true {
+		t.Errorf("the first mailbox read %v, want a reset", mb)
+	}
+	r.waitFor("four Chats", func() bool { return len(r.chats()) == 4 })
+	chats := r.chats()
+	for id, want := range map[string]bool{roDM: false, roGroupDM: false, roChannel: true, roMeeting: true} {
+		c := chats[roChatID(id)]
+		if c == nil {
+			t.Fatalf("Chat %s missing from %v", id, chats)
+		}
+		got, _ := c["channel"].(bool)
+		if got != want {
+			t.Errorf("Chat %s channel = %v, want %v (%v)", id, got, want, c)
+		}
+	}
+	if chats[roChatID(roChannel)]["name"] != "invented-channel" {
+		t.Errorf("the channel's row %v", chats[roChatID(roChannel)])
+	}
+	if chats[roChatID(roDM)]["kind"] == chats[roChatID(roGroupDM)]["kind"] {
+		t.Errorf("a DM and a group DM share kind %v", chats[roChatID(roDM)]["kind"])
+	}
+	var modes []string
+	paged := false
+	for _, raw := range fake.Of("crpc_chat_ListInboxEntries") {
+		req := body(t, raw)["requests"].([]any)[0].(map[string]any)
+		modes = append(modes, req["listMode"].(string))
+		if req["listMode"] == "chats" && req["beforeTimestamp"] != nil {
+			paged = true
+		}
+	}
+	if !paged || !strings.Contains(strings.Join(modes, ","), "groups") || !strings.Contains(strings.Join(modes, ","), "meetings") {
+		t.Errorf("inbox lists read: %v (paged %v)", modes, paged)
+	}
+	r.waitFor("the DM's newest page", func() bool { return len(r.messages(roDM)) == 2 })
+	older := r.ok("messages.page", map[string]any{"chat": roChatID(roDM), "limit": 50, "older": true})
+	if older["fetched_older"] != true || older["start"] != true {
+		t.Errorf("the older page %v", older)
+	}
+	msgs := r.messages(roDM)
+	byID := map[string]map[string]any{}
+	for _, m := range msgs {
+		byID[m["id"].(string)] = m
+	}
+	if m := byID["m-3"]; m == nil || m["text"] != "invented three @Invented Friend" || m["from_me"] == true {
+		t.Errorf("m-3 %v", m)
+	}
+	if m := byID["m-2"]; m == nil || m["from_me"] != true {
+		t.Errorf("m-2 %v", m)
+	}
+	var before []float64
+	for _, raw := range fake.Of("crpc_msg_GetChatMessages") {
+		b := body(t, raw)
+		if b["chatId"] == roDM && b["direction"] == "before" {
+			ts, _ := b["timestamp"].(float64)
+			before = append(before, ts)
+		}
+	}
+	if len(before) < 2 || before[0] != 0 || before[1] == 0 {
+		t.Errorf("the DM's history pages asked before %v", before)
+	}
+}
+
+// Live pushes: a new message, its edit (a higher version), and a removal
+// (content "deleted"), in mailbox order.
+func TestRoamLivePushes(t *testing.T) {
+	r := newRoRun(t)
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake := r.world.fake
+	ts := time.Now().UnixMicro()
+	m4 := r.world.msg(roDM, "m-4", roFriend, "invented live", ts)
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": m4, "senderAddress": friend, "listModes": []string{"chats"}})
+	r.waitFor("the live message", func() bool { m := r.message(roDM, "m-4"); return m != nil && m["text"] == "invented live" })
+	edited := r.world.msg(roDM, "m-4", roFriend, "invented edited", ts)
+	edited["version"] = 2
+	fake.Notify(2, map[string]any{"kind": "srv_not_ChatMessage", "message": edited, "senderAddress": friend, "listModes": []string{"chats"}})
+	r.waitFor("the edit", func() bool { m := r.message(roDM, "m-4"); return m != nil && m["text"] == "invented edited" })
+	// A push the mailbox already gave is dropped.
+	fake.Notify(2, map[string]any{"kind": "srv_not_ChatMessage", "message": r.world.msg(roDM, "m-9", roFriend, "invented repeat", ts+5), "senderAddress": friend})
+	removed := r.world.msg(roDM, "m-4", roFriend, "", ts)
+	removed["content"] = map[string]any{"contentType": "deleted"}
+	removed["version"] = 3
+	fake.Notify(3, map[string]any{"kind": "srv_not_ChatMessage", "message": removed, "senderAddress": friend})
+	r.waitFor("the removal", func() bool { m := r.message(roDM, "m-4"); return m == nil || m["gone"] == true })
+	if r.message(roDM, "m-9") != nil {
+		t.Errorf("a repeated sequence was delivered")
+	}
+}
+
+// Writes go out in Roam's own shapes: a send, a thread reply, a reaction
+// and its removal, a read mark with the Chat's own addresses, and a file
+// through an asset, an item and tus.
+func TestRoamWrites(t *testing.T) {
+	r := newRoRun(t)
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake := r.world.fake
+	m3ts := r.world.history[roDM][2]["timestamp"].(int64)
+
+	res := r.ok("send", map[string]any{"chat": roChatID(roDM), "key": "k-1", "text": "invented send"})
+	if res["status"] != core.StatusDone {
+		t.Fatalf("send %v", res)
+	}
+	sent := body(t, fake.Of("crpc_msg_SendMessage")[0])["message"].(map[string]any)
+	if sent["chatId"] != roDM || sent["addressId"] != roSelf || sent["version"] != float64(1) || sent["threadTimestamp"] != nil ||
+		sent["content"].(map[string]any)["text"] != "invented send" || sent["content"].(map[string]any)["contentType"] != "text" {
+		t.Errorf("send body %v", sent)
+	}
+	if id, _ := sent["messageId"].(string); len(id) != 36 || id[14] != '7' {
+		t.Errorf("message ID %q is not a UUIDv7", id)
+	}
+
+	r.ok("send", map[string]any{"chat": roChatID(roDM), "key": "k-2", "text": "invented reply", "reply_to": "m-3"})
+	reply := body(t, fake.Of("crpc_msg_SendMessage")[1])["message"].(map[string]any)
+	if reply["threadTimestamp"] != float64(m3ts) {
+		t.Errorf("reply threadTimestamp %v, want %d", reply["threadTimestamp"], m3ts)
+	}
+
+	r.ok("react", map[string]any{"chat": roChatID(roDM), "key": "k-3", "message": "m-3", "emoji": "👍"})
+	add := body(t, fake.WaitKind("crpc_react_AddReaction", 1, 2*time.Second))
+	if add["chatId"] != roDM || add["messageTimestamp"] != float64(m3ts) || add["emojiText"] != "👍" {
+		t.Errorf("reaction %v", add)
+	}
+	r.ok("unreact", map[string]any{"chat": roChatID(roDM), "key": "k-4", "message": "m-3", "emoji": "👍"})
+	rm := body(t, fake.WaitKind("crpc_react_RemoveReaction", 1, 2*time.Second))
+	if rm["messageTimestamp"] != float64(m3ts) || rm["emojiText"] != "👍" {
+		t.Errorf("reaction removal %v", rm)
+	}
+
+	r.ok("markRead", map[string]any{"chat": roChatID(roDM), "key": "k-5", "up_to": "m-3"})
+	mark := body(t, fake.WaitKind("cli_chat_UpdateReadThrough", 1, 2*time.Second))
+	if mark["chatId"] != roDM || mark["clientReadThrough"] != float64(m3ts) {
+		t.Errorf("read mark %v", mark)
+	}
+	if ids, _ := mark["addressIds"].([]any); len(ids) != 1 || ids[0] != roSelf {
+		t.Errorf("read mark addresses %v", mark["addressIds"])
+	}
+
+	file := filepath.Join(t.TempDir(), "invented.txt")
+	os.WriteFile(file, []byte("invented file"), 0o600)
+	res = r.ok("send", map[string]any{"chat": roChatID(roDM), "key": "k-6", "file": map[string]any{"path": file, "name": "invented.txt", "mime": "text/plain"}})
+	if res["status"] != core.StatusDone {
+		t.Fatalf("file send %v", res)
+	}
+	asset := body(t, fake.Of("crpc_asset_CreateAsset")[0])
+	if asset["name"] != "invented.txt" || asset["ownerAddressId"] != roSelf {
+		t.Errorf("asset %v", asset)
+	}
+	item := body(t, fake.Of("crpc_item_CreateItem")[0])
+	it := item["item"].(map[string]any)
+	if it["itemType"] != "asset" || it["data"].(map[string]any)["assetId"] != "asset-1" || item["addressId"] != roSelf {
+		t.Errorf("item %v", item)
+	}
+	if got := fake.Uploaded()["upload-1"]; string(got) != "invented file" {
+		t.Errorf("uploaded %q", got)
+	}
+	fileMsg := body(t, fake.Of("crpc_msg_SendMessage")[2])["message"].(map[string]any)
+	items, _ := fileMsg["content"].(map[string]any)["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["itemId"] != it["id"] {
+		t.Errorf("file message %v", fileMsg)
+	}
+}
+
+// Close code 4002 stops the account with no reconnect, and says Roam
+// changed its protocol; 4003 is a temporary ban.
+func TestRoamCloseCodes(t *testing.T) {
+	for _, tc := range []struct {
+		code  int
+		state string
+	}{
+		{4002, core.StateCodeStoppedByNetwork},
+		{4003, core.StateCodeTemporarilyBanned},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			r := newRoRun(t)
+			r.signIn()
+			fake := r.world.fake
+			r.waitFor("the account's socket", func() bool { return fake.Open() == 1 && len(fake.Upgrades()) == 2 })
+			fake.WaitKind("crpc_push_CheckMailbox", 1, 5*time.Second)
+			fake.CloseAll(tc.code)
+			var acct map[string]any
+			r.waitFor("the account's state", func() bool {
+				res := r.ok("accounts", map[string]any{})
+				for _, a := range res["accounts"].([]any) {
+					acct = a.(map[string]any)
+				}
+				return acct != nil && acct["state"] == core.StateError && acct["code"] == tc.state
+			})
+			time.Sleep(200 * time.Millisecond)
+			if n := len(fake.Upgrades()); n != 2 {
+				t.Errorf("%d sockets after a fatal close, want 2", n)
+			}
+		})
+	}
+}
+
+// The program's stderr carries no token, email, message text or name.
+// The libraries' full log, written only with --debug-log, holds IDs, the
+// account's email among them as its login ID, but never the token, an
+// upload token or a message's text.
+func TestRoamLogsKeepSecretsOut(t *testing.T) {
+	r := newRoRun(t)
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	r.ok("send", map[string]any{"chat": roChatID(roDM), "key": "k-1", "text": "invented secret send"})
+	file := filepath.Join(t.TempDir(), "invented.txt")
+	os.WriteFile(file, []byte("invented file"), 0o600)
+	r.ok("send", map[string]any{"chat": roChatID(roDM), "key": "k-2", "file": map[string]any{"path": file, "name": "invented.txt", "mime": "text/plain"}})
+	time.Sleep(100 * time.Millisecond)
+	stderr, debug := r.logText(), r.debugText()
+	if debug == "" {
+		t.Fatal("no debug log to check")
+	}
+	secrets := []string{roJWT(), "fixture-signature", "upload-token-1", "invented three", "invented secret send", "client-data-jwt", "session-jwt"}
+	for _, secret := range secrets {
+		if strings.Contains(stderr, secret) || strings.Contains(debug, secret) {
+			t.Errorf("a log carries %q", secret)
+		}
+	}
+	for _, secret := range []string{roEmail, "friend@example.invalid", roFriendNm, "Invented Owner"} {
+		if strings.Contains(stderr, secret) {
+			t.Errorf("stderr carries %q", secret)
+		}
+	}
+}
+
+// Reactions reach the program only through a Chat's live stream. The
+// program opens one for each Chat with a message in the last day, here the
+// DM and the group DM, and a reaction update there lands on its message.
+func TestRoamStreamReactions(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	m3ts := r.world.history[roDM][2]["timestamp"].(int64)
+	send := make(chan func(any), 4)
+	fake.HandleStream("crpc_msg_GetChatMessagesAndSubscribe", func(id string, req json.RawMessage, s func(any)) {
+		var b struct {
+			ChatID string `json:"chatId"`
+		}
+		json.Unmarshal(req, &b)
+		if b.ChatID == roDM {
+			send <- s
+		}
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	var stream func(any)
+	select {
+	case stream = <-send:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no stream opened for the DM")
+	}
+	stream(map[string]any{"kind": "cresp_msg_GetChatMessagesAndSubscribe", "update": map[string]any{
+		"kind": "ReactionUpdate",
+		"reactions": []any{map[string]any{"chatId": roDM, "messageTimestamp": m3ts, "reactions": []any{
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": "heart", "emojiText": "❤️"},
+				"reactors": []any{map[string]any{"addressId": roFriend}}},
+		}}},
+	}})
+	r.waitFor("the reaction", func() bool {
+		m := r.message(roDM, "m-3")
+		rs, _ := m["reactions"].([]any)
+		return len(rs) == 1 && rs[0].(map[string]any)["emoji"] == "❤️"
+	})
+	for _, raw := range fake.Of("crpc_msg_GetChatMessagesAndSubscribe") {
+		if id := body(t, raw)["chatId"]; id == roChannel || id == roMeeting {
+			t.Errorf("a stream opened for %v, whose last message is two days old", id)
+		}
+	}
+}

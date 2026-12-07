@@ -30,6 +30,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
+	roamconn "github.com/coordinationresearch/companion-bridges/internal/roam/connector"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
@@ -273,6 +274,9 @@ func (m *matrix) SendBridgeStatus(ctx context.Context, state *status.BridgeState
 // source, compared whole and never passed on.
 var temporaryBanErrors = map[status.BridgeStateErrorCode]bool{
 	connector.WATemporaryBan: true,
+	// Roam closed the socket as throttled (4003), after which its own app
+	// stops reconnecting too.
+	roamconn.ErrCodeThrottled: true,
 }
 
 // accountState maps a bridge state to an account state and one of core's

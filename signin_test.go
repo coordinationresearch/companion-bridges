@@ -516,7 +516,7 @@ func assertNoSentinel(t *testing.T, where string, b []byte, sentinels []string) 
 
 // hello answers protocol 3 and lists each Network this build carries with
 // its sign-in flows and what its writes reach. WhatsApp keeps its QR flow first.
-func TestHelloListsTheFiveNetworks(t *testing.T) {
+func TestHelloListsTheSixNetworks(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	svc, err := core.New(dir, core.Build{Version: "test"}, protocol.NewWriter(io.Discard), io.Discard, networks(nil)...)
 	if err != nil {
@@ -538,14 +538,15 @@ func TestHelloListsTheFiveNetworks(t *testing.T) {
 		// WhatsApp writes to any Chat, by the Owner's decision of
 		// 2026-11-22, Instagram and Slack to the Chats they sent, by his of
 		// 2026-11-26 and 2026-11-30, X too and LinkedIn also to the Chats
-		// chats.create gave, by his of 2026-12-06 and 2026-11-24.
+		// chats.create gave, by his of 2026-12-06 and 2026-11-24. Roam
+		// writes to the Chats it sent, as Slack does.
 		want := "own_chat_only"
 		switch n["id"] {
 		case "whatsapp":
 			want = "any_chat"
 		case "linkedin":
 			want = "existing_and_created_chats"
-		case "instagram", "slack", "x":
+		case "instagram", "slack", "x", "roam":
 			want = "existing_chats"
 		}
 		if n["writes"] != want {
@@ -561,6 +562,7 @@ func TestHelloListsTheFiveNetworks(t *testing.T) {
 		{"linkedin", "cookies"},
 		{"x", "cookies"},
 		{"slack", "token"},
+		{"roam", "roam"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("hello's Networks and flows:\n got %v\nwant %v", got, want)
