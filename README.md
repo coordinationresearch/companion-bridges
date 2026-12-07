@@ -20,6 +20,11 @@ below. LinkedIn and X have none, and write in any Chat the Network has sent.
 LinkedIn also starts one-to-one Chats with `chats.create`. Slack writes in any
 Chat Slack has sent and starts none (see Slack below).
 
+Roam has no mautrix connector. The program carries its own,
+`internal/roam/connector`, a `bridgev2` connector on the client protocol
+Roam's desktop app speaks (`internal/roam`), run the same way (see Roam
+below).
+
 ## Licence
 
 AGPL-3.0, because the connectors it links are AGPL-3.0. The source is public so
@@ -31,6 +36,9 @@ mautrix-slack is AGPL-3.0, with the exceptions in its `LICENSE.exceptions`,
 which name Beeper and Element and grant this program nothing. It links
 `github.com/slack-go/slack`, which `go.mod` replaces with Beeper's fork
 `github.com/beeper/slackgo` (BSD-2-Clause, `LICENSE` at its root).
+
+The Roam connector is this repository's own code, under its AGPL-3.0. Its
+socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
 
 ## What this version does and does not do
 
@@ -89,6 +97,12 @@ which name Beeper and Element and grant this program nothing. It links
   deletes the account's own messages in any Chat Slack sent, DMs, group DMs
   and channels, and starts none. This is the Owner's decision of
   2026-11-30.
+- Signs in to Roam through the window on Roam's own sign-in page. It brings
+  in every DM, group DM, channel and meeting Chat, with history (decision 51
+  of 2026-12-07; see Roam below). It sends, replies, reacts, sends files and
+  marks read in any Chat Roam sent, and starts none; each of those passed a
+  live check on the Owner's account on 2026-12-07. Edits and deletes are
+  off.
 - On LinkedIn and X, sends, replies, reacts, sends files and marks read in
   any Chat the Network sent that isn't a message request, and edits and
   deletes nothing there, apart from LinkedIn's Chats above. This is the
@@ -206,12 +220,12 @@ Each line is one JSON object.
 
 `hello` reports `protocol: 3`, and lists each Network with its sign-in flows:
 `whatsapp` (`qr`, `phone`), `instagram` (`instagram`), `linkedin` (`cookies`),
-`x` (`cookies`) and `slack` (`token`). `login.start` with a flow the list does not name gets
+`x` (`cookies`), `slack` (`token`) and `roam` (`roam`). `login.start` with a flow the list does not name gets
 `bad_request`.
 
 Each Network in `hello` also carries `writes`, which Chats its writes may
-reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram`, `slack`
-and `x` (any Chat the Network sent that is not a message request, with no
+reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram`, `slack`,
+`roam` and `x` (any Chat the Network sent that is not a message request, with no
 `chats.create` and no `contacts.check`), and `existing_and_created_chats` for
 `linkedin` (the same, and `chats.create` for a one-to-one Chat). A caller reads each Chat's `writable` to know
 whether a write may go there now.
@@ -553,11 +567,12 @@ These fields are all optional additions to protocol 2.
   Chat. `member`: a one-to-one Chat with no name of its own, named after its
   other member's display name. `none`: nothing names the Chat, and `name` is
   empty. The program never makes a name from an ID.
-- `channel: true`, on Slack only, marks a public or private channel. A
+- `channel: true`, on Slack and Roam only, marks a public or private channel,
+  and on Roam a meeting Chat too. A
   channel's `kind` is `group`. A group DM is `kind: "group"` without it, and
   a DM is `kind: "dm"`. A channel that becomes a group DM, or back, sends
   `chat.changed` with the reason `kind`.
-- `unread_mentions`, on Slack only and on every Slack Chat, counts the Chat's
+- `unread_mentions`, on Slack and Roam only and on every Chat there, counts the Chat's
   unread messages that mention the account (`mentions_me` below), 0 when
   none does.
 
@@ -593,6 +608,11 @@ A reaction belongs to one part of a split message. When the Network names the
 part, the reaction shows on that part only. When it names none, or names a part
 the store does not hold, the reaction shows on the first part only.
 
+An edit the Network reports can take a part away, such as a file's caption,
+which then reads as removed (`message.gone`). A later edit that adds the part
+again brings it back with its new text and sends `message.changed`. A part of
+a message removed whole stays removed.
+
 A message's `kind` is `text`, `image`, `video`, `audio`, `voice`, `file`,
 `location`, `notice`, `emote`, `sticker`, `poll` or `unsupported`. A `poll` is
 the start of a poll, and its text is the connector's rendering of the question
@@ -603,8 +623,10 @@ a sender and a time and no text, so the Chat shows that something arrived.
 On Slack a message from someone else carries `mentions_me: true` when it tags
 the account's user, a user group the account is in, or `@here`, `@channel` or
 `@everyone`. It is set when the message is stored and kept on every part of
-it, and an edit that adds or removes a mention sets or clears it. On every
-other Network it is absent.
+it, and an edit that adds or removes a mention sets or clears it. On Roam it
+works the same way for a mention of the account's address, `@all`, or the
+channel's own group, a mention in a file's caption included. On every other
+Network it is absent.
 
 ### Writes
 
@@ -1018,6 +1040,57 @@ writable as one Slack sent. A Chat stored under another key, or under
 another workspace's team, is refused. Whether the account is in a channel
 is asked of Slack each time, not read from the connector's copy, which it
 keeps for an hour.
+
+### Roam
+
+The program's own connector speaks Roam's private client protocol, read
+from Roam's desktop app: a socket at `wss://ro.am/messaging` whose calls are
+relayed to Roam's backends, pushes through a per-client mailbox, and files
+through a tus server at `uploads.ro.am`. Roam can change it without notice.
+A socket Roam closes with code 4002 means Roam updated its protocol: the
+account stops with `stopped_by_network` and makes no retry, as do 1008
+(blocked) and a refused upgrade. Code 4003 (throttled) reads as
+`temporarily_banned`. Throttle frames hold back that kind of call until they
+run out. Each socket reads the mailbox when it opens, and a push that comes
+live before that read is done waits for it, so pushes apply in mailbox order.
+
+- account: `roam:<email>`, the email in lower case, such as
+  `roam:owner@example.invalid`. Two emails are two accounts.
+- Chat: `roam##<email>##<chat ID>`, Roam's Chat ID, a UUID.
+- a person, as `sender` and a member's `id`: Roam's address ID, a UUID, the
+  account's own among them. Every Handle is a `network_id`.
+
+The sign-in is the `roam` flow, one cookies step with no fields. Its `url` is
+the one-time login page Roam's server gives the connector's own anonymous
+socket, and `wait_for_url_pattern` is Roam's page for a signed-in desktop
+client, `^https://ro\.am/r/#/login/desktop/success`. The window reads
+nothing: Roam pushes the account's token to that socket once the sign-in
+works, and `login.submit` with empty `fields` waits up to 25 seconds for it.
+A `coupon` field, a `roamhq://auth-token-coupon/<id>` link or its ID, is
+redeemed in its place when one is given. The sign-in's socket closes after
+15 minutes.
+
+The connector lists the inbox's `chats`, `groups` and `meetings` lists, every
+page at sign-in and the first page of each on a reconnect. Channels and
+meeting Chats are channels named after their group; an address Chat of two
+is a DM and a bigger one a group DM. A confidential Chat, whose messages Roam
+does not keep, is left out. Each new Chat's newest page comes in as it is
+made, and the rest of its history in the background queue, one call a
+second for each account. A thread reply is stored as on Slack.
+
+Roam sends reactions and typing only to a client watching the Chat, so the
+connector watches each Chat with a message in the last day, at most 20, the
+most recent first. A reaction elsewhere comes in with its message's
+history.
+
+Writes reach any Chat Roam has sent (`existing_chats`, as on Slack). A read
+mark goes out with the account's own addresses in the Chat. A file goes up
+as an asset, an item and its bytes through tus, then a message that carries
+the item. The program starts no Roam Chat. The own Chat is the address Chat
+with the account alone, once Roam has sent it.
+
+`--debug-log` holds the account's email as its login ID, as WhatsApp's holds
+a phone number. It never holds the account's token or a message's text.
 
 ## Build and test
 

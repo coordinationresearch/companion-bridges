@@ -30,6 +30,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
+	roamconn "github.com/coordinationresearch/companion-bridges/internal/roam/connector"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
@@ -273,6 +274,9 @@ func (m *matrix) SendBridgeStatus(ctx context.Context, state *status.BridgeState
 // source, compared whole and never passed on.
 var temporaryBanErrors = map[status.BridgeStateErrorCode]bool{
 	connector.WATemporaryBan: true,
+	// Roam closed the socket as throttled (4003), after which its own app
+	// stops reconnecting too.
+	roamconn.ErrCodeThrottled: true,
 }
 
 // accountState maps a bridge state to an account state and one of core's
@@ -597,7 +601,7 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			msg.EditedTS = ts.UnixMilli()
 			msg.MentionsMe = in.mentionsMe(edited, msg.FromMe)
 			msg.ThreadOnly = in.threadOnly(meta, edited)
-			return in.insert(msg)
+			return in.insert(msg, ts)
 		}
 		if meta == nil {
 			// A notice from the bridge itself, not a message from the Network.
@@ -617,7 +621,7 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			*batch = append(*batch, msg)
 			return nil
 		}
-		return in.insert(msg)
+		return in.insert(msg, ts)
 	case *event.ReactionEventContent:
 		target, err := m.st.MessageByRef(string(parsed.RelatesTo.EventID))
 		if err != nil {
@@ -691,7 +695,7 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			*batch = append(*batch, msg)
 			return nil
 		}
-		return in.insert(msg)
+		return in.insert(msg, ts)
 	}
 }
 
@@ -740,14 +744,25 @@ func (in *ingest) message(meta *database.Message, ref id.EventID, ts time.Time, 
 	return msg
 }
 
-// insert stores one message outside a history run.
-func (in *ingest) insert(msg store.Message) error {
+// insert stores one message outside a history run. A part an edit took
+// away and a later edit added again comes back, at the time ts.
+func (in *ingest) insert(msg store.Message, ts time.Time) error {
 	m := in.m
 	if err := m.st.EnsureChat(in.chat, "", ""); err != nil {
 		m.calls.hit("message refused: store error")
 		return err
 	}
 	added, err := m.st.InsertMessages([]store.Message{msg}, in.countUnread)
+	if err == nil && added == 0 {
+		var restored bool
+		if restored, err = m.st.RestorePart(msg, ts.UnixMilli()); err == nil && restored {
+			m.calls.hit("removed part added again")
+			if !in.quiet {
+				m.sink.MessageChanged(msg.Chat, msg.ID, msg.Part)
+			}
+			return nil
+		}
+	}
 	switch {
 	case err != nil:
 		m.calls.hit("message refused: store error")
