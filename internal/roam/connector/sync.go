@@ -211,33 +211,53 @@ func (c *RoamClient) chatInfo(chat roam.Chat) *bridgev2.ChatInfo {
 	return info
 }
 
-// readMailbox reads what the push mailbox holds since the last read. It
-// reports whether the mailbox is new, after which the whole Chat list is
-// read again, as Roam's app does.
+// maxMailboxPages bounds one mailbox read, against a server that never
+// says it is done.
+const maxMailboxPages = 100
+
+// readMailbox reads what the push mailbox holds since the last read, from
+// the sequence after the last one held and on through Roam's continuation
+// until nothing remains. It reports whether the mailbox is new, after
+// which the whole Chat list is read again, as Roam's app does.
 func (c *RoamClient) readMailbox(ctx context.Context) bool {
-	id, _ := c.mailbox.state()
+	id, highest := c.mailbox.state()
 	req := roam.CheckMailboxRequest{ResetMailbox: id == ""}
 	if !req.ResetMailbox {
+		req.AfterSequence = &highest
 		req.NackSequences = c.mailbox.gaps()
 	}
-	resp, err := c.api().CheckMailbox(ctx, req)
-	if err != nil {
-		c.login.Log.Debug().Msg("roam mailbox read failed")
-		return id == ""
-	}
-	fresh := resp.MailboxID != id
-	if fresh {
-		c.mailbox.mu.Lock()
-		c.mailbox.id, c.mailbox.highest, c.mailbox.seen = resp.MailboxID, resp.HighestDelivered, nil
-		c.mailbox.mu.Unlock()
-	}
-	for _, e := range resp.Entries {
-		if !c.mailbox.deliver(resp.MailboxID, e.Sequence) && !fresh {
-			continue
+	fresh := false
+	for page := 0; page < maxMailboxPages; page++ {
+		resp, err := c.api().CheckMailbox(ctx, req)
+		if err != nil {
+			c.login.Log.Debug().Int("page", page).Msg("roam mailbox read failed")
+			if page == 0 {
+				return id == ""
+			}
+			break
 		}
-		if len(e.Payload) > 0 {
-			c.notification(e.Payload)
+		if page == 0 {
+			fresh = resp.MailboxID != id
+			if fresh {
+				c.mailbox.mu.Lock()
+				c.mailbox.id, c.mailbox.highest, c.mailbox.seen = resp.MailboxID, resp.HighestDelivered, nil
+				c.mailbox.mu.Unlock()
+			}
 		}
+		last := int64(0)
+		for _, e := range resp.Entries {
+			last = max(last, e.Sequence)
+			if !c.mailbox.deliver(resp.MailboxID, e.Sequence) && !fresh {
+				continue
+			}
+			if len(e.Payload) > 0 {
+				c.notification(e.Payload)
+			}
+		}
+		if last == 0 || resp.RemainingEntries == "" || resp.RemainingEntries == "none" {
+			break
+		}
+		req = roam.CheckMailboxRequest{AfterSequence: &last}
 	}
 	c.saveMailbox()
 	return fresh

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -683,5 +684,44 @@ func TestRoamLogoutDuringACall(t *testing.T) {
 		if st := a.(map[string]any)["state"]; st != core.StateSignedOut {
 			t.Fatalf("after logout the account is %v", st)
 		}
+	}
+}
+
+// A mailbox read follows Roam's continuation until nothing remains, from
+// the sequence after the last one it holds. A push Roam does not wrap in
+// srv_not_PushMessage, such as a calendar change, is passed over.
+func TestRoamMailboxBacklog(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	now := time.Now().UnixMicro()
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	entry := func(seq int64, id string, ts int64) map[string]any {
+		return map[string]any{"pushId": fmt.Sprintf("push-%d", seq), "sequence": seq, "payload": map[string]any{
+			"kind": "srv_not_ChatMessage", "message": r.world.msg(roDM, id, roFriend, "invented backlog", ts), "senderAddress": friend}}
+	}
+	fake.Handle("crpc_push_CheckMailbox", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			AfterSequence *int64 `json:"afterSequence"`
+		}
+		json.Unmarshal(raw, &req)
+		out := map[string]any{"mailboxId": "mailbox-1", "addressIds": []string{roSelf}, "highestDelivered": 2}
+		switch {
+		case req.AfterSequence == nil:
+			out["entries"] = []any{entry(1, "m-b1", now-2000)}
+			out["remainingEntries"] = "low"
+		case *req.AfterSequence == 1:
+			out["entries"] = []any{entry(2, "m-b2", now-1000)}
+			out["remainingEntries"] = "none"
+		default:
+			out["entries"] = []any{}
+			out["remainingEntries"] = "none"
+		}
+		return out, nil
+	})
+	r.signIn()
+	fake.Push(map[string]any{"kind": "srv_cal_CalendarEventsChanged"})
+	r.waitFor("the backlog's second page", func() bool { return r.message(roDM, "m-b2") != nil })
+	if r.message(roDM, "m-b1") == nil {
+		t.Errorf("the backlog's first page is missing")
 	}
 }
