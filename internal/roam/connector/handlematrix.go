@@ -36,9 +36,21 @@ func (c *RoamClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 			}
 		}
 	}
+	// When the thread's first message is not stored, bridgev2 gives the
+	// thread's earliest stored reply as its root: that reply names the
+	// thread's own first message and time.
 	var threadTS int64
+	var rootID networkid.MessageID
 	if root != nil {
-		threadTS, _ = c.timestampOf(root)
+		rootID = root.ID
+		if root.ThreadRoot != "" {
+			rootID = root.ThreadRoot
+		}
+		var thread int64
+		threadTS, thread = c.timestampOf(root)
+		if thread != 0 {
+			threadTS = thread
+		}
 	}
 	// A reply inside a thread names its thread's time itself, which holds
 	// when the thread's first message is not stored.
@@ -93,12 +105,7 @@ func (c *RoamClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 		ID: MakeMessageID(out.MessageID), SenderID: MakeUserID(own.AddressID), Timestamp: sent,
 		Metadata: &MessageMetadata{Timestamp: ts, ThreadTimestamp: threadTS, Version: 1},
 	}
-	if root != nil {
-		row.ThreadRoot = root.ID
-		if msg.ThreadRoot == nil && msg.ReplyTo != nil && msg.ReplyTo.ThreadRoot != "" {
-			row.ThreadRoot = msg.ReplyTo.ThreadRoot
-		}
-	}
+	row.ThreadRoot = rootID
 	resp := &bridgev2.MatrixMessageResponse{DB: row}
 	if ts == 0 {
 		// An echo that comes after the wait but before bridgev2 saves the

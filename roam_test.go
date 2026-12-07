@@ -1444,6 +1444,18 @@ func TestRoamLiveReplyBeforeItsRoot(t *testing.T) {
 	if sent["threadTimestamp"] != float64(m1ts) {
 		t.Errorf("the answer went under %v, want the thread's first message at %d", sent["threadTimestamp"], m1ts)
 	}
+	found := false
+	for _, m := range r.messages(roDM) {
+		if m["text"] == "invented answer" {
+			found = true
+			if m["reply_to"] != "m-1" {
+				t.Errorf("the answer is stored under %v, want under the thread's first message m-1", m["reply_to"])
+			}
+		}
+	}
+	if !found {
+		t.Error("the answer is not stored")
+	}
 }
 
 // An edit older than the one already applied, as a mailbox gap read late
