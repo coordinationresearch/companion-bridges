@@ -94,11 +94,16 @@ func clientOf(login *bridgev2.UserLogin) (*RoamClient, bool) {
 	return nil, false
 }
 
+// api is the open client's calls, or calls that fail when there is none.
+// Disconnect clears the client, so it is read under the lock.
 func (c *RoamClient) api() roam.API {
-	if c.rc == nil {
+	c.mu.Lock()
+	rc := c.rc
+	c.mu.Unlock()
+	if rc == nil {
 		return roam.API{RPC: noRPC{}}
 	}
-	return c.rc.API
+	return rc.API
 }
 
 type noRPC struct{}
@@ -125,16 +130,18 @@ func (c *RoamClient) Connect(ctx context.Context) {
 		opts.ClientGUID = newUUID()
 		c.meta.ClientGUID = opts.ClientGUID
 	}
-	c.rc = roam.NewClient(opts, c)
+	rc := roam.NewClient(opts, c)
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	c.cancel = cancel
-	c.done = make(chan struct{})
+	done := make(chan struct{})
+	c.rc, c.cancel, c.done = rc, cancel, done
 	c.mu.Unlock()
 	go c.queue.run(runCtx)
 	c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
+	// The goroutine keeps its own client and channel: a Disconnect can
+	// clear the fields before it runs.
 	go func() {
-		defer close(c.done)
-		if err := c.rc.Run(runCtx); err != nil {
+		defer close(done)
+		if err := rc.Run(runCtx); err != nil {
 			c.fatal(err)
 		}
 	}()
@@ -229,10 +236,13 @@ func (c *RoamClient) Disconnected(err error) {
 }
 
 func (c *RoamClient) saveJWTs() {
-	if c.rc == nil {
+	c.mu.Lock()
+	rc := c.rc
+	c.mu.Unlock()
+	if rc == nil {
 		return
 	}
-	opts := c.rc.Options()
+	opts := rc.Options()
 	if opts.ClientDataJWT == c.meta.ClientDataJWT && opts.SessionJWT == c.meta.SessionJWT {
 		return
 	}

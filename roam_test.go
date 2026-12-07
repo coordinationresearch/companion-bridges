@@ -654,3 +654,34 @@ func TestRoamStreamReactions(t *testing.T) {
 		}
 	}
 }
+
+// A sign-out while a call is out, here the Chat list, leaves no call on a
+// client that is gone. Run with -race, which catches the client being read
+// as the sign-out clears it.
+func TestRoamLogoutDuringACall(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	fake.Handle("crpc_chat_ListInboxEntries", func(json.RawMessage) (any, error) {
+		once.Do(func() { close(held) })
+		<-release
+		return map[string]any{"chats": []any{}}, nil
+	})
+	r.signIn()
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Chat list was never asked for")
+	}
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		close(release)
+	}()
+	r.ok("logout", map[string]any{"account": roAccount})
+	for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+		if st := a.(map[string]any)["state"]; st != core.StateSignedOut {
+			t.Fatalf("after logout the account is %v", st)
+		}
+	}
+}
