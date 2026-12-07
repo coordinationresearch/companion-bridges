@@ -1121,3 +1121,30 @@ func TestRoamLiveReplyBeforeItsRoot(t *testing.T) {
 		t.Errorf("the answer went under %v, want the thread's first message at %d", sent["threadTimestamp"], m1ts)
 	}
 }
+
+// An edit older than the one already applied, as a mailbox gap read late
+// gives, leaves the newer text in place.
+func TestRoamStaleEditIgnored(t *testing.T) {
+	r := newRoRun(t)
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake := r.world.fake
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	ts := time.Now().UnixMicro()
+	version := func(seq int64, text string, v int) {
+		m := r.world.msg(roDM, "m-e", roFriend, text, ts)
+		m["version"] = v
+		fake.Notify(seq, map[string]any{"kind": "srv_not_ChatMessage", "message": m, "senderAddress": friend})
+	}
+	version(1, "invented first", 1)
+	r.waitFor("the message", func() bool { return r.message(roDM, "m-e") != nil })
+	version(3, "invented third", 3)
+	r.waitFor("the newer edit", func() bool { return r.message(roDM, "m-e")["text"] == "invented third" })
+	version(2, "invented second", 2)
+	fake.Notify(4, map[string]any{"kind": "srv_not_ChatMessage", "message": r.world.msg(roDM, "m-next", roFriend, "invented next", ts+10), "senderAddress": friend})
+	r.waitFor("the message after the late edit", func() bool { return r.message(roDM, "m-next") != nil })
+	time.Sleep(100 * time.Millisecond)
+	if got := r.message(roDM, "m-e")["text"]; got != "invented third" {
+		t.Errorf("after a late older edit the text is %q", got)
+	}
+}

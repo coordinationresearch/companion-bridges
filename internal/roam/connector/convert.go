@@ -219,6 +219,13 @@ func (c *RoamClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, i
 	if len(existing) == 0 {
 		return nil, bridgev2.ErrIgnoringRemoteEvent
 	}
+	// Each edit adds 1 to the version. One no newer than what is stored,
+	// such as a mailbox gap read after a later edit, changes nothing.
+	for _, part := range existing {
+		if meta, ok := part.Metadata.(*MessageMetadata); ok && meta != nil && meta.Version >= m.Version {
+			return nil, bridgev2.ErrIgnoringRemoteEvent
+		}
+	}
 	conv, err := c.convertMessage(ctx, portal, intent, m)
 	if err != nil || len(conv.Parts) == 0 {
 		return nil, bridgev2.ErrIgnoringRemoteEvent
