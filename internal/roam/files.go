@@ -2,11 +2,13 @@ package roam
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 // Roam's own hosts for files.
@@ -80,9 +82,7 @@ func AssetURL(web, assetID, name string) string {
 // Download fetches an asset's file with the account's token. The caller
 // closes the body.
 func Download(ctx context.Context, hc *http.Client, rawURL, token string) (*http.Response, error) {
-	if hc == nil {
-		hc = http.DefaultClient
-	}
+	hc = keepToken(hc)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -99,4 +99,40 @@ func Download(ctx context.Context, hc *http.Client, rawURL, token string) (*http
 		return nil, fmt.Errorf("roam: the file was refused with status %d", resp.StatusCode)
 	}
 	return resp, nil
+}
+
+// keepToken is hc with a redirect rule that keeps the account's token on
+// the host it was meant for. Go's client carries a header it does not know
+// to every host a redirect names, so a redirect to another origin, such as
+// a CDN, goes without the token.
+func keepToken(hc *http.Client) *http.Client {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	out := *hc
+	prev := hc.CheckRedirect
+	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && origin(req.URL) != origin(via[0].URL) {
+			req.Header.Del(TokenHeader)
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("roam: stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &out
+}
+
+func origin(u *url.URL) string {
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "ws":
+		scheme = "http"
+	case "wss":
+		scheme = "https"
+	}
+	return scheme + "://" + strings.ToLower(u.Host)
 }

@@ -200,7 +200,7 @@ func Dial(ctx context.Context, opts Options, onPush func(kind string, payload js
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	ws, resp, err := websocket.Dial(dialCtx, addr, &websocket.DialOptions{HTTPHeader: header, HTTPClient: opts.HTTPClient})
+	ws, resp, err := websocket.Dial(dialCtx, addr, &websocket.DialOptions{HTTPHeader: header, HTTPClient: keepToken(opts.HTTPClient)})
 	if err != nil {
 		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 			return nil, nil, ErrUnauthorized

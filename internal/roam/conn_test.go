@@ -406,3 +406,30 @@ func (h *handler) wait(t *testing.T, n int) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// The account's token goes only to the host it was meant for: a download
+// or a socket upgrade that Roam redirects to another host follows the
+// redirect without it.
+func TestTokenStaysOffRedirects(t *testing.T) {
+	fake := roamtest.New(t)
+	fake.Asset("asset-1", []byte("invented file"))
+	fake.RedirectAssets(fake.ElsewhereURL())
+	resp, err := roam.Download(context.Background(), fake.Client(), roam.AssetURL(fake.WebURL(), "asset-1", "f.txt"), fixtureToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	fake.RedirectSocket(fake.ElsewhereURL())
+	if _, _, err := roam.Dial(context.Background(), options(fake, fixtureToken), nil); err == nil {
+		t.Fatal("a socket opened on a host that is not a socket")
+	}
+	away := fake.Elsewhere()
+	if len(away) != 2 {
+		t.Fatalf("the other host saw %d requests, want 2", len(away))
+	}
+	for _, a := range away {
+		if a.Header.Get(roam.TokenHeader) != "" {
+			t.Errorf("%s %s reached the other host with the token", a.Method, a.Path)
+		}
+	}
+}

@@ -60,6 +60,12 @@ type Server struct {
 	reject   int
 	paths    []string
 
+	elsewhere *httptest.Server
+	away      []Away
+	assetsTo  string
+	socketTo  string
+	uploadsTo string
+
 	// ConnectData is the connect frame's data for a socket opened with
 	// the token header, or nil for the default: one address, one email.
 	ConnectData func(token string) map[string]any
@@ -81,8 +87,73 @@ func New(t testing.TB) *Server {
 	mux.HandleFunc("/files", s.tus)
 	mux.HandleFunc("/assets/", s.asset)
 	s.srv = httptest.NewServer(mux)
+	s.elsewhere = httptest.NewServer(http.HandlerFunc(s.awayHandler))
 	t.Cleanup(s.Close)
 	return s
+}
+
+// Away is one request to the other host, which stands for anyone who is
+// not Roam: a CDN a redirect names, or a host a tus Location names.
+type Away struct {
+	Method, Path string
+	Header       http.Header
+	Bytes        int
+}
+
+// ElsewhereURL is the other host's address.
+func (s *Server) ElsewhereURL() string { return s.elsewhere.URL }
+
+// Elsewhere lists the requests the other host received.
+func (s *Server) Elsewhere() []Away {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Away(nil), s.away...)
+}
+
+func (s *Server) awayHandler(w http.ResponseWriter, r *http.Request) {
+	n := 0
+	b := make([]byte, 32<<10)
+	for r.Body != nil {
+		k, err := r.Body.Read(b)
+		n += k
+		if err != nil {
+			break
+		}
+	}
+	s.mu.Lock()
+	s.away = append(s.away, Away{Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone(), Bytes: n})
+	s.mu.Unlock()
+	s.note()
+	switch r.Method {
+	case http.MethodPatch:
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.Write([]byte("elsewhere"))
+	}
+}
+
+// RedirectAssets sends every asset download to base plus the same path,
+// with a 302.
+func (s *Server) RedirectAssets(base string) {
+	s.mu.Lock()
+	s.assetsTo = base
+	s.mu.Unlock()
+}
+
+// RedirectSocket answers every socket upgrade with a 307 to base plus the
+// same path and query.
+func (s *Server) RedirectSocket(base string) {
+	s.mu.Lock()
+	s.socketTo = base
+	s.mu.Unlock()
+}
+
+// UploadLocation makes the tus server's creation answer name loc, an
+// absolute link, in place of its own upload.
+func (s *Server) UploadLocation(loc string) {
+	s.mu.Lock()
+	s.uploadsTo = loc
+	s.mu.Unlock()
 }
 
 // SocketURL is the messaging socket's address.
@@ -108,6 +179,7 @@ func (s *Server) Close() {
 		c.Close(websocket.StatusGoingAway, "")
 	}
 	s.srv.Close()
+	s.elsewhere.Close()
 }
 
 // Handle sets the answer to one call kind, such as crpc_add_GetAddresses.
@@ -152,8 +224,13 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	if reject {
 		s.reject--
 	}
+	to := s.socketTo
 	s.mu.Unlock()
 	s.note()
+	if to != "" {
+		http.Redirect(w, r, to+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+		return
+	}
 	if reject {
 		http.Error(w, "no", http.StatusUnauthorized)
 		return
@@ -413,7 +490,13 @@ func (s *Server) tus(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPost:
-		w.Header().Set("Location", "/files/upload-1")
+		s.mu.Lock()
+		loc := s.uploadsTo
+		s.mu.Unlock()
+		if loc == "" {
+			loc = "/files/upload-1"
+		}
+		w.Header().Set("Location", loc)
 		w.WriteHeader(http.StatusCreated)
 	case http.MethodPatch:
 		if r.Header.Get("Upload-Offset") != "0" || r.Header.Get("Content-Type") != "application/offset+octet-stream" {
@@ -445,7 +528,12 @@ func (s *Server) asset(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.paths = append(s.paths, r.Method+" "+r.URL.Path)
 	data, ok := s.assets[parts[0]]
+	to := s.assetsTo
 	s.mu.Unlock()
+	if to != "" {
+		http.Redirect(w, r, to+r.URL.Path, http.StatusFound)
+		return
+	}
 	if !ok || r.Header.Get("Roam-Address-Email-Tokens") == "" {
 		http.NotFound(w, r)
 		return
