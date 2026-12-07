@@ -40,7 +40,11 @@ func (c *RoamClient) convertMessage(ctx context.Context, portal *bridgev2.Portal
 	}
 	out := &bridgev2.ConvertedMessage{}
 	if m.ThreadTimestamp != 0 && m.ThreadTimestamp != m.Timestamp {
-		if root := c.messageAt(ctx, m.ChatID, m.ThreadTimestamp); root != "" {
+		root := c.messageAt(ctx, m.ChatID, m.ThreadTimestamp)
+		if root == "" {
+			root = c.rootFromRoam(ctx, m.ChatID, m.ThreadTimestamp)
+		}
+		if root != "" {
 			out.ThreadRoot = &root
 		}
 	}
@@ -78,6 +82,24 @@ func (c *RoamClient) convertMessage(ctx context.Context, portal *bridgev2.Portal
 	}
 	c.remember(m.ChatID, m.Timestamp, MakeMessageID(m.MessageID))
 	return out, nil
+}
+
+// rootFromRoam is the ID of a thread's first message that bridgev2 does
+// not hold yet, as when a live reply comes before history brings in an
+// older first message: Roam gives the page from its time on.
+func (c *RoamClient) rootFromRoam(ctx context.Context, chatID string, ts int64) networkid.MessageID {
+	resp, err := c.page(ctx, roam.GetChatMessagesRequest{ChatID: chatID, Direction: roam.DirectionOnOrAfter, Timestamp: ts})
+	if err != nil {
+		return ""
+	}
+	for _, m := range resp.Messages {
+		if m.Timestamp == ts && m.MessageID != "" {
+			id := MakeMessageID(m.MessageID)
+			c.remember(chatID, ts, id)
+			return id
+		}
+	}
+	return ""
 }
 
 // itemPart is one attached file. Its name and type come from Roam's item,

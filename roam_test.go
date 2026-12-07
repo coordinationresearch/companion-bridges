@@ -55,8 +55,10 @@ type roWorld struct {
 	// threads holds each thread's replies, by its first message's time.
 	threads map[int64][]map[string]any
 	sentTS  int64
-	// inbox is the fake's answer to ListInboxEntries, for a test to wrap.
+	// inbox and pages are the fake's answers to ListInboxEntries and
+	// GetChatMessages, for a test to wrap.
 	inbox roamtest.Handler
+	pages roamtest.Handler
 }
 
 func (w *roWorld) msg(chat, id, from, text string, ts int64) map[string]any {
@@ -149,7 +151,7 @@ func newRoWorld(t *testing.T) *roWorld {
 		return map[string]any{"chats": out, "addresses": addrs}, nil
 	})
 	// History: the newest two of the DM, then the first before them.
-	fake.Handle("crpc_msg_GetChatMessages", func(raw json.RawMessage) (any, error) {
+	w.pages = func(raw json.RawMessage) (any, error) {
 		var req struct {
 			ChatID          string `json:"chatId"`
 			ThreadTimestamp int64  `json:"threadTimestamp"`
@@ -192,7 +194,8 @@ func newRoWorld(t *testing.T) *roWorld {
 		}
 		return map[string]any{"chatId": req.ChatID, "threadTimestamp": req.ThreadTimestamp, "messages": page, "reactions": []any{},
 			"threadSummaries": summaries, "timestampRange": map[string]any{"start": start, "end": "last"}}, nil
-	})
+	}
+	fake.Handle("crpc_msg_GetChatMessages", w.pages)
 	// A send is echoed back with the time Roam gives it.
 	fake.Handle("crpc_msg_SendMessage", func(raw json.RawMessage) (any, error) {
 		var req struct {
@@ -1085,5 +1088,36 @@ func TestRoamLateEchoIsKept(t *testing.T) {
 	add := body(t, fake.WaitKind("crpc_react_AddReaction", 1, 5*time.Second))
 	if add["messageTimestamp"] != float64(ts) {
 		t.Errorf("the reaction's messageTimestamp %v, want %d", add["messageTimestamp"], ts)
+	}
+}
+
+// A live thread reply whose first message is not stored yet still goes
+// in its thread, and a reply to it goes under the same first message.
+func TestRoamLiveReplyBeforeItsRoot(t *testing.T) {
+	r := newRoRun(t)
+	w := r.world
+	// History before the newest page never comes, so m-1 stays unstored.
+	w.fake.Handle("crpc_msg_GetChatMessages", func(raw json.RawMessage) (any, error) {
+		if strings.Contains(string(raw), `"direction":"before"`) && strings.Contains(string(raw), `"timestamp"`) {
+			return nil, errors.New("unavailable")
+		}
+		return w.pages(raw)
+	})
+	m1ts := w.history[roDM][0]["timestamp"].(int64)
+	r.signIn()
+	r.waitFor("the DM's newest page", func() bool { return r.message(roDM, "m-3") != nil })
+	reply := w.msg(roDM, "r-live", roFriend, "invented live reply", time.Now().UnixMicro())
+	reply["threadTimestamp"] = m1ts
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	w.fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": reply, "senderAddress": friend})
+	r.waitFor("the live reply", func() bool { return r.message(roDM, "r-live") != nil })
+	// A reply kept in its thread leaves the Chat read, as on Slack.
+	if u := r.chats()[roChatID(roDM)]["unread"]; u != float64(0) {
+		t.Errorf("the Chat's unread is %v after a reply in a thread", u)
+	}
+	r.ok("send", map[string]any{"chat": roChatID(roDM), "key": "k-1", "text": "invented answer", "reply_to": "r-live"})
+	sent := body(t, w.fake.WaitKind("crpc_msg_SendMessage", 1, 5*time.Second))["message"].(map[string]any)
+	if sent["threadTimestamp"] != float64(m1ts) {
+		t.Errorf("the answer went under %v, want the thread's first message at %d", sent["threadTimestamp"], m1ts)
 	}
 }

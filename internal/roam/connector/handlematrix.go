@@ -38,9 +38,17 @@ func (c *RoamClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 	}
 	var threadTS int64
 	if root != nil {
-		if threadTS, _ = c.timestampOf(root); threadTS == 0 {
-			return nil, errorf("the thread's first message has no time")
+		threadTS, _ = c.timestampOf(root)
+	}
+	// A reply inside a thread names its thread's time itself, which holds
+	// when the thread's first message is not stored.
+	if msg.ReplyTo != nil {
+		if _, thread := c.timestampOf(msg.ReplyTo); thread != 0 {
+			threadTS = thread
 		}
+	}
+	if root != nil && threadTS == 0 {
+		return nil, errorf("the thread's first message has no time")
 	}
 	content := roam.Content{ContentType: roam.ContentText, Text: msg.Content.Body}
 	if msg.Content.URL != "" || msg.Content.File != nil {
@@ -87,6 +95,9 @@ func (c *RoamClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 	}
 	if root != nil {
 		row.ThreadRoot = root.ID
+		if msg.ThreadRoot == nil && msg.ReplyTo != nil && msg.ReplyTo.ThreadRoot != "" {
+			row.ThreadRoot = msg.ReplyTo.ThreadRoot
+		}
 	}
 	return &bridgev2.MatrixMessageResponse{DB: row}, nil
 }
