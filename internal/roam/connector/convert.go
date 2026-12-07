@@ -219,10 +219,19 @@ func (c *RoamClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, i
 	if len(existing) == 0 {
 		return nil, bridgev2.ErrIgnoringRemoteEvent
 	}
-	// Each edit adds 1 to the version. One no newer than what is stored,
-	// such as a mailbox gap read after a later edit, changes nothing.
+	// Each edit adds 1 to the version. One older than a stored part, such
+	// as a mailbox gap read after a later edit, changes nothing. One a part
+	// already holds leaves that part as it is: bridgev2 saves the parts of
+	// an edit that worked when another failed, and the same edit again
+	// finishes the rest.
+	version := func(part *database.Message) int {
+		if meta, ok := part.Metadata.(*MessageMetadata); ok && meta != nil {
+			return meta.Version
+		}
+		return 0
+	}
 	for _, part := range existing {
-		if meta, ok := part.Metadata.(*MessageMetadata); ok && meta != nil && meta.Version >= m.Version {
+		if version(part) > m.Version {
 			return nil, bridgev2.ErrIgnoringRemoteEvent
 		}
 	}
@@ -248,7 +257,10 @@ func (c *RoamClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, i
 			edit.AddedParts.Parts = append(edit.AddedParts.Parts, np)
 			continue
 		}
-		if meta, ok := part.Metadata.(*MessageMetadata); ok {
+		if version(part) == m.Version {
+			continue
+		}
+		if meta, ok := part.Metadata.(*MessageMetadata); ok && meta != nil {
 			meta.Version = m.Version
 		}
 		edit.ModifiedParts = append(edit.ModifiedParts, &bridgev2.ConvertedEditPart{

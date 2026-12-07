@@ -1628,6 +1628,43 @@ func TestRoamEditAddsAndRemovesText(t *testing.T) {
 	r.waitFor("the caption's removal", func() bool { _, ok := text(); return !ok })
 }
 
+// An edit that bridgev2 applied to some parts of a message and not others
+// is finished when the same edit comes again.
+func TestRoamPartlyAppliedEditFinishes(t *testing.T) {
+	r := newRoRun(t)
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake := r.world.fake
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	ts := time.Now().UnixMicro()
+	version := func(seq int64, text string, v int) {
+		m := r.world.msg(roDM, "m-f", roFriend, text, ts)
+		m["version"] = v
+		m["content"].(map[string]any)["items"] = []any{map[string]any{"contentType": "item", "itemId": "item-1", "itemType": "asset"}}
+		fake.Notify(seq, map[string]any{"kind": "srv_not_ChatMessage", "message": m, "senderAddress": friend})
+	}
+	text := func() any {
+		for _, m := range r.messages(roDM) {
+			if m["id"] == "m-f" && (m["part"] == nil || m["part"] == "") {
+				return m["text"]
+			}
+		}
+		return nil
+	}
+	version(1, "invented first", 1)
+	r.waitFor("the message", func() bool { return text() == "invented first" })
+	undo := r.poison("invented second")
+	version(2, "invented second", 2)
+	fake.Notify(3, map[string]any{"kind": "srv_not_ChatMessage", "message": r.world.msg(roDM, "m-next", roFriend, "invented next", ts+10), "senderAddress": friend})
+	r.waitFor("the message after the edit", func() bool { return r.message(roDM, "m-next") != nil })
+	if got := text(); got != "invented first" {
+		t.Fatalf("the poisoned part was saved: %v", got)
+	}
+	undo()
+	version(4, "invented second", 2)
+	r.waitFor("the edit finished", func() bool { return text() == "invented second" })
+}
+
 // A stream a live message opens while the Chat list is still being read
 // stays the Chat's only stream once the list is done.
 func TestRoamStreamOpenedDuringListStays(t *testing.T) {
