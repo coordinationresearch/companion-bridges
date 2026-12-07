@@ -453,8 +453,15 @@ func (c *RoamClient) absorb(chats []roam.Chat, statuses []roam.ChatStatus, addre
 		c.statuses[st.ChatID] = st
 	}
 	for _, a := range addresses {
-		if a.AddressID != "" {
-			c.addresses[a.AddressID] = a
+		if a.AddressID == "" {
+			continue
+		}
+		c.addresses[a.AddressID] = a
+		// The account's own addresses are kept twice; both change.
+		for i, s := range c.senders {
+			if s.AddressID == a.AddressID {
+				c.senders[i] = a
+			}
 		}
 	}
 }

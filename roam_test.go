@@ -1220,3 +1220,26 @@ func TestRoamStreamOpenedDuringListStays(t *testing.T) {
 		t.Errorf("the DM's stream opened %d times", n)
 	}
 }
+
+// A change to the account's own name reaches the account's profile at
+// once, not at the next connect.
+func TestRoamOwnNameChange(t *testing.T) {
+	r := newRoRun(t)
+	r.signIn()
+	name := func() any {
+		for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+			return a.(map[string]any)["name"]
+		}
+		return nil
+	}
+	r.waitFor("the account's name", func() bool { return name() == "Invented Owner" })
+	// The Chat list names the account's address too, with the old name in
+	// this fake, so the rename comes after the list's four pages.
+	r.world.fake.WaitKind("crpc_chat_ListInboxEntries", 4, 5*time.Second)
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	r.world.fake.Notify(1, map[string]any{"kind": "srv_not_ChatControlMessage", "message": map[string]any{
+		"messageType": "addressUpdated",
+		"address":     map[string]any{"addressId": roSelf, "targetType": "email", "email": roEmail, "displayName": "Invented Renamed"},
+	}})
+	r.waitFor("the new name", func() bool { return name() == "Invented Renamed" })
+}
