@@ -23,7 +23,8 @@ type subscription struct {
 }
 
 // resubscribe opens streams for the most recently active Chats, after a
-// connect: a socket's streams end with it.
+// connect's Chat list. Connected starts each socket with no streams, as
+// they end with the socket; one a live message opened since then stays.
 func (c *RoamClient) resubscribe(ctx context.Context) {
 	cutoff := time.Now().Add(-c.Main.Config.SubscribeWindow).UnixMicro()
 	c.mu.Lock()
@@ -33,7 +34,6 @@ func (c *RoamClient) resubscribe(ctx context.Context) {
 			recent = append(recent, st)
 		}
 	}
-	c.subs = map[string]*subscription{}
 	c.mu.Unlock()
 	sort.Slice(recent, func(i, j int) bool { return recent[i].LastMessageTime > recent[j].LastMessageTime })
 	if len(recent) > c.Main.Config.Subscriptions {

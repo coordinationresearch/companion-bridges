@@ -1180,3 +1180,43 @@ func TestRoamEditAddsAndRemovesText(t *testing.T) {
 	version(3, "", 3)
 	r.waitFor("the caption's removal", func() bool { _, ok := text(); return !ok })
 }
+
+// A stream a live message opens while the Chat list is still being read
+// stays the Chat's only stream once the list is done.
+func TestRoamStreamOpenedDuringListStays(t *testing.T) {
+	r := newRoRun(t)
+	w := r.world
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	w.fake.Handle("crpc_chat_ListInboxEntries", func(raw json.RawMessage) (any, error) {
+		if strings.Contains(string(raw), `"listMode":"meetings"`) {
+			once.Do(func() { close(held) })
+			<-release
+		}
+		return w.inbox(raw)
+	})
+	streams := func(chat string) int {
+		n := 0
+		for _, raw := range w.fake.Of("crpc_msg_GetChatMessagesAndSubscribe") {
+			if body(t, raw)["chatId"] == chat {
+				n++
+			}
+		}
+		return n
+	}
+	r.signIn()
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the meetings list was never asked for")
+	}
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	w.fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": w.msg(roDM, "m-live", roFriend, "invented live", time.Now().UnixMicro()), "senderAddress": friend})
+	r.waitFor("the DM's stream", func() bool { return streams(roDM) == 1 })
+	close(release)
+	r.waitFor("the group DM's stream after the list", func() bool { return streams(roGroupDM) == 1 })
+	time.Sleep(100 * time.Millisecond)
+	if n := streams(roDM); n != 1 {
+		t.Errorf("the DM's stream opened %d times", n)
+	}
+}

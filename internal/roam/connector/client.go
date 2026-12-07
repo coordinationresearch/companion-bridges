@@ -210,6 +210,8 @@ func (c *RoamClient) Connected(ctx context.Context, data *roam.ConnectData) {
 		c.connStop()
 	}
 	c.connCtx, c.connStop = connCtx, stop
+	// The last socket's streams ended with it.
+	c.subs = map[string]*subscription{}
 	first := !c.synced
 	c.mu.Unlock()
 	c.saveJWTs()
