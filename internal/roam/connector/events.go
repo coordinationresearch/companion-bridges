@@ -122,11 +122,39 @@ func (c *RoamClient) chatMessage(ctx context.Context, p roam.ChatMessagePush) {
 			ConvertEditFunc: c.convertEdit,
 		})
 	default:
+		if c.isSelf(m.AddressID) {
+			c.keepEchoTime(ctx, m)
+		}
 		meta.Type, meta.CreatePortal = bridgev2.RemoteEventMessage, create
 		c.login.QueueRemoteEvent(&simplevent.Message[roam.Message]{
 			EventMeta: meta, Data: m, ID: MakeMessageID(m.MessageID), ConvertMessageFunc: c.convertMessage,
 		})
 		c.touch(ctx, m.ChatID, m.Timestamp)
+	}
+}
+
+// keepEchoTime saves the time Roam gave one of the account's own sends
+// when its echo came after the send stopped waiting, and its row was saved
+// with none. bridgev2 drops the echo itself, whose ID it holds, so without
+// this the time lives only in memory and a restart loses it.
+func (c *RoamClient) keepEchoTime(ctx context.Context, m roam.Message) {
+	if m.Timestamp == 0 {
+		return
+	}
+	rows, err := c.Main.br.DB.Message.GetAllPartsByID(ctx, c.login.ID, MakeMessageID(m.MessageID))
+	if err != nil {
+		return
+	}
+	for _, row := range rows {
+		meta, ok := row.Metadata.(*MessageMetadata)
+		if !ok || meta == nil || meta.Timestamp != 0 {
+			continue
+		}
+		meta.Timestamp = m.Timestamp
+		row.Timestamp = UnixMicro(m.Timestamp)
+		if err := c.Main.br.DB.Message.Update(ctx, row); err != nil {
+			c.login.Log.Debug().Msg("roam echo time not saved")
+		}
 	}
 }
 

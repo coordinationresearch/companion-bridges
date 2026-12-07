@@ -13,11 +13,6 @@ import (
 	"github.com/coordinationresearch/companion-bridges/internal/roam"
 )
 
-// echoWait is how long a send waits for its echo, which carries the
-// timestamp Roam gave the message. A send whose echo comes later learns
-// it then, from the echo.
-const echoWait = 5 * time.Second
-
 // HandleMatrixMessage sends text, a file, or either as a thread reply. A
 // reply goes under its target's thread, or starts one under the target.
 func (c *RoamClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
@@ -79,7 +74,7 @@ func (c *RoamClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 	var ts int64
 	select {
 	case ts = <-echo:
-	case <-time.After(echoWait):
+	case <-time.After(c.Main.Config.EchoWait):
 	case <-ctx.Done():
 	}
 	sent := now

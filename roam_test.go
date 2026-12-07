@@ -1040,3 +1040,50 @@ func TestRoamCatchUpBringsTheWholeGap(t *testing.T) {
 		t.Errorf("the gap's oldest message is missing: %s", code)
 	}
 }
+
+// A send whose echo comes after the send gave up waiting still learns its
+// time for good: after a restart, a reaction to it reaches Roam.
+func TestRoamLateEchoIsKept(t *testing.T) {
+	r := newRoRunWith(t, func(c *roam.Config) { c.EchoWait = 50 * time.Millisecond })
+	fake := r.world.fake
+	sent := make(chan map[string]any, 1)
+	fake.Handle("crpc_msg_SendMessage", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			Message map[string]any `json:"message"`
+		}
+		json.Unmarshal(raw, &req)
+		sent <- req.Message
+		return map[string]any{}, nil
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	if res := r.ok("send", map[string]any{"chat": roChatID(roDM), "key": "k-1", "text": "invented late"}); res["status"] != core.StatusDone {
+		t.Fatalf("send %v", res)
+	}
+	echo := <-sent
+	ts := time.Now().UnixMicro()
+	echo["timestamp"], echo["sendStatus"] = ts, "sent"
+	self := map[string]any{"addressId": roSelf, "targetType": "email", "displayName": "Invented Owner"}
+	fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": echo, "senderAddress": self})
+	// A message after the echo shows the echo was handled.
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	fake.Notify(2, map[string]any{"kind": "srv_not_ChatMessage", "message": r.world.msg(roDM, "m-next", roFriend, "invented next", ts+10), "senderAddress": friend})
+	r.waitFor("the message after the echo", func() bool { return r.message(roDM, "m-next") != nil })
+	r.restart()
+	r.waitFor("the account to connect again", func() bool {
+		for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+			if a.(map[string]any)["state"] == core.StateConnected {
+				return true
+			}
+		}
+		return false
+	})
+	id, _ := echo["messageId"].(string)
+	if _, code := r.call("react", map[string]any{"chat": roChatID(roDM), "key": "k-2", "message": id, "emoji": "👍"}); code != "" {
+		t.Fatalf("react failed with %s", code)
+	}
+	add := body(t, fake.WaitKind("crpc_react_AddReaction", 1, 5*time.Second))
+	if add["messageTimestamp"] != float64(ts) {
+		t.Errorf("the reaction's messageTimestamp %v, want %d", add["messageTimestamp"], ts)
+	}
+}

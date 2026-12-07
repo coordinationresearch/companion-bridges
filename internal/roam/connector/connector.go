@@ -56,6 +56,9 @@ type Config struct {
 	SubmitWait time.Duration
 	// PingInterval is the socket's ping, roam.DefaultPingInterval when zero.
 	PingInterval time.Duration
+	// EchoWait is how long a send waits for its echo, which carries the
+	// time Roam gave the message.
+	EchoWait time.Duration
 	// Edits turns on editing and deleting the account's own messages. It is
 	// off: no bridged Network edits or deletes through Companion yet.
 	Edits bool
@@ -67,6 +70,7 @@ const (
 	defaultSubscribeWindow = 24 * time.Hour
 	defaultLoginLifetime   = 15 * time.Minute
 	defaultSubmitWait      = 25 * time.Second
+	defaultEchoWait        = 5 * time.Second
 )
 
 func (c *Config) setDefaults() {
@@ -96,6 +100,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.SubmitWait == 0 {
 		c.SubmitWait = defaultSubmitWait
+	}
+	if c.EchoWait == 0 {
+		c.EchoWait = defaultEchoWait
 	}
 }
 
