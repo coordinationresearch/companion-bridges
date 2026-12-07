@@ -1007,6 +1007,49 @@ func TestRoamLogoutAllEmails(t *testing.T) {
 	}
 }
 
+// Roam's sign-out while a reconnect is still reading the mailbox stays:
+// the reconnect does not report the account connected after it.
+func TestRoamSignOutDuringConnect(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	var mu sync.Mutex
+	calls := 0
+	held := make(chan struct{})
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	fake.Handle("crpc_push_CheckMailbox", func(json.RawMessage) (any, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 2 {
+			close(held)
+			<-hold
+		}
+		return map[string]any{"mailboxId": "mailbox-1", "entries": []any{}, "addressIds": []string{roSelf}, "highestDelivered": 0}, nil
+	})
+	state := func() any {
+		for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+			return a.(map[string]any)["state"]
+		}
+		return nil
+	}
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake.CloseAll(1001)
+	select {
+	case <-held:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reconnect never read the mailbox")
+	}
+	fake.Push(map[string]any{"kind": "srv_auth_LogoutAllEmails"})
+	r.waitFor("the socket to close", func() bool { return fake.Open() == 0 })
+	time.Sleep(200 * time.Millisecond)
+	if st := state(); st != core.StateSignedOutByNetwork {
+		t.Errorf("after Roam signed the account out during a reconnect it is %v", st)
+	}
+}
+
 // An account Roam signed out still reads as signed out by the Network
 // after a restart, and opens no socket.
 func TestRoamNetworkSignOutSurvivesRestart(t *testing.T) {

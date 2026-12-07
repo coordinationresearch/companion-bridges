@@ -227,7 +227,17 @@ func (c *RoamClient) Connected(ctx context.Context, data *roam.ConnectData) {
 		c.updateProfile(connCtx)
 	}
 	fresh := c.readMailbox(connCtx)
-	c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+	// Roam may have signed the account out while this read: that state
+	// stays.
+	c.mu.Lock()
+	out := c.meta.Token == "" || connCtx.Err() != nil
+	if !out {
+		c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+	}
+	c.mu.Unlock()
+	if out {
+		return
+	}
 	go func() {
 		c.syncChats(connCtx, first || fresh)
 		c.resubscribe(connCtx)

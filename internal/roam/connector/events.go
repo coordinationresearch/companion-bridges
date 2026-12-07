@@ -38,12 +38,14 @@ func (c *RoamClient) Push(kind string, payload json.RawMessage) {
 // everywhere: the token goes, as Roam's own app wipes its copy, and the
 // socket closes with no retry. Nothing reaches Roam until a new sign-in.
 func (c *RoamClient) signedOutByRoam(ctx context.Context) {
+	// The state goes out under the lock, as Connected's does, so a connect
+	// still under way cannot report the account connected after it.
 	c.mu.Lock()
 	c.meta.Token = ""
 	cancel := c.cancel
+	c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials, Error: ErrCodeRefused})
 	c.mu.Unlock()
 	c.login.Save(ctx)
-	c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials, Error: ErrCodeRefused})
 	if cancel != nil {
 		cancel()
 	}
