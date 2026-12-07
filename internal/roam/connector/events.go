@@ -1,0 +1,242 @@
+package connector
+
+import (
+	"context"
+	"encoding/json"
+
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/simplevent"
+	"maunium.net/go/mautrix/bridgev2/status"
+
+	"github.com/coordinationresearch/companion-bridges/internal/roam"
+)
+
+// Push implements roam.Handler. It runs on the socket's reader, so it only
+// reads the sequence and hands the rest to the work queue.
+func (c *RoamClient) Push(kind string, payload json.RawMessage) {
+	switch kind {
+	case "srv_not_PushMessage":
+		var p roam.PushMessage
+		if json.Unmarshal(payload, &p) != nil {
+			return
+		}
+		if p.Sequence != nil && !c.mailbox.deliver(p.Sequence.MailboxID, p.Sequence.Sequence) {
+			return
+		}
+		if p.Sequence != nil {
+			c.saveMailbox()
+		}
+		c.notification(p.Payload)
+	case "srv_auth_LogoutAllEmails":
+		c.queue.add(func(context.Context) {
+			c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials, Error: ErrCodeRefused})
+		})
+	}
+}
+
+// notification handles one account-wide event's payload.
+func (c *RoamClient) notification(raw json.RawMessage) {
+	switch peekKind(raw) {
+	case "srv_not_ChatMessage":
+		var p roam.ChatMessagePush
+		if json.Unmarshal(raw, &p) != nil || p.Message.ChatID == "" {
+			return
+		}
+		// An echo of the account's own send is told at once, so the send
+		// learns the timestamp Roam gave it.
+		c.echoed(p.Message)
+		c.queue.add(func(ctx context.Context) { c.chatMessage(ctx, p) })
+	case "srv_not_ChatControlMessage":
+		var p struct {
+			Message roam.ControlMessage `json:"message"`
+		}
+		if json.Unmarshal(raw, &p) != nil {
+			return
+		}
+		c.queue.add(func(ctx context.Context) { c.control(ctx, p.Message) })
+	}
+}
+
+func (c *RoamClient) echoed(m roam.Message) {
+	c.remember(m.ChatID, m.Timestamp, MakeMessageID(m.MessageID))
+	c.mu.Lock()
+	ch := c.echoes[m.MessageID]
+	c.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- m.Timestamp:
+		default:
+		}
+	}
+}
+
+// chatMessage is a new message, an edit (a higher version) or a removal
+// (content "deleted").
+func (c *RoamClient) chatMessage(ctx context.Context, p roam.ChatMessagePush) {
+	m := p.Message
+	addrs := append([]roam.Address{p.SenderAddress}, p.ExtraAddresses...)
+	c.absorb(nil, nil, addrs)
+	c.mu.Lock()
+	if st, ok := c.statuses[m.ChatID]; ok && m.ThreadTimestamp == 0 && m.Timestamp > st.LastMessageTime {
+		st.LastMessageTime = m.Timestamp
+		c.statuses[m.ChatID] = st
+	}
+	if m.ThreadTimestamp != 0 {
+		c.threads[tsKey(m.ChatID, m.ThreadTimestamp)] = true
+	}
+	c.mu.Unlock()
+	key := MakePortalKey(m.ChatID, c.login.ID)
+	meta := simplevent.EventMeta{
+		PortalKey: key, Sender: c.sender(m.AddressID), Timestamp: UnixMicro(m.Timestamp),
+	}
+	switch {
+	case m.Content.ContentType == roam.ContentDeleted:
+		meta.Type = bridgev2.RemoteEventMessageRemove
+		c.login.QueueRemoteEvent(&simplevent.MessageRemove{EventMeta: meta, TargetMessage: MakeMessageID(m.MessageID)})
+	case m.Version > 1:
+		meta.Type = bridgev2.RemoteEventEdit
+		c.login.QueueRemoteEvent(&simplevent.Message[roam.Message]{
+			EventMeta: meta, Data: m, ID: MakeMessageID(m.MessageID), TargetMessage: MakeMessageID(m.MessageID),
+			ConvertEditFunc: c.convertEdit,
+		})
+	default:
+		meta.Type, meta.CreatePortal = bridgev2.RemoteEventMessage, true
+		c.login.QueueRemoteEvent(&simplevent.Message[roam.Message]{
+			EventMeta: meta, Data: m, ID: MakeMessageID(m.MessageID), ConvertMessageFunc: c.convertMessage,
+		})
+		c.touch(ctx, m.ChatID, m.Timestamp)
+	}
+}
+
+// control handles read marks, Chats added and removed, and changed
+// addresses.
+func (c *RoamClient) control(ctx context.Context, m roam.ControlMessage) {
+	switch m.MessageType {
+	case "readThroughUpdated":
+		// A thread's read mark leaves the Chat's alone, as on Slack.
+		if m.ChatID == "" || m.ThreadTimestamp != 0 {
+			return
+		}
+		c.mu.Lock()
+		if st, ok := c.statuses[m.ChatID]; ok {
+			st.ClientReadThrough = m.ReadThroughTime
+			c.statuses[m.ChatID] = st
+		}
+		c.mu.Unlock()
+		own, _ := c.ownAddress(m.ChatID)
+		c.login.QueueRemoteEvent(&simplevent.Receipt{
+			EventMeta: simplevent.EventMeta{
+				Type: bridgev2.RemoteEventReadReceipt, PortalKey: MakePortalKey(m.ChatID, c.login.ID),
+				Sender:    bridgev2.EventSender{IsFromMe: true, SenderLogin: c.login.ID, Sender: MakeUserID(own.AddressID)},
+				Timestamp: UnixMicro(m.ReadThroughTime),
+			},
+			ReadUpTo: UnixMicro(m.ReadThroughTime),
+		})
+	case "chatStatusAdded":
+		c.absorb(nil, nil, m.Addresses)
+		for _, a := range m.Added {
+			if a.Status.ThreadTimestamp != 0 || a.Status.ChatID == "" {
+				continue
+			}
+			c.absorb(nil, []roam.ChatStatus{a.Status}, nil)
+			chat, err := c.chat(ctx, a.Status.ChatID)
+			if err != nil || !listable(chat) {
+				continue
+			}
+			c.queueResync(chat)
+		}
+	case "chatStatusRemoved":
+		// Only a removal of the whole Chat removes it: one thread's goes
+		// with its thread, and the Chat stays.
+		for _, r := range m.Removed {
+			if !r.AllForChat || r.ChatID == "" {
+				continue
+			}
+			c.mu.Lock()
+			delete(c.chats, r.ChatID)
+			delete(c.statuses, r.ChatID)
+			c.mu.Unlock()
+			c.unsubscribe(r.ChatID)
+			c.login.QueueRemoteEvent(&simplevent.ChatDelete{
+				EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventChatDelete, PortalKey: MakePortalKey(r.ChatID, c.login.ID)},
+				OnlyForMe: true,
+			})
+		}
+	case "addressUpdated":
+		if m.Address == nil || m.Address.AddressID == "" {
+			return
+		}
+		c.absorb(nil, nil, []roam.Address{*m.Address})
+		ghost, err := c.Main.br.GetGhostByID(ctx, MakeUserID(m.Address.AddressID))
+		if err == nil && ghost != nil {
+			ghost.UpdateInfo(ctx, c.userInfo(ctx, *m.Address))
+		}
+		if c.isSelf(m.Address.AddressID) {
+			c.updateProfile(ctx)
+		}
+	}
+}
+
+// reactionSync hands bridgev2 every reaction on one message, as a live
+// stream gives them: the whole set, which replaces what it held.
+func (c *RoamClient) reactionSync(ctx context.Context, mr roam.MessageReactions) {
+	target := c.messageAt(ctx, mr.ChatID, mr.MessageTimestamp)
+	if target == "" {
+		return
+	}
+	c.login.QueueRemoteEvent(&simplevent.ReactionSync{
+		EventMeta: simplevent.EventMeta{
+			Type: bridgev2.RemoteEventReactionSync, PortalKey: MakePortalKey(mr.ChatID, c.login.ID),
+		},
+		TargetMessage: target,
+		Reactions:     c.reactionData(mr),
+	})
+}
+
+func (c *RoamClient) reactionData(mr roam.MessageReactions) *bridgev2.ReactionSyncData {
+	data := &bridgev2.ReactionSyncData{Users: map[networkid.UserID]*bridgev2.ReactionSyncUser{}, HasAllUsers: true}
+	for _, r := range c.backfillReactions(mr) {
+		u := data.Users[r.Sender.Sender]
+		if u == nil {
+			u = &bridgev2.ReactionSyncUser{HasAllReactions: true}
+			data.Users[r.Sender.Sender] = u
+		}
+		u.Reactions = append(u.Reactions, r)
+	}
+	return data
+}
+
+// backfillReactions lists one message's reactions, one per person and
+// emoji: Roam keeps each emoji a person adds.
+func (c *RoamClient) backfillReactions(mr roam.MessageReactions) []*bridgev2.BackfillReaction {
+	var out []*bridgev2.BackfillReaction
+	for _, r := range mr.Reactions {
+		emoji := r.ReactionData.EmojiText
+		if emoji == "" {
+			continue
+		}
+		for _, who := range r.Reactors {
+			out = append(out, &bridgev2.BackfillReaction{
+				Sender: c.sender(who.AddressID), EmojiID: networkid.EmojiID(emoji), Emoji: emoji,
+			})
+		}
+	}
+	return out
+}
+
+// typing passes on who is typing in a Chat, the account itself aside.
+func (c *RoamClient) typing(chatID string, ind []roam.TypingIndicator) {
+	for _, t := range ind {
+		if t.AddressID == "" || c.isSelf(t.AddressID) {
+			continue
+		}
+		c.login.QueueRemoteEvent(&simplevent.Typing{
+			EventMeta: simplevent.EventMeta{
+				Type: bridgev2.RemoteEventTyping, PortalKey: MakePortalKey(chatID, c.login.ID), Sender: c.sender(t.AddressID),
+			},
+			Timeout: typingTimeout,
+		})
+	}
+}
+

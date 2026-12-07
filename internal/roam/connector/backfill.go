@@ -1,0 +1,179 @@
+package connector
+
+import (
+	"context"
+	"sort"
+	"strconv"
+
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+
+	"github.com/coordinationresearch/companion-bridges/internal/roam"
+)
+
+// maxCatchupPages bounds a catch-up after a time away, at the pace.
+const maxCatchupPages = 20
+
+// FetchMessages reads one page of a Chat's history, or of a thread's.
+//
+// Forward with no anchor is a new Chat's newest page. Forward with an
+// anchor catches up from it, a page at a time, up to Count messages.
+// Backward reads the page before the cursor, or before the oldest message
+// bridgev2 holds, and has more until Roam says the page holds the first
+// message. Every call waits its turn at the account's pace.
+func (c *RoamClient) FetchMessages(ctx context.Context, p bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+	chatID := string(p.Portal.ID)
+	req := roam.GetChatMessagesRequest{ChatID: chatID, Direction: roam.DirectionBefore}
+	if p.ThreadRoot != "" {
+		root, err := c.Main.br.DB.Message.GetFirstPartByID(ctx, p.Portal.Receiver, p.ThreadRoot)
+		if err != nil || root == nil {
+			return &bridgev2.FetchMessagesResponse{}, nil
+		}
+		req.ThreadTimestamp, _ = c.timestampOf(root)
+		if req.ThreadTimestamp == 0 {
+			return &bridgev2.FetchMessagesResponse{}, nil
+		}
+	}
+	var anchor int64
+	if p.AnchorMessage != nil {
+		anchor, _ = c.timestampOf(p.AnchorMessage)
+	}
+	if p.Forward {
+		return c.fetchForward(ctx, p, req, anchor)
+	}
+	if p.Cursor != "" {
+		if ts, err := strconv.ParseInt(string(p.Cursor), 10, 64); err == nil {
+			anchor = ts
+		}
+	}
+	req.Timestamp = anchor
+	resp, err := c.page(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	msgs := keep(resp.Messages, func(ts int64) bool { return anchor == 0 || ts < anchor })
+	out := &bridgev2.FetchMessagesResponse{Forward: false}
+	out.Messages = c.backfillMessages(ctx, p, resp, msgs)
+	if len(msgs) > 0 {
+		out.Cursor = networkid.PaginationCursor(strconv.FormatInt(msgs[0].Timestamp, 10))
+		out.HasMore = !resp.ReachedFirst()
+	}
+	return out, nil
+}
+
+func (c *RoamClient) fetchForward(ctx context.Context, p bridgev2.FetchMessagesParams, req roam.GetChatMessagesRequest, anchor int64) (*bridgev2.FetchMessagesResponse, error) {
+	out := &bridgev2.FetchMessagesResponse{Forward: true}
+	if anchor == 0 {
+		resp, err := c.page(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		msgs := keep(resp.Messages, func(int64) bool { return true })
+		out.Messages = c.backfillMessages(ctx, p, resp, msgs)
+		out.HasMore = len(msgs) > 0 && !resp.ReachedFirst()
+		c.readState(p, out)
+		return out, nil
+	}
+	req.Direction = roam.DirectionOnOrAfter
+	from := anchor
+	for page := 0; page < maxCatchupPages && (p.Count <= 0 || len(out.Messages) < p.Count); page++ {
+		req.Timestamp = from
+		resp, err := c.page(ctx, req)
+		if err != nil {
+			if len(out.Messages) > 0 {
+				break
+			}
+			return nil, err
+		}
+		msgs := keep(resp.Messages, func(ts int64) bool { return ts > from })
+		out.Messages = append(out.Messages, c.backfillMessages(ctx, p, resp, msgs)...)
+		if len(msgs) == 0 || resp.TimestampRange.End.Edge == "last" {
+			break
+		}
+		from = msgs[len(msgs)-1].Timestamp
+	}
+	c.readState(p, out)
+	return out, nil
+}
+
+// readState marks forward history read as far as Roam says the account
+// has read the Chat.
+func (c *RoamClient) readState(p bridgev2.FetchMessagesParams, out *bridgev2.FetchMessagesResponse) {
+	if p.ThreadRoot != "" {
+		return
+	}
+	st, ok := c.status(string(p.Portal.ID))
+	if !ok {
+		return
+	}
+	if !st.Unread() {
+		out.MarkRead = true
+		return
+	}
+	out.ReadUpTo = UnixMicro(st.ClientReadThrough)
+}
+
+func (c *RoamClient) page(ctx context.Context, req roam.GetChatMessagesRequest) (*roam.GetChatMessagesResponse, error) {
+	if err := c.pace.wait(ctx); err != nil {
+		return nil, err
+	}
+	resp, err := c.api().GetChatMessages(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	c.absorb(nil, nil, resp.ExtraAddresses)
+	c.absorbThreads(resp.ThreadSummaries)
+	return resp, nil
+}
+
+// keep sorts a page oldest first and keeps the messages within the range,
+// without removals.
+func keep(msgs []roam.Message, in func(ts int64) bool) []roam.Message {
+	out := make([]roam.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Timestamp == 0 || m.Content.ContentType == roam.ContentDeleted || !in(m.Timestamp) {
+			continue
+		}
+		out = append(out, m)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Timestamp < out[j].Timestamp })
+	return out
+}
+
+func (c *RoamClient) backfillMessages(ctx context.Context, p bridgev2.FetchMessagesParams, resp *roam.GetChatMessagesResponse, msgs []roam.Message) []*bridgev2.BackfillMessage {
+	c.prefetchItems(ctx, itemIDs(msgs))
+	reactions := map[int64]roam.MessageReactions{}
+	for _, r := range resp.Reactions {
+		reactions[r.MessageTimestamp] = r
+	}
+	// A page's own messages are found by timestamp before bridgev2 has
+	// saved them, so a thread reply in the same page finds its root.
+	for _, m := range msgs {
+		c.remember(m.ChatID, m.Timestamp, MakeMessageID(m.MessageID))
+	}
+	out := make([]*bridgev2.BackfillMessage, 0, len(msgs))
+	for _, m := range msgs {
+		if m.ChatID == "" {
+			m.ChatID = string(p.Portal.ID)
+		}
+		if m.ThreadTimestamp == 0 {
+			m.ThreadTimestamp = resp.ThreadTimestamp
+		}
+		conv, err := c.convertMessage(ctx, p.Portal, nil, m)
+		if err != nil {
+			continue
+		}
+		bm := &bridgev2.BackfillMessage{
+			ConvertedMessage: conv, Sender: c.sender(m.AddressID),
+			ID: MakeMessageID(m.MessageID), Timestamp: UnixMicro(m.Timestamp),
+		}
+		if r, ok := reactions[m.Timestamp]; ok {
+			bm.Reactions = c.backfillReactions(r)
+		}
+		if p.ThreadRoot == "" && m.ThreadTimestamp == 0 && c.hasThread(m.ChatID, m.Timestamp) {
+			bm.ShouldBackfillThread = true
+		}
+		out = append(out, bm)
+	}
+	return out
+}

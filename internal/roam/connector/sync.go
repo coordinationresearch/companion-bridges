@@ -1,0 +1,262 @@
+package connector
+
+import (
+	"context"
+	"encoding/json"
+
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/simplevent"
+	"maunium.net/go/mautrix/event"
+
+	"github.com/coordinationresearch/companion-bridges/internal/roam"
+)
+
+// listModes are the inbox lists the bridge reads: every DM, group DM and
+// assistant Chat (chats), every channel (groups) and every meeting Chat
+// (meetings), by decision 51. Threads are messages of their Chats, not
+// Chats, so the threads list is not read.
+var listModes = []struct {
+	mode  string
+	limit int
+}{
+	{roam.ListModeChats, 25},
+	{roam.ListModeGroups, 250},
+	{roam.ListModeMeetings, 25},
+}
+
+// maxListPages bounds one list's paging, against a server that never says
+// it is done.
+const maxListPages = 400
+
+// syncChats lists the Chats and hands each to bridgev2, which makes its
+// room and brings in its history. full reads every page; otherwise each
+// list's first page only, which a reconnect needs.
+func (c *RoamClient) syncChats(ctx context.Context, full bool) {
+	seen := map[string]bool{}
+	for _, lm := range listModes {
+		var before int64
+		for page := 0; page < maxListPages; page++ {
+			if c.pace.wait(ctx) != nil {
+				return
+			}
+			resp, err := c.api().ListInboxEntries(ctx, roam.InboxRequest{ListMode: lm.mode, Limit: lm.limit, BeforeTimestamp: before})
+			if err != nil {
+				c.login.Log.Debug().Str("list_mode", lm.mode).Msg("roam inbox list failed")
+				break
+			}
+			c.absorb(resp.Chats, resp.Statuses, resp.Addresses)
+			c.absorbThreads(resp.ThreadSummaries)
+			for _, chat := range resp.Chats {
+				if seen[chat.ID] || !listable(chat) {
+					continue
+				}
+				seen[chat.ID] = true
+				c.queueResync(chat)
+			}
+			next := int64(0)
+			for _, nb := range resp.NextBeforeTimestamps {
+				if nb.ListMode == lm.mode && !nb.Unread {
+					next = nb.NextBeforeTimestamp
+				}
+			}
+			if !full || next == 0 || next == before || len(resp.Chats) == 0 {
+				break
+			}
+			before = next
+		}
+	}
+	c.mu.Lock()
+	if full {
+		c.synced = true
+	}
+	c.mu.Unlock()
+	c.login.Log.Debug().Int("chats", len(seen)).Bool("full", full).Msg("roam chat list read")
+}
+
+// listable leaves out Chats with nothing to keep: a confidential Chat's
+// messages are not stored by Roam, and a story is not a conversation.
+func listable(chat roam.Chat) bool {
+	return chat.ID != "" && chat.ChatType != roam.ChatTypeConfidential && chat.ChatType != "story"
+}
+
+func (c *RoamClient) absorbThreads(summaries []roam.ThreadSummary) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, t := range summaries {
+		if t.MessageCount > 0 {
+			c.threads[tsKey(t.ChatID, t.ThreadTimestamp)] = true
+		}
+	}
+}
+
+func (c *RoamClient) hasThread(chatID string, ts int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.threads[tsKey(chatID, ts)]
+}
+
+func (c *RoamClient) status(chatID string) (roam.ChatStatus, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, ok := c.statuses[chatID]
+	return st, ok
+}
+
+// queueResync hands bridgev2 one Chat. A Chat with a newer message than
+// bridgev2 holds is caught up; a new one gets its room and history.
+func (c *RoamClient) queueResync(chat roam.Chat) {
+	st, _ := c.status(chat.ID)
+	latest := st.LastMessageTime
+	if latest == 0 {
+		latest = chat.StartedTimestamp
+	}
+	c.login.QueueRemoteEvent(&simplevent.ChatResync{
+		EventMeta: simplevent.EventMeta{
+			Type: bridgev2.RemoteEventChatResync, PortalKey: MakePortalKey(chat.ID, c.login.ID),
+			CreatePortal: true, Timestamp: UnixMicro(latest),
+		},
+		ChatInfo:        c.chatInfo(chat),
+		LatestMessageTS: UnixMicro(latest),
+	})
+}
+
+// chatInfo describes a Chat for bridgev2. A channel or meeting Chat is a
+// room of the default type, which the program marks as a channel, named
+// after its group; an address Chat of two is one-to-one; more is a group.
+func (c *RoamClient) chatInfo(chat roam.Chat) *bridgev2.ChatInfo {
+	c.mu.Lock()
+	addrs := make([]roam.Address, 0, len(chat.SortedAddressIDs))
+	for _, id := range chat.SortedAddressIDs {
+		a, ok := c.addresses[id]
+		if !ok {
+			a = roam.Address{AddressID: id}
+		}
+		addrs = append(addrs, a)
+	}
+	self := map[string]bool{}
+	for k, v := range c.self {
+		self[k] = v
+	}
+	c.mu.Unlock()
+	for _, id := range chat.ClientAddressIDs {
+		self[id] = true
+	}
+	ctx := context.Background()
+	info := &bridgev2.ChatInfo{CanBackfill: true}
+	members := &bridgev2.ChatMemberList{IsFull: true, MemberMap: bridgev2.ChatMemberMap{}}
+	info.Members = members
+	ownID := ""
+	for _, id := range chat.ClientAddressIDs {
+		ownID = id
+		break
+	}
+	if ownID == "" {
+		if own, ok := c.ownAddress(chat.ID); ok {
+			ownID = own.AddressID
+		}
+	}
+	addMember := func(a roam.Address, fromMe bool) {
+		m := bridgev2.ChatMember{
+			EventSender: bridgev2.EventSender{Sender: MakeUserID(a.AddressID), IsFromMe: fromMe},
+			Membership:  event.MembershipJoin,
+		}
+		if fromMe {
+			m.SenderLogin = c.login.ID
+		}
+		if a.DisplayName != "" || a.Email != "" || a.DisplayImageURL != "" {
+			m.UserInfo = c.userInfo(ctx, a)
+		}
+		members.MemberMap.Set(m)
+	}
+	if roam.IsChannelType(chat.ChatType) {
+		t := database.RoomTypeDefault
+		info.Type = &t
+		members.IsFull = false
+		for _, a := range addrs {
+			if a.DisplayName != "" {
+				name := a.DisplayName
+				info.Name = &name
+			}
+			if a.DisplayImageURL != "" {
+				if uri, err := c.Main.br.Matrix.GenerateContentURI(ctx, c.avatarMedia(a.DisplayImageURL)); err == nil {
+					info.Avatar = &bridgev2.Avatar{ID: networkid.AvatarID(a.DisplayImageURL), MXC: uri}
+				}
+			}
+		}
+		if ownID != "" {
+			addMember(roam.Address{AddressID: ownID}, true)
+		}
+		return info
+	}
+	others := 0
+	for _, a := range addrs {
+		fromMe := self[a.AddressID]
+		if !fromMe {
+			others++
+			members.OtherUserID = MakeUserID(a.AddressID)
+		}
+		addMember(a, fromMe)
+	}
+	t := database.RoomTypeGroupDM
+	if others <= 1 {
+		t = database.RoomTypeDM
+		if others == 0 && ownID != "" {
+			// The account's Chat with itself.
+			members.OtherUserID = MakeUserID(ownID)
+		}
+	}
+	info.Type = &t
+	return info
+}
+
+// readMailbox reads what the push mailbox holds since the last read. It
+// reports whether the mailbox is new, after which the whole Chat list is
+// read again, as Roam's app does.
+func (c *RoamClient) readMailbox(ctx context.Context) bool {
+	id, _ := c.mailbox.state()
+	req := roam.CheckMailboxRequest{ResetMailbox: id == ""}
+	if !req.ResetMailbox {
+		req.NackSequences = c.mailbox.gaps()
+	}
+	resp, err := c.api().CheckMailbox(ctx, req)
+	if err != nil {
+		c.login.Log.Debug().Msg("roam mailbox read failed")
+		return id == ""
+	}
+	fresh := resp.MailboxID != id
+	if fresh {
+		c.mailbox.mu.Lock()
+		c.mailbox.id, c.mailbox.highest, c.mailbox.seen = resp.MailboxID, resp.HighestDelivered, nil
+		c.mailbox.mu.Unlock()
+	}
+	for _, e := range resp.Entries {
+		if !c.mailbox.deliver(resp.MailboxID, e.Sequence) && !fresh {
+			continue
+		}
+		if len(e.Payload) > 0 {
+			c.notification(e.Payload)
+		}
+	}
+	c.saveMailbox()
+	return fresh
+}
+
+func (c *RoamClient) saveMailbox() {
+	id, highest := c.mailbox.state()
+	if id == c.meta.MailboxID && highest == c.meta.Sequence {
+		return
+	}
+	c.meta.MailboxID, c.meta.Sequence = id, highest
+	c.queue.add(func(ctx context.Context) { c.login.Save(ctx) })
+}
+
+// peekKind reads a payload's kind.
+func peekKind(raw json.RawMessage) string {
+	var k struct {
+		Kind string `json:"kind"`
+	}
+	json.Unmarshal(raw, &k)
+	return k.Kind
+}
