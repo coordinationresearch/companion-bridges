@@ -607,6 +607,11 @@ A reaction belongs to one part of a split message. When the Network names the
 part, the reaction shows on that part only. When it names none, or names a part
 the store does not hold, the reaction shows on the first part only.
 
+An edit the Network reports can take a part away, such as a file's caption,
+which then reads as removed (`message.gone`). A later edit that adds the part
+again brings it back with its new text and sends `message.changed`. A part of
+a message removed whole stays removed.
+
 A message's `kind` is `text`, `image`, `video`, `audio`, `voice`, `file`,
 `location`, `notice`, `emote`, `sticker`, `poll` or `unsupported`. A `poll` is
 the start of a poll, and its text is the connector's rendering of the question

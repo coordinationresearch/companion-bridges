@@ -731,6 +731,35 @@ func (s *Store) EditLiveMessageByID(chat, id, part, text string, ts int64) (bool
 	return n > 0, err
 }
 
+// RestorePart puts back a removed part of a message whose other parts are
+// still there, as an edit that adds again a part an earlier edit took away
+// does: the part takes m's handle, kind, text and file, and the edit's time.
+// A part of a message removed whole stays removed. It reports whether a
+// part came back.
+func (s *Store) RestorePart(m Message, editedTS int64) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE messages SET ref = ?, kind = ?, text = ?, file = ?, edited_ts = ?, gone = 0
+		WHERE chat = ? AND id = ? AND part = ? AND gone = 1
+		AND EXISTS (SELECT 1 FROM messages o WHERE o.chat = ? AND o.id = ? AND o.part <> ? AND o.gone = 0)`,
+		m.Ref, m.Kind, m.Text, encodeFile(m.File), editedTS, m.Chat, m.ID, m.Part, m.Chat, m.ID, m.Part)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, nil
+	}
+	if m.MentionsMe {
+		if _, err := tx.Exec(`INSERT INTO mentions (chat, message) VALUES (?, ?) ON CONFLICT DO NOTHING`, m.Chat, m.ID); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
+}
+
 // MarkGone marks the message with a bridge handle as removed and drops its
 // text and file.
 func (s *Store) MarkGone(ref string) error {

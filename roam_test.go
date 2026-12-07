@@ -1629,8 +1629,8 @@ func TestRoamStaleEditIgnored(t *testing.T) {
 	}
 }
 
-// An edit that adds a caption to a file adds the text, and one that takes
-// the caption away removes it.
+// An edit that adds a caption to a file adds the text, one that takes
+// the caption away removes it, and one that adds it again shows it again.
 func TestRoamEditAddsAndRemovesText(t *testing.T) {
 	r := newRoRun(t)
 	r.signIn()
@@ -1659,6 +1659,8 @@ func TestRoamEditAddsAndRemovesText(t *testing.T) {
 	r.waitFor("the added caption", func() bool { got, ok := text(); return ok && got == "invented caption" })
 	version(3, "", 3)
 	r.waitFor("the caption's removal", func() bool { _, ok := text(); return !ok })
+	version(4, "invented again", 4)
+	r.waitFor("the caption added again", func() bool { got, ok := text(); return ok && got == "invented again" })
 }
 
 // An edit that bridgev2 applied to some parts of a message and not others
