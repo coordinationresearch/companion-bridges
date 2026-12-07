@@ -1007,6 +1007,30 @@ func TestRoamLogoutAllEmails(t *testing.T) {
 	}
 }
 
+// An account Roam signed out still reads as signed out by the Network
+// after a restart, and opens no socket.
+func TestRoamNetworkSignOutSurvivesRestart(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	state := func() any {
+		for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+			return a.(map[string]any)["state"]
+		}
+		return nil
+	}
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake.Push(map[string]any{"kind": "srv_auth_LogoutAllEmails"})
+	r.waitFor("the account's state", func() bool { return state() == core.StateSignedOutByNetwork })
+	r.waitFor("the socket to close", func() bool { return fake.Open() == 0 })
+	ups := len(fake.Upgrades())
+	r.restart()
+	r.waitFor("the account's state after a restart", func() bool { return state() == core.StateSignedOutByNetwork })
+	if n := len(fake.Upgrades()); n != ups {
+		t.Errorf("%d sockets opened after the restart", n-ups)
+	}
+}
+
 // A file read while Roam signs the account out reads the token the
 // sign-out clears under the same lock. Run with -race, which catches the
 // token read bare as the sign-out clears it.

@@ -148,10 +148,12 @@ func (rc *RoamConnector) GetBridgeInfoVersion() (int, int) { return 1, 1 }
 
 func (rc *RoamConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
 	meta, ok := login.Metadata.(*UserLoginMetadata)
-	if !ok || meta.Token == "" {
+	if !ok {
 		login.Client = &brokenClient{}
 		return nil
 	}
+	// A login whose token Roam took back still gets its client: its
+	// Connect says the Network signed it out, and opens nothing.
 	c := newClient(rc, login, meta)
 	if rc.Config.Edits {
 		login.Client = &editingClient{c}
@@ -220,7 +222,8 @@ func (rc *RoamConnector) sameHost(raw string) bool {
 	return err == nil && werr == nil && u.Host == w.Host && u.Scheme == w.Scheme
 }
 
-// brokenClient stands in for a login with no token, which cannot connect.
+// brokenClient stands in for a login whose metadata is not Roam's, which
+// cannot connect.
 type brokenClient struct{}
 
 func (*brokenClient) Connect(ctx context.Context)  {}
