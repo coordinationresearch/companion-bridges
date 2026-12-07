@@ -25,9 +25,15 @@ func (c *RoamClient) FetchMessages(ctx context.Context, p bridgev2.FetchMessages
 	chatID := string(p.Portal.ID)
 	req := roam.GetChatMessagesRequest{ChatID: chatID, Direction: roam.DirectionBefore}
 	if p.ThreadRoot != "" {
-		root, err := c.Main.br.DB.Message.GetFirstPartByID(ctx, p.Portal.Receiver, p.ThreadRoot)
-		if err != nil || root == nil {
-			return &bridgev2.FetchMessagesResponse{}, nil
+		// In a batch of history, bridgev2 asks for a thread before it has
+		// stored the thread's first message, which it gives as the anchor.
+		root := p.AnchorMessage
+		if root == nil || root.ID != p.ThreadRoot {
+			var err error
+			root, err = c.Main.br.DB.Message.GetFirstPartByID(ctx, p.Portal.Receiver, p.ThreadRoot)
+			if err != nil || root == nil {
+				return &bridgev2.FetchMessagesResponse{}, nil
+			}
 		}
 		req.ThreadTimestamp, _ = c.timestampOf(root)
 		if req.ThreadTimestamp == 0 {

@@ -51,6 +51,8 @@ type roWorld struct {
 
 	mu      sync.Mutex
 	history map[string][]map[string]any
+	// threads holds each thread's replies, by its first message's time.
+	threads map[int64][]map[string]any
 	sentTS  int64
 }
 
@@ -62,7 +64,7 @@ func (w *roWorld) msg(chat, id, from, text string, ts int64) map[string]any {
 func newRoWorld(t *testing.T) *roWorld {
 	fake := roamtest.New(t)
 	now := time.Now().UnixMicro()
-	w := &roWorld{fake: fake, now: now, history: map[string][]map[string]any{}, sentTS: now}
+	w := &roWorld{fake: fake, now: now, history: map[string][]map[string]any{}, threads: map[int64][]map[string]any{}, sentTS: now}
 	hour := int64(time.Hour / time.Microsecond)
 	w.history[roDM] = []map[string]any{
 		w.msg(roDM, "m-1", roFriend, "invented one", now-5*hour),
@@ -145,13 +147,21 @@ func newRoWorld(t *testing.T) *roWorld {
 	// History: the newest two of the DM, then the first before them.
 	fake.Handle("crpc_msg_GetChatMessages", func(raw json.RawMessage) (any, error) {
 		var req struct {
-			ChatID    string `json:"chatId"`
-			Timestamp int64  `json:"timestamp"`
-			Direction string `json:"direction"`
+			ChatID          string `json:"chatId"`
+			ThreadTimestamp int64  `json:"threadTimestamp"`
+			Timestamp       int64  `json:"timestamp"`
+			Direction       string `json:"direction"`
 		}
 		json.Unmarshal(raw, &req)
 		w.mu.Lock()
 		all := append([]map[string]any(nil), w.history[req.ChatID]...)
+		if req.ThreadTimestamp != 0 {
+			all = append([]map[string]any(nil), w.threads[req.ThreadTimestamp]...)
+		}
+		var summaries []any
+		for ts, replies := range w.threads {
+			summaries = append(summaries, map[string]any{"chatId": req.ChatID, "threadTimestamp": ts, "messageCount": len(replies)})
+		}
 		w.mu.Unlock()
 		var page []map[string]any
 		start := any("first")
@@ -176,8 +186,8 @@ func newRoWorld(t *testing.T) *roWorld {
 		if page == nil {
 			page = []map[string]any{}
 		}
-		return map[string]any{"chatId": req.ChatID, "messages": page, "reactions": []any{},
-			"timestampRange": map[string]any{"start": start, "end": "last"}}, nil
+		return map[string]any{"chatId": req.ChatID, "threadTimestamp": req.ThreadTimestamp, "messages": page, "reactions": []any{},
+			"threadSummaries": summaries, "timestampRange": map[string]any{"start": start, "end": "last"}}, nil
 	})
 	// A send is echoed back with the time Roam gives it.
 	fake.Handle("crpc_msg_SendMessage", func(raw json.RawMessage) (any, error) {
@@ -843,4 +853,24 @@ func TestRoamLogoutAllEmails(t *testing.T) {
 	if n := len(fake.Of("crpc_msg_SendMessage")); n != sends {
 		t.Errorf("a send reached Roam after it signed the account out")
 	}
+}
+
+// A thread under a message that comes in with history comes in with it:
+// bridgev2 asks for the thread before it has stored the first message.
+func TestRoamThreadInHistory(t *testing.T) {
+	r := newRoRun(t)
+	w := r.world
+	m3 := w.history[roDM][2]
+	m3ts := m3["timestamp"].(int64)
+	for i, id := range []string{"r-1", "r-2"} {
+		reply := w.msg(roDM, id, roFriend, "invented reply", m3ts+int64(i+1)*1000)
+		reply["threadTimestamp"] = m3ts
+		w.threads[m3ts] = append(w.threads[m3ts], reply)
+	}
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) >= 2 })
+	r.waitFor("the thread's replies", func() bool {
+		_, code := r.call("messages.get", map[string]any{"chat": roChatID(roDM), "id": "r-2"})
+		return code == ""
+	})
 }
