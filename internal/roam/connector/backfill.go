@@ -83,11 +83,17 @@ func (c *RoamClient) fetchForward(ctx context.Context, p bridgev2.FetchMessagesP
 		c.readState(p, out)
 		return out, nil
 	}
-	// The whole gap comes in this one call, past Count: bridgev2 asks once
-	// per resync, live messages wait behind it, and after it bridgev2
+	// A Chat's whole gap comes in this one call, past Count: bridgev2 asks
+	// once per resync, live messages wait behind it, and after it bridgev2
 	// keeps nothing older than its newest message, so a gap left now
-	// stays. A page that fails is asked again; one that keeps failing ends
-	// the catch-up with what came.
+	// stays. A thread's first fetch keeps to Count, the replies a run of
+	// history brings in with the thread, so a busy thread does not hold
+	// its Chat. A page that fails is asked again; one that keeps failing
+	// ends the catch-up with what came.
+	limit := 0
+	if p.ThreadRoot != "" {
+		limit = p.Count
+	}
 	req.Direction = roam.DirectionOnOrAfter
 	from := anchor
 	for page := 0; page < maxCatchupPages; page++ {
@@ -107,6 +113,10 @@ func (c *RoamClient) fetchForward(ctx context.Context, p bridgev2.FetchMessagesP
 		c.absorbPage(resp)
 		msgs := inRange(resp.Messages, func(ts int64) bool { return ts > from })
 		out.Messages = append(out.Messages, c.backfillMessages(ctx, p, resp, live(msgs))...)
+		if limit > 0 && len(out.Messages) >= limit {
+			out.Messages = out.Messages[:limit]
+			break
+		}
 		if len(msgs) == 0 || resp.TimestampRange.End.Edge == "last" {
 			break
 		}

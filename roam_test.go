@@ -1138,6 +1138,64 @@ func TestRoamThreadInHistory(t *testing.T) {
 	})
 }
 
+// A busy thread that comes in with history brings in the configured
+// number of replies, not the whole thread, so its Chat does not wait on
+// it.
+func TestRoamThreadHistoryKeepsItsLimit(t *testing.T) {
+	r := newRoRun(t)
+	w := r.world
+	m3ts := w.history[roDM][2]["timestamp"].(int64)
+	for i := 1; i <= 120; i++ {
+		reply := w.msg(roDM, fmt.Sprintf("r-%d", i), roFriend, "invented reply", m3ts+int64(i)*1000)
+		reply["threadTimestamp"] = m3ts
+		w.threads[m3ts] = append(w.threads[m3ts], reply)
+	}
+	var mu sync.Mutex
+	threadPages := 0
+	w.fake.Handle("crpc_msg_GetChatMessages", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			ChatID          string `json:"chatId"`
+			ThreadTimestamp int64  `json:"threadTimestamp"`
+			Timestamp       int64  `json:"timestamp"`
+		}
+		json.Unmarshal(raw, &req)
+		if req.ThreadTimestamp == 0 {
+			return w.pages(raw)
+		}
+		mu.Lock()
+		threadPages++
+		mu.Unlock()
+		// Pages of ten from the time asked for on.
+		w.mu.Lock()
+		replies := append([]map[string]any(nil), w.threads[req.ThreadTimestamp]...)
+		w.mu.Unlock()
+		from := 0
+		for from < len(replies) && replies[from]["timestamp"].(int64) < req.Timestamp {
+			from++
+		}
+		to := min(from+10, len(replies))
+		page := replies[from:to]
+		var end any = "last"
+		if to < len(replies) {
+			end = page[len(page)-1]["timestamp"]
+		}
+		return map[string]any{"chatId": req.ChatID, "threadTimestamp": req.ThreadTimestamp, "messages": page, "reactions": []any{},
+			"timestampRange": map[string]any{"start": req.Timestamp, "end": end}}, nil
+	})
+	r.signIn()
+	r.waitFor("the thread's replies", func() bool {
+		_, code := r.call("messages.get", map[string]any{"chat": roChatID(roDM), "id": "r-50"})
+		return code == ""
+	})
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	n := threadPages
+	mu.Unlock()
+	if n > 6 {
+		t.Errorf("the thread's history took %d pages, want at most 6 for its first 50 replies", n)
+	}
+}
+
 // A page of the Chat list that fails is asked for again, and the sign-in's
 // list counts as read only once every page came.
 func TestRoamInboxPageRetried(t *testing.T) {
