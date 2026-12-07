@@ -1347,6 +1347,74 @@ func TestRoamLateEchoIsKept(t *testing.T) {
 	}
 }
 
+// An echo that comes after the send gave up waiting but before bridgev2
+// saved the send's row still gives the row its time: after a restart, a
+// reaction to it reaches Roam.
+func TestRoamEchoBeforeTheSendIsSaved(t *testing.T) {
+	r := newRoRunWith(t, func(c *roam.Config) { c.EchoWait = 50 * time.Millisecond })
+	fake := r.world.fake
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	// A write lock on bridge.db holds the send's row back until the echo
+	// has come.
+	ctx := context.Background()
+	conn, err := r.accountDB("bridge.db").Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	sent := make(chan map[string]any, 1)
+	fake.Handle("crpc_msg_SendMessage", func(raw json.RawMessage) (any, error) {
+		var req struct {
+			Message map[string]any `json:"message"`
+		}
+		json.Unmarshal(raw, &req)
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			t.Error(err)
+		}
+		sent <- req.Message
+		return map[string]any{}, nil
+	})
+	done := make(chan map[string]any, 1)
+	go func() {
+		res, _ := r.call("send", map[string]any{"chat": roChatID(roDM), "key": "k-1", "text": "invented held"})
+		done <- res
+	}()
+	echo := <-sent
+	time.Sleep(200 * time.Millisecond)
+	ts := time.Now().UnixMicro()
+	echo["timestamp"], echo["sendStatus"] = ts, "sent"
+	self := map[string]any{"addressId": roSelf, "targetType": "email", "displayName": "Invented Owner"}
+	fake.Notify(1, map[string]any{"kind": "srv_not_ChatMessage", "message": echo, "senderAddress": self})
+	time.Sleep(200 * time.Millisecond)
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if res := <-done; res["status"] != core.StatusDone {
+		t.Fatalf("send %v", res)
+	}
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	fake.Notify(2, map[string]any{"kind": "srv_not_ChatMessage", "message": r.world.msg(roDM, "m-next", roFriend, "invented next", ts+10), "senderAddress": friend})
+	r.waitFor("the message after the echo", func() bool { return r.message(roDM, "m-next") != nil })
+	r.restart()
+	r.waitFor("the account to connect again", func() bool {
+		for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+			if a.(map[string]any)["state"] == core.StateConnected {
+				return true
+			}
+		}
+		return false
+	})
+	id, _ := echo["messageId"].(string)
+	if _, code := r.call("react", map[string]any{"chat": roChatID(roDM), "key": "k-2", "message": id, "emoji": "👍"}); code != "" {
+		t.Fatalf("react failed with %s", code)
+	}
+	add := body(t, fake.WaitKind("crpc_react_AddReaction", 1, 5*time.Second))
+	if add["messageTimestamp"] != float64(ts) {
+		t.Errorf("the reaction's messageTimestamp %v, want %d", add["messageTimestamp"], ts)
+	}
+}
+
 // A live thread reply whose first message is not stored yet still goes
 // in its thread, and a reply to it goes under the same first message.
 func TestRoamLiveReplyBeforeItsRoot(t *testing.T) {

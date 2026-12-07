@@ -99,7 +99,30 @@ func (c *RoamClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 			row.ThreadRoot = msg.ReplyTo.ThreadRoot
 		}
 	}
-	return &bridgev2.MatrixMessageResponse{DB: row}, nil
+	resp := &bridgev2.MatrixMessageResponse{DB: row}
+	if ts == 0 {
+		// An echo that comes after the wait but before bridgev2 saves the
+		// row finds no row to give its time to; the row takes it here.
+		resp.PostSave = c.keepRememberedTime
+	}
+	return resp, nil
+}
+
+// keepRememberedTime saves the time an echo told after the send stopped
+// waiting, once bridgev2 has saved the send's row with none.
+func (c *RoamClient) keepRememberedTime(ctx context.Context, row *database.Message) {
+	c.mu.Lock()
+	ts := c.tsOf[row.ID]
+	c.mu.Unlock()
+	meta, ok := row.Metadata.(*MessageMetadata)
+	if ts == 0 || !ok || meta == nil || meta.Timestamp != 0 {
+		return
+	}
+	meta.Timestamp = ts
+	row.Timestamp = UnixMicro(ts)
+	if err := c.Main.br.DB.Message.Update(ctx, row); err != nil {
+		c.login.Log.Debug().Msg("roam echo time not saved")
+	}
 }
 
 // uploadFile puts a file at Roam: an asset, its item, the bytes through
