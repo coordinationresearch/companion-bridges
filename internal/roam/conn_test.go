@@ -133,8 +133,10 @@ func TestThrottleIsHonoured(t *testing.T) {
 	}
 	defer conn.Close()
 	api := roam.API{RPC: conn}
-	fake.Send(map[string]any{"kind": "throttle", "expiresIn": 60, "innerKind": "crpc_chat_ListInboxEntries"})
+	// The reader takes frames in order: once the list's throttle shows,
+	// the read mark's, sent first, has been taken too.
 	fake.Send(map[string]any{"kind": "throttle", "expiresIn": 60, "innerKind": "cli_chat_UpdateReadThrough"})
+	fake.Send(map[string]any{"kind": "throttle", "expiresIn": 60, "innerKind": "crpc_chat_ListInboxEntries"})
 	deadline := time.Now().Add(2 * time.Second)
 	var terr *roam.ThrottledError
 	for {
