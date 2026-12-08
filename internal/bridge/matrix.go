@@ -1056,8 +1056,29 @@ func (a *api) MarkUnread(ctx context.Context, roomID id.RoomID, unread bool) err
 	return nil
 }
 
+// MarkTyping passes on that someone else is typing in a stored Chat, or has
+// stopped: bridgev2 calls it on that person's ghost, with timeout 0 for a
+// stop and after the person's message arrives. Every kind counts as typing,
+// recording a voice message too. The account's own typing, from its other
+// devices, is dropped, and so is typing in a room with no stored Chat, such
+// as a portal a typing notice made with no room.
 func (a *api) MarkTyping(ctx context.Context, roomID id.RoomID, typingType bridgev2.TypingType, timeout time.Duration) error {
-	a.m.calls.hit("MarkTyping (dropped)")
+	key, ok := portalKeyFor(roomID)
+	switch {
+	case a.owner || a.user == "" || (a.m.isOwn != nil && a.m.isOwn(a.user)):
+		a.m.calls.hit("MarkTyping by the account or the bot (dropped)")
+		return nil
+	case !ok:
+		a.m.calls.hit("MarkTyping with no Chat (dropped)")
+		return nil
+	}
+	chat := string(key.ID)
+	if c, err := a.m.st.GetChat(chat); err != nil || c == nil {
+		a.m.calls.hit("MarkTyping with no Chat (dropped)")
+		return nil
+	}
+	a.m.calls.hit("MarkTyping")
+	a.m.sink.Typing(chat, string(a.user), timeout > 0, timeout)
 	return nil
 }
 

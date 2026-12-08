@@ -117,6 +117,8 @@ type slot struct {
 	// it is known, or dropped when the sign-in is not kept.
 	holding bool
 	held    []func()
+	// typing limits typing lines, and is used under its own lock only.
+	typing typingGate
 }
 
 // maxHeld bounds the events a slot holds while its account is not known.
@@ -722,6 +724,7 @@ func (sl *slot) close() {
 	sl.held = nil
 	cancel := sl.loginCancel
 	sl.mu.Unlock()
+	sl.typing.stop()
 	if cancel != nil {
 		cancel()
 	}

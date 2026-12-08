@@ -217,6 +217,8 @@ Each line is one JSON object.
               {"id": 1, "ok": false, "code": "not_own_chat"}
     event     {"seq": 42, "event": "message.new", "network": "whatsapp",
                "account": "whatsapp:15555550100", "at": 1700000000000, "data": {...}}
+    live      {"live": "typing", "network": "whatsapp",
+               "account": "whatsapp:15555550100", "at": 1700000000000, "data": {...}}
 
 `hello` reports `protocol: 3`, and lists each Network with its sign-in flows:
 `whatsapp` (`qr`, `phone`), `instagram` (`instagram`), `linkedin` (`cookies`),
@@ -248,6 +250,8 @@ whether this build answers `contacts.check`, `network.read`, `chats.create` and 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
 `history.deleted`.
+
+Live lines: `typing`. See "Live lines" below.
 
 ### Sign-in steps
 
@@ -317,6 +321,35 @@ to `latest` has already been written to stdout. `gap: true` means events after
 `hello` and `events.since` carry `instance`, an ID made with `events.db`. It
 stays the same across restarts and changes only when `events.db` is made new.
 A reader that sees it change holds seqs from a lost journal, not a quiet one.
+
+### Live lines
+
+A live line says what is happening now. It has `live` in place of `event`,
+and no `seq` and no `id`: it is never written to `events.db`, and
+`events.since` never returns it, so a reader that missed one has missed it.
+Live lines came after protocol 3 and did not change it. A reader that does not
+know a live line ignores it as a line it does not understand.
+
+`typing` says someone else is typing in a Chat, or has stopped:
+
+    {"live": "typing", "network": "whatsapp", "account": "whatsapp:15555550100",
+     "at": 1700000000000, "data": {"chat": "<chat id>", "sender": "<user id>",
+                                   "typing": true, "timeoutMs": 15000}}
+
+`chat` is the Chat's ID as `chats.list` gives it, and `sender` the person's
+ID as `messages.page` gives a message's `sender`. `timeoutMs` is how long the
+Network says the typing lasts without another line; a reader shows typing
+until then. `typing: false`, with `timeoutMs` 0, comes when the Network says
+the person stopped, and after their message arrives. Networks differ:
+WhatsApp and Instagram send stops, and LinkedIn, X, Slack and Roam only let typing
+lapse. Recording a voice message counts as typing.
+
+The program drops the account's own typing from its other devices, typing in
+a Chat it has not stored, and typing that comes while a sign-in's account is
+not yet known. Networks repeat typing every few seconds; the program sends at
+most one line a second for each sender in each Chat. A repeat inside that
+second is dropped, and a change, such as a stop, waits for the second to pass
+and is not lost.
 
 ### Accounts
 
