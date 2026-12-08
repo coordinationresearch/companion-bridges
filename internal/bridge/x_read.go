@@ -43,9 +43,10 @@ var xTransport = sync.OnceValue(func() http.RoundTripper {
 
 // xOperations are the GraphQL queries Companion reads, by operation name:
 // one user by username, for New chat's exact-username lookup and the user ID
-// mutuals take, and the followers of a user whom the account follows (X's
-// "Followers you know"), for Read mutuals.
-var xOperations = map[string]bool{"UserByScreenName": true, "FollowersYouKnow": true}
+// mutuals take; the followers of a user whom the account follows (X's
+// "Followers you know"), for Read mutuals; and the accounts a user follows,
+// for Read mutuals' whole following lists (Companion's ADR 0773).
+var xOperations = map[string]bool{"UserByScreenName": true, "FollowersYouKnow": true, "Following": true}
 
 // xReads are the paths Companion reads on X, each a GET that changes nothing
 // (Companion's ADR 0713):

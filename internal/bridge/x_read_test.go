@@ -27,6 +27,7 @@ const (
 	xTypeahead   = "/i/api/1.1/search/typeahead.json?q=fixture&result_type=users"
 	xByName      = `/i/api/graphql/UserByScreenName?variables=%7B%22screen_name%22%3A%22fixture%22%7D`
 	xYouKnow     = `/i/api/graphql/FollowersYouKnow?variables=%7B%22userId%22%3A%225550000002%22%2C%22count%22%3A20%7D`
+	xFollowing   = `/i/api/graphql/Following?variables=%7B%22userId%22%3A%225550000002%22%2C%22count%22%3A20%7D`
 	// X's signed-in page, its main script and one of its chunks, cut to what
 	// the read looks for.
 	xHomePage = `<html><script>window.__INITIAL_STATE__={"featureSwitch":{"defaultConfig":{"fixture_on":{"value":false},"fixture_off":{"value":false}},"user":{"config":{"fixture_on":{"value":true}}}}}</script>` +
@@ -37,7 +38,7 @@ const (
 	xChunkJS = `e.exports={queryId:"YouKnowId001",operationName:"FollowersYouKnow",operationType:"query",metadata:{featureSwitches:["fixture_on"]}}`
 )
 
-// Only the three reads Companion makes are listed, each a GET that changes
+// Only the reads Companion makes are listed, each a GET that changes
 // nothing; every messaging, write or other path is refused.
 func TestXListsOnlyCompanionsReads(t *testing.T) {
 	listed := []string{
@@ -45,6 +46,7 @@ func TestXListsOnlyCompanionsReads(t *testing.T) {
 		"/i/api/1.1/search/typeahead.json?q=fixture&result_type=users&src=search_box",
 		xByName,
 		xYouKnow,
+		xFollowing,
 	}
 	for _, path := range listed {
 		if !(X{}).ReadsPath(path) {
@@ -57,6 +59,8 @@ func TestXListsOnlyCompanionsReads(t *testing.T) {
 		"/i/api/graphql/abc/UserByScreenName?variables=%7B%7D",
 		"/i/api/graphql/CreateTweet?variables=%7B%7D",
 		"/i/api/graphql/Followers?variables=%7B%7D",
+		"/i/api/graphql/Following",
+		"/i/api/graphql/abc/Following?variables=%7B%7D",
 		"/i/api/graphql/UserByScreenName",
 		"/i/api/graphql/UserByScreenName?variables=not-json",
 		"/i/api/graphql/UserByScreenName?variables=null",
