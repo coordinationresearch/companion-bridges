@@ -1922,3 +1922,38 @@ func TestRoamSentFileKeepsRoamsPart(t *testing.T) {
 		t.Errorf("after a caption was added in Roam's app the sent file is %d files and %d captions", files, texts)
 	}
 }
+
+// A chat file downloads from the signed link Roam gives for its asset, as
+// Roam's app downloads one, never with the account's token; with no link,
+// the asset's own path with the token is tried.
+func TestRoamFileFromSignedLink(t *testing.T) {
+	r := newRoRun(t)
+	fake := r.world.fake
+	fake.Asset("asset-s", []byte("invented picture"))
+	fake.Asset("asset-u", []byte("invented other"))
+	fake.Handle("crpc_asset_GetFileUrl", func(raw json.RawMessage) (any, error) {
+		var req struct{ AssetID, FileName string }
+		json.Unmarshal(raw, &req)
+		if req.AssetID != "asset-s" || req.FileName != "content" {
+			return map[string]any{}, nil
+		}
+		return map[string]any{"url": fake.SignedURL(req.AssetID)}, nil
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	friend := map[string]any{"addressId": roFriend, "targetType": "email", "displayName": roFriendNm}
+	for i, m := range []struct{ id, asset string }{{"m-s", "asset-s"}, {"m-u", "asset-u"}} {
+		msg := r.world.msg(roDM, m.id, roFriend, "", time.Now().UnixMicro())
+		msg["content"] = map[string]any{"contentType": "voice", "assetId": m.asset, "duration": 3}
+		fake.Notify(int64(i+1), map[string]any{"kind": "srv_not_ChatMessage", "message": msg, "senderAddress": friend})
+		r.waitFor("the file message", func() bool { return r.message(roDM, m.id) != nil })
+		r.ok("file.get", map[string]any{"chat": roChatID(roDM), "id": m.id})
+	}
+	paths := strings.Join(fake.Paths(), "\n")
+	if !strings.Contains(paths, "GET /signed/asset-s") || strings.Contains(paths, "with token") || strings.Contains(paths, "/assets/asset-s") {
+		t.Errorf("the signed file's requests:\n%s", paths)
+	}
+	if !strings.Contains(paths, "GET /assets/asset-u") {
+		t.Errorf("a file with no signed link wasn't tried at its own path:\n%s", paths)
+	}
+}
