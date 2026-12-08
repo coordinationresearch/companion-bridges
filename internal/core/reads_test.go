@@ -323,3 +323,50 @@ func TestChatRowNamesAvatarAndReadMark(t *testing.T) {
 		t.Errorf("read_up_to: %s", mark)
 	}
 }
+
+// chats.get names each member's picture, which file.get with the Chat and the
+// member fetches, and never for a user outside the Chat or a replaced picture.
+func TestMemberAvatar(t *testing.T) {
+	h, st := readsHarness(t)
+	must(t, st.EnsureChat(fakeGroup, "", "group"))
+	_, err := st.SetMembers(fakeGroup, []store.Member{{ID: fakeOther}, {ID: fakeThird}, {ID: fakeAccount, Self: true}})
+	must(t, err)
+	h.fake.mu.Lock()
+	h.fake.pictures = map[string]string{fakeOther: "fixture:other-1", fakeHidden: "fixture:hidden-1"}
+	h.fake.mu.Unlock()
+
+	avatars := func() map[string]string {
+		chat, _ := h.ok("chats.get", map[string]any{"chat": groupID})["chat"].(map[string]any)
+		members, _ := chat["members"].([]any)
+		out := map[string]string{}
+		for _, m := range members {
+			m := m.(map[string]any)
+			if a, ok := m["avatar"].(string); ok {
+				out[m["id"].(string)] = a
+			}
+		}
+		return out
+	}
+	got := avatars()
+	name := got[fakeOther]
+	if len(got) != 1 || name == "" || strings.Contains(name, "fixture") {
+		t.Fatalf("member avatars: %v", got)
+	}
+	f := h.ok("file.get", map[string]any{"chat": groupID, "member": fakeOther, "avatar": name})
+	if f["mime"] != "image/png" {
+		t.Errorf("file.get of a member's avatar: %v", f)
+	}
+	hidden := avatarName("fixture:hidden-1")
+	if _, code := h.call("file.get", map[string]any{"chat": groupID, "member": fakeHidden, "avatar": hidden}); code != protocol.CodeNoFile {
+		t.Errorf("file.get of someone outside the Chat: %q", code)
+	}
+	h.fake.mu.Lock()
+	h.fake.pictures[fakeOther] = "fixture:other-2"
+	h.fake.mu.Unlock()
+	if again := avatars()[fakeOther]; again == name || again == "" {
+		t.Errorf("a new picture kept the old name: %q", again)
+	}
+	if _, code := h.call("file.get", map[string]any{"chat": groupID, "member": fakeOther, "avatar": name}); code != protocol.CodeNoFile {
+		t.Errorf("file.get of a replaced picture: %q", code)
+	}
+}

@@ -590,7 +590,11 @@ These fields are all optional additions to protocol 2.
   as the Owner's own read receipt, and on `markRead`. It never moves back to
   an older message. Absent until a read is known.
 - `members`, on `chats.get` only, lists them. Each has `id` (the Network's user
-  ID), `name` when the Network gave one, `is_self` and `handle`. The account is
+  ID), `name` when the Network gave one, `is_self`, `handle`, and `avatar`
+  when the Network gave the member a picture. `avatar` is opaque and changes
+  when the picture does; `file.get` with `chat`, `member` (the member's `id`)
+  and `avatar` fetches it as a Chat's avatar is fetched, and answers `no_file`
+  for a replaced picture or a user who isn't a member. The account is
   one member, whichever of its IDs the Network used. A member change sends
   `chat.changed` with the reason `members`. Changes that arrive within 300 ms
   of each other in one Chat make one event.

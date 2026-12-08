@@ -1004,6 +1004,9 @@ type memberOut struct {
 	Name   string `json:"name,omitempty"`
 	IsSelf bool   `json:"is_self"`
 	Handle Handle `json:"handle"`
+	// Avatar names the member's picture for file.get with the Chat and the
+	// member. It changes when the picture does.
+	Avatar string `json:"avatar,omitempty"`
 }
 
 type reactionOut struct {
@@ -1034,12 +1037,23 @@ func (sl *slot) handle(user string) *Handle {
 	return &h
 }
 
-func (sl *slot) memberOut(m store.Member) memberOut {
+func (sl *slot) memberOut(ctx context.Context, m store.Member) memberOut {
 	out := memberOut{ID: m.ID, Name: sl.st.ContactName(m.ID), IsSelf: m.Self, Handle: NetworkIDHandle(m.ID)}
 	if h := sl.handle(m.ID); h != nil {
 		out.Handle = *h
 	}
+	if uri := sl.memberAvatar(ctx, m.ID); uri != "" {
+		out.Avatar = avatarName(uri)
+	}
 	return out
+}
+
+// memberAvatar is a member's picture as the Session knows it, or "".
+func (sl *slot) memberAvatar(ctx context.Context, user string) string {
+	if mp, ok := sl.sess.(MemberPictures); ok && user != "" {
+		return mp.MemberAvatar(ctx, user)
+	}
+	return ""
 }
 
 func (sl *slot) chatOut(c store.Chat) (chatOut, error) {
@@ -1229,7 +1243,7 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 	case "chats.list":
 		return s.chatsList(params)
 	case "chats.get":
-		return s.chatsGet(params)
+		return s.chatsGet(ctx, params)
 	case "messages.page":
 		return s.messagesPage(ctx, params)
 	case "messages.get":
@@ -2014,7 +2028,7 @@ func (s *Service) chatsList(params json.RawMessage) (any, error) {
 	return res, nil
 }
 
-func (s *Service) chatsGet(params json.RawMessage) (any, error) {
+func (s *Service) chatsGet(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct{ Chat string }
 	if err := decode(params, &p); err != nil {
 		return nil, err
@@ -2039,7 +2053,7 @@ func (s *Service) chatsGet(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	for _, m := range members {
-		out.Members = append(out.Members, sl.memberOut(m))
+		out.Members = append(out.Members, sl.memberOut(ctx, m))
 	}
 	return map[string]any{"chat": out}, nil
 }
@@ -2632,7 +2646,7 @@ func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, er
 }
 
 func (s *Service) fileGet(ctx context.Context, params json.RawMessage) (any, error) {
-	var p struct{ Chat, ID, Part, Avatar, Account string }
+	var p struct{ Chat, ID, Part, Avatar, Account, Member string }
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
@@ -2650,6 +2664,9 @@ func (s *Service) fileGet(ctx context.Context, params json.RawMessage) (any, err
 	sl, chat, err := s.slotForChat(p.Chat)
 	if err != nil {
 		return nil, err
+	}
+	if p.Avatar != "" && p.Member != "" {
+		return s.memberAvatarGet(ctx, sl, chat, p.Member, p.Avatar)
 	}
 	if p.Avatar != "" {
 		return s.avatarGet(ctx, sl, chat, p.Avatar)
@@ -2698,6 +2715,29 @@ func (s *Service) avatarGet(ctx context.Context, sl *slot, chat, name string) (a
 		return nil, protocol.Err(protocol.CodeNoFile)
 	}
 	return fetchAvatar(ctx, sl, chat, c.Avatar)
+}
+
+// memberAvatarGet fetches a Chat member's picture to a local file. name is
+// the avatar chats.get gave the member, and a name the member no longer has,
+// or a user who is not a member of the Chat, answers no_file, as a Chat's
+// does.
+func (s *Service) memberAvatarGet(ctx context.Context, sl *slot, chat, member, name string) (any, error) {
+	members, err := sl.st.Members(chat)
+	if err != nil {
+		return nil, err
+	}
+	in := false
+	for _, m := range members {
+		in = in || m.ID == member
+	}
+	if !in {
+		return nil, protocol.Err(protocol.CodeNoFile)
+	}
+	uri := sl.memberAvatar(ctx, member)
+	if uri == "" || avatarName(uri) != name {
+		return nil, protocol.Err(protocol.CodeNoFile)
+	}
+	return fetchAvatar(ctx, sl, chat, uri)
 }
 
 // ownAvatarGet fetches the account's own picture to a local file. name is the

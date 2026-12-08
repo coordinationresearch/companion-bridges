@@ -51,6 +51,8 @@ type fakeNet struct {
 	// profile is what every signed-in Session gives as its account's own
 	// profile. Zero gives none.
 	profile Profile
+	// pictures is each user's picture as the Network gives it, by user ID.
+	pictures map[string]string
 	// replyRoot, when set, is the message the Network says it put a reply
 	// under, as Slack puts one under its thread's first message.
 	replyRoot string
@@ -275,6 +277,13 @@ func (s *fakeSess) Profile(ctx context.Context) Profile {
 	s.net.mu.Lock()
 	defer s.net.mu.Unlock()
 	return s.net.profile
+}
+
+// MemberAvatar gives the fake Network's picture for a user.
+func (s *fakeSess) MemberAvatar(ctx context.Context, user string) string {
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	return s.net.pictures[user]
 }
 
 // The fake Network holds a file for every URI that starts "fixture:".

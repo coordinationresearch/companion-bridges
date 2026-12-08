@@ -467,6 +467,17 @@ func (s *Session) Account() string {
 	return ""
 }
 
+// MemberAvatar implements core.MemberPictures: the picture bridgev2 keeps on
+// the user's ghost in bridge.db, which the connector sets from the Network's
+// profile.
+func (s *Session) MemberAvatar(ctx context.Context, user string) string {
+	ghost, err := s.br.DB.Ghost.GetByID(ctx, networkid.UserID(user))
+	if err != nil || ghost == nil {
+		return ""
+	}
+	return string(ghost.AvatarMXC)
+}
+
 // Profile implements core.Profiler: the account's own profile as the
 // connector last saved it on the login, read from bridge.db, since a
 // connector changes the login's copy in memory from its own goroutines.

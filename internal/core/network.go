@@ -457,6 +457,16 @@ type Profile struct {
 	TeamName string
 }
 
+// MemberPictures is a Session that knows the pictures of the people in its
+// Chats. A Session that is not one, such as a KeptSession, has none, and a
+// member's avatar is left out.
+type MemberPictures interface {
+	// MemberAvatar is the content URI of a user's picture, which File
+	// fetches, or "" when the Network gave none. It never leaves the
+	// program: chats.get gives only its opaque name.
+	MemberAvatar(ctx context.Context, user string) string
+}
+
 // MentionMarker is a Network whose messages say whether they mention the
 // account (Slack). Its Chat rows then carry unread_mentions, and its
 // messages mentions_me. On any other Network both are absent.
