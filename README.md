@@ -843,11 +843,11 @@ headers it signed in with, and the connector's Chrome TLS stack. Companion
 reads New chat's people search and username lookup and a Person's
 followers you know this way (Companion's ADR 0713, OS-4).
 
-- `path` is one of three (`xReads` in `internal/bridge/x_read.go`): the
+- `path` is one of four (`xReads` in `internal/bridge/x_read.go`): the
   typeahead the connector's own search uses
   (`/i/api/1.1/search/typeahead.json`, with `q` of 1 to 100 bytes,
   `result_type=users` and nothing else but `src`), and the GraphQL
-  operations `UserByScreenName` and `FollowersYouKnow`, named without a
+  operations `UserByScreenName`, `FollowersYouKnow` and `Following`, named without a
   query ID (`/i/api/graphql/UserByScreenName?variables={...}`), with
   `variables` and nothing else. Any other path answers `bad_request`
   before anything goes out.
