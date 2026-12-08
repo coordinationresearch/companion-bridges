@@ -107,6 +107,9 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   any Chat the Network sent that isn't a message request, and edits and
   deletes nothing there, apart from LinkedIn's Chats above. This is the
   Owner's decision of 2026-12-06.
+- Passes on when someone else starts or stops typing in a stored Chat, on
+  every Network, as a `typing` live line that is never stored (decision of
+  2026-12-07; see "Live lines" below). It sends no typing of its own.
 - Every write passes one gate, `guardChat` in `internal/core/service.go`, and
   no flag or setting opens it. `guardChange` narrows it for edits and
   deletes, and `guardReaction` also lets through a reaction, or its removal,
