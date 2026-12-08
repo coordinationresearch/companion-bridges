@@ -6,6 +6,7 @@ package core
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
@@ -261,6 +262,10 @@ type Sink interface {
 	MessageChanged(chat, id, part string)
 	MessageGone(chat, id, part string)
 	Progress(p Progress)
+	// Typing says sender is typing in chat, or has stopped when typing is
+	// false. timeout is how long the Network says it lasts without another.
+	// It goes out as a live line and is never stored.
+	Typing(chat, sender string, typing bool, timeout time.Duration)
 }
 
 // Network is one messaging service.

@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -87,6 +88,9 @@ func (r *recSink) MessageNew(m store.Message) {
 func (r *recSink) MessageChanged(chat, id, part string) { r.note("changed") }
 func (r *recSink) MessageGone(chat, id, part string)    { r.note("gone") }
 func (r *recSink) Progress(p core.Progress)             { r.note("progress") }
+func (r *recSink) Typing(chat, sender string, typing bool, timeout time.Duration) {
+	r.note(fmt.Sprintf("typing %s %s %v %v", chat, sender, typing, timeout))
+}
 
 func newStandIn(t *testing.T) (*matrix, *recSink) {
 	t.Helper()

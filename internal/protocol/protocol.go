@@ -117,6 +117,18 @@ type Event struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+// Live is one line the program sends without being asked that tells what is
+// happening now, such as someone typing. It has no seq: it is never stored,
+// and events.since never returns it. A reader that does not know its kind
+// ignores it.
+type Live struct {
+	Live    string `json:"live"`
+	Network string `json:"network"`
+	Account string `json:"account"`
+	At      int64  `json:"at"`
+	Data    any    `json:"data"`
+}
+
 // Handler answers requests. Stop reports that the handler wants the loop to end.
 type Handler interface {
 	Handle(ctx context.Context, method string, params json.RawMessage) (any, error)
