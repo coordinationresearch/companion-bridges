@@ -64,10 +64,7 @@ func (w WhatsApp) Connector() (bridgev2.NetworkConnector, error) {
 	conn := &connector.WhatsAppConnector{}
 	// The example config sets the connector's defaults, including a name
 	// template it cannot run without.
-	// Its template ends every person's name, and so every one-to-one
-	// Chat's name, with " (WA)". Companion shows the name alone.
-	config := strings.Replace(connector.ExampleConfig, ` (WA)'`, `'`, 1)
-	if err := yaml.Unmarshal([]byte(config), &conn.Config); err != nil {
+	if err := yaml.Unmarshal([]byte(whatsAppConfig()), &conn.Config); err != nil {
 		return nil, err
 	}
 	device := w.Device
@@ -269,4 +266,24 @@ func (WhatsApp) Watch(login *bridgev2.UserLogin, percent func(int)) {
 			percent(int(notice.GetProgress()))
 		}
 	})
+}
+
+// whatsAppTemplate names a person, and so a one-to-one Chat, by the name the
+// account's own phone saved for them first, as Beeper's WhatsApp does. The
+// example config's template leaves that name out, since a bridge shared by
+// many accounts would show one account's address book to the others, and it
+// ends every name with " (WA)". This program serves one account, so a
+// contact who set "D" as their WhatsApp name shows as the name the User
+// saved, and the WhatsApp name only for someone not in their phone.
+const whatsAppTemplate = `'{{or .FullName .BusinessName .PushName .Phone .RedactedPhone "Unknown user"}}'`
+
+// exampleWhatsAppTemplate is the example config's template line, which
+// whatsAppConfig replaces.
+const exampleWhatsAppTemplate = `'{{or .BusinessName .PushName .Phone .RedactedPhone "Unknown user"}} (WA)'`
+
+// whatsAppConfig is the connector's example config with whatsAppTemplate in
+// place of its own, or the example unchanged when its template is another,
+// which TestWhatsAppNamesByContact catches on a connector update.
+func whatsAppConfig() string {
+	return strings.Replace(connector.ExampleConfig, exampleWhatsAppTemplate, whatsAppTemplate, 1)
 }

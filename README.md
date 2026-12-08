@@ -44,6 +44,9 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
 
 - Signs in to WhatsApp by QR code, as a linked device named
   "Companion (the Mac's name)".
+- Names a WhatsApp person, and their one-to-one Chat, by the name the
+  account's phone saved for them, else their business name, WhatsApp name or
+  number, as Beeper does. The connector's own template skips the saved name.
 - Signs in to LinkedIn, Instagram and X through a window Companion opens on
   the site's own sign-in page, and never by password. X then asks for its
   Chat passcode. After sign-in each one connects and its Chats and history
