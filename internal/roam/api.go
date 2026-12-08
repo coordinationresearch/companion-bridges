@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -485,6 +486,33 @@ func (a API) CreateItem(ctx context.Context, r CreateItemRequest) (*Item, error)
 		Item Item `json:"item"`
 	}
 	return &out.Item, a.Call(ctx, r, &out)
+}
+
+// GetFileURLRequest asks for a link to one file of an asset, as Roam's app
+// does before it shows or saves a chat file: the asset's "content" file
+// for a message's file. The link is signed and carries its own permission.
+type GetFileURLRequest struct {
+	AssetID  string `json:"assetId"`
+	FileName string `json:"fileName"`
+}
+
+func (GetFileURLRequest) Kind() string { return "crpc_asset_GetFileUrl" }
+
+// ContentFileName is the asset file that holds what was sent.
+const ContentFileName = "content"
+
+// GetFileURL is the signed link to an asset's content file.
+func (a API) GetFileURL(ctx context.Context, assetID string) (string, error) {
+	var out struct {
+		URL string `json:"url"`
+	}
+	if err := a.Call(ctx, GetFileURLRequest{AssetID: assetID, FileName: ContentFileName}, &out); err != nil {
+		return "", err
+	}
+	if out.URL == "" {
+		return "", errors.New("roam: no link to the file")
+	}
+	return out.URL, nil
 }
 
 type RequestItemsRequest struct {

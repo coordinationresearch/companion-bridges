@@ -91,6 +91,7 @@ func New(t testing.TB) *Server {
 	mux.HandleFunc("/files/", s.tus)
 	mux.HandleFunc("/files", s.tus)
 	mux.HandleFunc("/assets/", s.asset)
+	mux.HandleFunc("/signed/", s.signed)
 	s.srv = httptest.NewServer(mux)
 	s.elsewhere = httptest.NewServer(http.HandlerFunc(s.awayHandler))
 	t.Cleanup(s.Close)
@@ -580,6 +581,28 @@ func (s *Server) tus(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "no", http.StatusMethodNotAllowed)
 	}
+}
+
+// SignedURL is a signed link to an asset's file, as crpc_asset_GetFileUrl
+// gives one: it needs no token, and Paths notes a request that sent one.
+func (s *Server) SignedURL(assetID string) string { return s.srv.URL + "/signed/" + assetID }
+
+func (s *Server) signed(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/signed/")
+	s.mu.Lock()
+	note := r.Method + " " + r.URL.Path
+	if r.Header.Get("Roam-Address-Email-Tokens") != "" {
+		note += " with token"
+	}
+	s.paths = append(s.paths, note)
+	data, ok := s.assets[id]
+	s.mu.Unlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Write(data)
 }
 
 func (s *Server) asset(w http.ResponseWriter, r *http.Request) {

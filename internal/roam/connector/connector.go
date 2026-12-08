@@ -191,9 +191,9 @@ func (rc *RoamConnector) Download(ctx context.Context, mediaID networkid.MediaID
 		if len(items) == 0 || items[0].Data.AssetID == "" {
 			return nil, mautrix.MNotFound.WithMessage("Roam has no such file")
 		}
-		target, token = roam.AssetURL(rc.Config.WebURL, items[0].Data.AssetID, items[0].Name), c.token()
+		target, token = c.fileLink(ctx, items[0].Data.AssetID, items[0].Name)
 	case mediaAsset:
-		target, token = roam.AssetURL(rc.Config.WebURL, ref.ID, ref.Name), c.token()
+		target, token = c.fileLink(ctx, ref.ID, ref.Name)
 	case mediaAvatar:
 		target = ref.URL
 		if rc.sameHost(target) {
@@ -212,6 +212,18 @@ func (rc *RoamConnector) Download(ctx context.Context, mediaID networkid.MediaID
 	return &mediaproxy.GetMediaResponseData{
 		Reader: resp.Body, ContentType: resp.Header.Get("Content-Type"), ContentLength: max(resp.ContentLength, 0),
 	}, nil
+}
+
+// fileLink is where an asset's file downloads from, and the token that goes
+// with it. Roam's app asks for a signed link first (crpc_asset_GetFileUrl),
+// which carries its own permission, so the account's token never goes with
+// it; the asset's path on Roam's web host refuses a chat file's download.
+// When the signed link can't be had, that path with the token is tried.
+func (c *RoamClient) fileLink(ctx context.Context, assetID, name string) (string, string) {
+	if signed, err := c.api().GetFileURL(ctx, assetID); err == nil {
+		return signed, ""
+	}
+	return roam.AssetURL(c.Main.Config.WebURL, assetID, name), c.token()
 }
 
 // sameHost reports whether a link is on Roam's own web host, the only one
