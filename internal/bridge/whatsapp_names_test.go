@@ -31,3 +31,34 @@ func TestWhatsAppNamesByContact(t *testing.T) {
 		}
 	}
 }
+
+// Only a number with a saved name is renamed, and its hidden ID with it.
+func TestWhatsAppSavedNames(t *testing.T) {
+	conn, err := WhatsApp{}.Connector()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := conn.(*connector.WhatsAppConnector).Config
+	saved := types.NewJID("4917600000000", types.DefaultUserServer)
+	lid := types.NewJID("68100000000000", types.HiddenUserServer)
+	unsaved := types.NewJID("14150000000", types.DefaultUserServer)
+	got := savedNames(map[types.JID]types.ContactInfo{
+		saved:   {FullName: "Daniel Example", PushName: "D"},
+		unsaved: {PushName: "Sam"},
+		lid:     {PushName: "D"},
+	}, func(pn types.JID) types.JID {
+		if pn == saved {
+			return lid
+		}
+		return types.EmptyJID
+	}, config.FormatDisplayname)
+	want := map[types.JID]string{saved: "Daniel Example", lid: "Daniel Example"}
+	if len(got) != len(want) {
+		t.Fatalf("savedNames = %v, want %v", got, want)
+	}
+	for jid, name := range want {
+		if got[jid] != name {
+			t.Errorf("savedNames[%s] = %q, want %q", jid, got[jid], name)
+		}
+	}
+}

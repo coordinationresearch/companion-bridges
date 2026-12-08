@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -255,6 +256,17 @@ func (WhatsApp) Watch(login *bridgev2.UserLogin, percent func(int)) {
 	if client == nil || client.Client == nil {
 		return
 	}
+	// Each connect renames the people the phone saved a name for, in the
+	// background, so ones named before whatsAppTemplate take the saved name.
+	var renaming atomic.Bool
+	client.Client.AddEventHandler(func(evt any) {
+		if _, ok := evt.(*events.Connected); ok && renaming.CompareAndSwap(false, true) {
+			go func() {
+				defer renaming.Store(false)
+				renameSaved(login.Bridge.BackgroundCtx, login, client)
+			}()
+		}
+	})
 	// The phone sends history in pieces, and each piece's notice says how
 	// far along it is.
 	client.Client.AddEventHandler(func(evt any) {
@@ -286,4 +298,57 @@ const exampleWhatsAppTemplate = `'{{or .BusinessName .PushName .Phone .RedactedP
 // which TestWhatsAppNamesByContact catches on a connector update.
 func whatsAppConfig() string {
 	return strings.Replace(connector.ExampleConfig, exampleWhatsAppTemplate, whatsAppTemplate, 1)
+}
+
+// renameSaved gives each person the phone saved a name for that name, on
+// their number's ghost and on their hidden ID's (LID), whose one-to-one Chat
+// then takes it too. The connector sets a ghost's name once and asks again
+// only every 7 days, so a person named "D" before whatsAppTemplate would
+// keep it until then.
+func renameSaved(ctx context.Context, login *bridgev2.UserLogin, client *connector.WhatsAppClient) {
+	conn, ok := login.Bridge.Network.(*connector.WhatsAppConnector)
+	if !ok || client.Client == nil {
+		return
+	}
+	st := client.Client.Store
+	contacts, err := st.Contacts.GetAllContacts(ctx)
+	if err != nil {
+		login.Log.Warn().Err(err).Msg("Couldn't read saved contacts to rename")
+		return
+	}
+	lidOf := func(pn types.JID) types.JID {
+		lid, err := st.LIDs.GetLIDForPN(ctx, pn)
+		if err != nil {
+			return types.EmptyJID
+		}
+		return lid
+	}
+	for jid, name := range savedNames(contacts, lidOf, conn.Config.FormatDisplayname) {
+		ghost, err := login.Bridge.GetExistingGhostByID(ctx, waid.MakeUserID(jid))
+		if err != nil || ghost == nil || ghost.Name == name {
+			continue
+		}
+		ghost.UpdateInfo(ctx, &bridgev2.UserInfo{Name: &name})
+	}
+}
+
+// savedNames is the name each number with a saved name goes by, and its
+// hidden ID (LID) when lidOf knows one. A contact with no saved name is left
+// out, since the connector already names them as whatsAppTemplate does.
+func savedNames(contacts map[types.JID]types.ContactInfo, lidOf func(types.JID) types.JID, format func(types.JID, string, types.ContactInfo) string) map[types.JID]string {
+	out := map[types.JID]string{}
+	for jid, contact := range contacts {
+		if contact.FullName == "" || jid.Server != types.DefaultUserServer {
+			continue
+		}
+		name := format(jid, "+"+jid.User, contact)
+		if name == "" {
+			continue
+		}
+		out[jid] = name
+		if lid := lidOf(jid); !lid.IsEmpty() {
+			out[lid] = name
+		}
+	}
+	return out
 }
