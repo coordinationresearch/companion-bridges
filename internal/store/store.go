@@ -1077,6 +1077,9 @@ func (s *Store) SetContact(id, name string) error {
 	return err
 }
 
+// memberChats lists the Chats a person is a member of, through members_member.
+const memberChats = `SELECT DISTINCT chat FROM members WHERE member = ? ORDER BY chat`
+
 // RenameContact records a person's name and, when it changed, returns the
 // stored Chats the person is a member of, whose answers carry the name: a
 // one-to-one Chat the Network did not name takes it as its own. A name that
@@ -1102,7 +1105,7 @@ func (s *Store) RenameContact(id, name string) ([]string, error) {
 	if before == name {
 		return nil, tx.Commit()
 	}
-	rows, err := tx.Query(`SELECT DISTINCT chat FROM members WHERE member = ? ORDER BY chat`, id)
+	rows, err := tx.Query(memberChats, id)
 	if err != nil {
 		return nil, err
 	}

@@ -197,7 +197,7 @@ func TestRenameFindsChatsByMemberIndex(t *testing.T) {
 	defer s.Close()
 	var plan, detail string
 	var id, parent, unused int
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT DISTINCT chat FROM members WHERE member = ? ORDER BY chat`, "x")
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+memberChats, "x")
 	if err != nil {
 		t.Fatal(err)
 	}

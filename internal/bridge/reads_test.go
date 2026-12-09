@@ -710,6 +710,14 @@ func TestNameChangeTellsThePersonsChats(t *testing.T) {
 	if n := sink.count("chat members"); n != 0 {
 		t.Fatalf("the same name, or a person in no Chat, told %d Chats", n)
 	}
+	// A different name for a person already named tells both Chats again.
+	if err := ghost.SetDisplayName(ctx, "Fixture Renamed"); err != nil {
+		t.Fatal(err)
+	}
+	m.flushMembers()
+	if n := sink.count("chat members"); n != 2 || m.st.ContactName(fixtureOther) != "Fixture Renamed" {
+		t.Fatalf("a rename told %d Chats and kept %q", n, m.st.ContactName(fixtureOther))
+	}
 	if m.st.ContactName(fixtureThird) != "Fixture Third" {
 		t.Fatal("a person in no Chat lost their name")
 	}
