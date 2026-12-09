@@ -1133,10 +1133,17 @@ func (a *api) MuteRoom(ctx context.Context, roomID id.RoomID, until time.Time) e
 
 func (a *api) SetDisplayName(ctx context.Context, name string) error {
 	a.m.calls.hit("SetDisplayName")
-	if a.user != "" {
-		return a.m.st.SetContact(string(a.user), name)
+	if a.user == "" {
+		return nil
 	}
-	return nil
+	// A Chat's answer carries its members' names, and a one-to-one Chat the
+	// Network did not name takes its other member's, so each Chat the person
+	// is in is told, as a member change is, once the changes settle.
+	chats, err := a.m.st.RenameContact(string(a.user), name)
+	for _, chat := range chats {
+		a.m.membersChanged(chat)
+	}
+	return err
 }
 
 func (a *api) SetAvatarURL(ctx context.Context, avatarURL id.ContentURIString) error {

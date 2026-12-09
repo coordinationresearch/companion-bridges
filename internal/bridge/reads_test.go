@@ -670,3 +670,47 @@ func TestOpenGivesOldOneToOneChatsTheirMembers(t *testing.T) {
 		t.Errorf("filling in old members sent events: %v", sink.events)
 	}
 }
+
+// A member's new name is in the answers of the Chats the person is in, and
+// a Chat a reader holds learns it only from an event: the program stores the
+// name with none of its own. Each such Chat is told once, as a member change
+// is; the same name again, or a person in no Chat, tells nothing.
+func TestNameChangeTellsThePersonsChats(t *testing.T) {
+	ctx := context.Background()
+	m, sink := newStandIn(t)
+	m.self = func() networkid.UserID { return fixtureAccount }
+	bot := m.BotIntent()
+	for _, chat := range []networkid.PortalID{fixtureGroup, fixtureChat} {
+		room := m.GenerateDeterministicRoomID(networkid.PortalKey{ID: chat})
+		if _, err := bot.CreateRoom(ctx, &mautrix.ReqCreateRoom{
+			BeeperLocalRoomID:    room,
+			BeeperInitialMembers: []id.UserID{botMXID, m.FormatGhostMXID(fixtureOther), ownerMXID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.flushMembers()
+	sink.reset()
+	ghost := m.GhostIntent(fixtureOther)
+	if err := ghost.SetDisplayName(ctx, "Fixture Person"); err != nil {
+		t.Fatal(err)
+	}
+	m.flushMembers()
+	if n := sink.count("chat members"); n != 2 {
+		t.Fatalf("a new name told %d Chats, want 2", n)
+	}
+	sink.reset()
+	if err := ghost.SetDisplayName(ctx, "Fixture Person"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.GhostIntent(fixtureThird).SetDisplayName(ctx, "Fixture Third"); err != nil {
+		t.Fatal(err)
+	}
+	m.flushMembers()
+	if n := sink.count("chat members"); n != 0 {
+		t.Fatalf("the same name, or a person in no Chat, told %d Chats", n)
+	}
+	if m.st.ContactName(fixtureThird) != "Fixture Third" {
+		t.Fatal("a person in no Chat lost their name")
+	}
+}

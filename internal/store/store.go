@@ -1071,6 +1071,51 @@ func (s *Store) SetContact(id, name string) error {
 	return err
 }
 
+// RenameContact records a person's name and, when it changed, returns the
+// stored Chats the person is a member of, whose answers carry the name: a
+// one-to-one Chat the Network did not name takes it as its own. A name that
+// is the same as before returns none.
+func (s *Store) RenameContact(id, name string) ([]string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var before string
+	switch err := tx.QueryRow(`SELECT name FROM contacts WHERE id = ?`, id).Scan(&before); {
+	case err == sql.ErrNoRows:
+	case err != nil:
+		return nil, err
+	case before == name:
+		return nil, nil
+	}
+	if _, err := tx.Exec(`INSERT INTO contacts (id, name) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name`, id, name); err != nil {
+		return nil, err
+	}
+	// A person first stored with no name changes nothing an answer carries.
+	if before == name {
+		return nil, tx.Commit()
+	}
+	rows, err := tx.Query(`SELECT DISTINCT chat FROM members WHERE member = ? ORDER BY chat`, id)
+	if err != nil {
+		return nil, err
+	}
+	var chats []string
+	for rows.Next() {
+		var chat string
+		if err := rows.Scan(&chat); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		chats = append(chats, chat)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return chats, tx.Commit()
+}
+
 // ContactName returns a person's name, or "".
 func (s *Store) ContactName(id string) string {
 	var name string
