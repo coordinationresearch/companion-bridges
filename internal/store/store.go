@@ -257,6 +257,12 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// RenameContact finds a person's Chats by member. The index is made here
+	// and not in a migration step for the same reason as above.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS members_member ON members (member, chat)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	// created_chats holds the Chats a chats.create on the account gave
 	// (MarkCreated). It is made here and not in a migration step for the same
 	// reason: an earlier head opens the folder and never reads the table.
@@ -1069,6 +1075,58 @@ func (s *Store) ChatsWithoutMembers(kind string) ([]Chat, error) {
 func (s *Store) SetContact(id, name string) error {
 	_, err := s.db.Exec(`INSERT INTO contacts (id, name) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name`, id, name)
 	return err
+}
+
+// memberChats lists the Chats a person is a member of, through members_member.
+const memberChats = `SELECT DISTINCT chat FROM members WHERE member = ? ORDER BY chat`
+
+// RenameContact records a person's name and, when it changed, returns the
+// stored Chats the person is a member of, whose answers carry the name: a
+// one-to-one Chat the Network did not name takes it as its own. A name that
+// is the same as before returns none.
+func (s *Store) RenameContact(id, name string) ([]string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var before string
+	switch err := tx.QueryRow(`SELECT name FROM contacts WHERE id = ?`, id).Scan(&before); {
+	case err == sql.ErrNoRows:
+	case err != nil:
+		return nil, err
+	case before == name:
+		return nil, nil
+	}
+	if _, err := tx.Exec(`INSERT INTO contacts (id, name) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name`, id, name); err != nil {
+		return nil, err
+	}
+	// A person first stored with no name changes nothing an answer carries.
+	if before == name {
+		return nil, tx.Commit()
+	}
+	rows, err := tx.Query(memberChats, id)
+	if err != nil {
+		return nil, err
+	}
+	var chats []string
+	for rows.Next() {
+		var chat string
+		if err := rows.Scan(&chat); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		chats = append(chats, chat)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Chats are told only of a name that is stored.
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return chats, nil
 }
 
 // ContactName returns a person's name, or "".

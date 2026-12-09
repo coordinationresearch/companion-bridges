@@ -3,6 +3,7 @@ package store
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -183,5 +184,31 @@ func TestTheAccountIsOneMember(t *testing.T) {
 	}
 	if got, _ := s.Members(membersGroup); !sameMembers(got, []Member{{ID: "15555550123", Self: true}}) {
 		t.Errorf("members after the account came under another ID: %+v", got)
+	}
+}
+
+// A person's Chats are found through an index on members, not by reading
+// every membership of the account, which holds the store's one connection.
+func TestRenameFindsChatsByMemberIndex(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var plan, detail string
+	var id, parent, unused int
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+memberChats, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + "\n"
+	}
+	if !strings.Contains(plan, "members_member") || strings.Contains(plan, "SCAN members") {
+		t.Fatalf("the lookup's plan reads every membership:\n%s", plan)
 	}
 }
