@@ -1020,6 +1020,11 @@ type messageOut struct {
 	store.Message
 	SenderName   string  `json:"sender_name,omitempty"`
 	SenderHandle *Handle `json:"sender_handle,omitempty"`
+	// SenderAvatar names the sender's picture for file.get with the Chat and
+	// the sender as member, as a member's avatar does. A sender need not be
+	// in the Chat's member list: Slack's connector stores at most 5 members
+	// of a channel, and a bot can post without being one.
+	SenderAvatar string `json:"sender_avatar,omitempty"`
 	// Reactions takes the place of the stored list, with each sender's Handle.
 	Reactions []reactionOut `json:"reactions,omitempty"`
 }
@@ -1125,6 +1130,9 @@ func (sl *slot) chatName(c store.Chat) (name, source string) {
 
 func (sl *slot) messageOut(m store.Message) messageOut {
 	out := messageOut{Chat: chatID(sl.network, sl.accountName(), m.Chat), Message: m, SenderName: sl.st.ContactName(m.Sender), SenderHandle: sl.handle(m.Sender)}
+	if uri := sl.memberAvatar(context.Background(), m.Sender); uri != "" {
+		out.SenderAvatar = avatarName(uri)
+	}
 	for _, r := range m.Reactions {
 		out.Reactions = append(out.Reactions, reactionOut{Reaction: r, SenderName: sl.st.ContactName(r.Sender), Handle: sl.handle(r.Sender)})
 	}
@@ -2530,8 +2538,9 @@ func (s *Service) edit(ctx context.Context, params json.RawMessage) (any, error)
 		}
 		// A delete that removed the message while the edit was at the
 		// Network wins: the removed row keeps its dropped text, and sends no
-		// message.changed after its message.gone.
-		changed, err := sl.st.EditLiveMessageByID(chat, target.ID, target.Part, p.Text, time.Now().UnixMilli())
+		// message.changed after its message.gone. The new text is plain, so
+		// the old formatted text goes.
+		changed, err := sl.st.EditLiveMessageByID(chat, target.ID, target.Part, p.Text, "", time.Now().UnixMilli())
 		if err != nil {
 			// The Network has the edit, so the answer is still done.
 			s.logf("an edit was not stored")
@@ -2729,6 +2738,13 @@ func (s *Service) memberAvatarGet(ctx context.Context, sl *slot, chat, member, n
 	in := false
 	for _, m := range members {
 		in = in || m.ID == member
+	}
+	// A sender of a stored message counts too, so messages' sender_avatar
+	// fetches.
+	if !in {
+		if in, err = sl.st.IsSender(chat, member); err != nil {
+			return nil, err
+		}
 	}
 	if !in {
 		return nil, protocol.Err(protocol.CodeNoFile)

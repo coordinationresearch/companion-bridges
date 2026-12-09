@@ -100,6 +100,9 @@ type matrix struct {
 	// (Slack): a reply that was not also sent to the Chat is kept out of
 	// the Chat's unread, as on the Network.
 	threads bool
+	// emoji is set on a Network whose messages can hold :shortcodes: for
+	// emoji (ShortcodeNetwork).
+	emoji func(shortcode string) string
 	// made holds when CreateRoom made each portal's room, by portal key,
 	// until a write check sees bridgev2 record the room's ID (madeRoom).
 	made sync.Map
@@ -548,7 +551,8 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			if parsed.NewContent != nil {
 				edited = parsed.NewContent
 			}
-			kind, text, file := convert(evtType, edited)
+			kind, text, html, file := convert(evtType, edited)
+			text, html = m.withEmoji(text, html)
 			if poll {
 				kind = KindPoll
 			}
@@ -566,7 +570,7 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			if target != nil {
 				// A removed message stays removed: an edit the Network reports
 				// after it changes nothing and says nothing.
-				changed, err := m.st.EditLiveMessageByID(target.Chat, target.ID, target.Part, text, ts.UnixMilli())
+				changed, err := m.st.EditLiveMessageByID(target.Chat, target.ID, target.Part, text, html, ts.UnixMilli())
 				if err != nil {
 					return err
 				}
@@ -598,6 +602,7 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			// that ID and not under this edit event's own.
 			m.calls.hit("edit stored as a message")
 			msg := in.message(meta, replaces, ts, kind, text, file)
+			msg.HTML = html
 			msg.EditedTS = ts.UnixMilli()
 			msg.MentionsMe = in.mentionsMe(edited, msg.FromMe)
 			msg.ThreadOnly = in.threadOnly(meta, edited)
@@ -608,13 +613,15 @@ func (in *ingest) event(evtType event.Type, content *event.Content, extra *bridg
 			m.calls.hit("message dropped: no message ID from the connector")
 			return nil
 		}
-		kind, text, file := convert(evtType, parsed)
+		kind, text, html, file := convert(evtType, parsed)
+		text, html = m.withEmoji(text, html)
 		if poll {
 			// The connector renders a poll's start as text: the question,
 			// the options and a line that says to vote on the phone.
 			kind = KindPoll
 		}
 		msg := in.message(meta, ref, ts, kind, text, file)
+		msg.HTML = html
 		msg.MentionsMe = in.mentionsMe(parsed, msg.FromMe)
 		msg.ThreadOnly = in.threadOnly(meta, parsed)
 		if batch != nil {
@@ -778,8 +785,11 @@ func (in *ingest) insert(msg store.Message, ts time.Time) error {
 	return nil
 }
 
-// convert reads what Companion needs out of a Matrix message body.
-func convert(evtType event.Type, c *event.MessageEventContent) (kind, text string, file *store.File) {
+// convert reads what Companion needs out of a Matrix message body. html is
+// the connector's formatted form of text, when it gave one: of the body, or
+// of a file's caption. A location's text adds its coordinates, which its
+// formatted form lacks, so a location has none.
+func convert(evtType event.Type, c *event.MessageEventContent) (kind, text, html string, file *store.File) {
 	switch c.MsgType {
 	case event.MsgImage:
 		kind = "image"
@@ -808,19 +818,32 @@ func convert(evtType event.Type, c *event.MessageEventContent) (kind, text strin
 	if c.File != nil && c.File.URL != "" {
 		uri = string(c.File.URL)
 	}
+	formatted := ""
+	if c.Format == event.FormatHTML {
+		formatted = c.FormattedBody
+	}
 	if uri == "" {
 		text = c.Body
-		if kind == "location" && c.GeoURI != "" {
-			text = strings.TrimSpace(c.Body + "\n" + c.GeoURI)
+		if kind == "location" {
+			if c.GeoURI != "" {
+				text = strings.TrimSpace(c.Body + "\n" + c.GeoURI)
+			}
+			return kind, text, "", nil
 		}
-		return kind, text, nil
+		return kind, text, formatted, nil
 	}
 	file = &store.File{URI: uri, Name: c.GetFileName()}
 	if c.Info != nil {
 		file.Mime, file.Size = c.Info.MimeType, int64(c.Info.Size)
 		file.Width, file.Height, file.Duration = c.Info.Width, c.Info.Height, c.Info.Duration
 	}
-	return kind, c.GetCaption(), file
+	// GetCaption gives the body as the caption only when a file name
+	// stands apart from it, and the formatted body then formats it.
+	caption := c.GetCaption()
+	if caption == "" {
+		formatted = ""
+	}
+	return kind, caption, formatted, file
 }
 
 // ---------- the MatrixAPI stand-in ----------

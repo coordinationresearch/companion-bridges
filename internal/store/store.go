@@ -195,15 +195,19 @@ type Member struct {
 // Message is one message part. Ref is the bridge's handle for it, which
 // later edits, removals and reactions name.
 type Message struct {
-	Chat      string     `json:"-"`
-	ID        string     `json:"id"`
-	Part      string     `json:"part,omitempty"`
-	Ref       string     `json:"-"`
-	Sender    string     `json:"sender"`
-	FromMe    bool       `json:"from_me"`
-	TS        int64      `json:"ts"`
-	Kind      string     `json:"kind"`
-	Text      string     `json:"text"`
+	Chat   string `json:"-"`
+	ID     string `json:"id"`
+	Part   string `json:"part,omitempty"`
+	Ref    string `json:"-"`
+	Sender string `json:"sender"`
+	FromMe bool   `json:"from_me"`
+	TS     int64  `json:"ts"`
+	Kind   string `json:"kind"`
+	Text   string `json:"text"`
+	// HTML is the message's formatted text as the Network's connector
+	// rendered it, beside Text, which stays the plain form. It is empty when
+	// the connector gave no formatting, and for a removed message.
+	HTML      string     `json:"html,omitempty"`
 	ReplyTo   string     `json:"reply_to,omitempty"`
 	File      *File      `json:"file,omitempty"`
 	EditedTS  int64      `json:"edited_ts,omitempty"`
@@ -271,7 +275,32 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// messages.html holds a message's formatted text (Message.HTML). It is
+	// added here and not in a migration step for the same reason: an earlier
+	// head names every column it writes, so it opens the file and leaves the
+	// column at its default. That head's removals leave the column as it
+	// was, so a removed part's is dropped here.
+	if err := addHTMLColumn(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db}, nil
+}
+
+// addHTMLColumn adds messages.html when the file lacks it, and drops the
+// formatted text of every removed part.
+func addHTMLColumn(db *sql.DB) error {
+	var has bool
+	if err := db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_table_info('messages') WHERE name = 'html')`).Scan(&has); err != nil {
+		return err
+	}
+	if !has {
+		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN html TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := db.Exec(`UPDATE messages SET html = '' WHERE gone = 1 AND html != ''`)
+	return err
 }
 
 // Close closes the database.
@@ -463,9 +492,9 @@ func (s *Store) InsertMessages(msgs []Message, countUnread bool) (int, error) {
 	defer tx.Rollback()
 	added := 0
 	for _, m := range msgs {
-		res, err := tx.Exec(`INSERT INTO messages (chat, id, part, ref, sender, from_me, ts, kind, text, reply_to, file, edited_ts)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
-			m.Chat, m.ID, m.Part, m.Ref, m.Sender, b2i(m.FromMe), m.TS, m.Kind, m.Text, m.ReplyTo, encodeFile(m.File), m.EditedTS)
+		res, err := tx.Exec(`INSERT INTO messages (chat, id, part, ref, sender, from_me, ts, kind, text, reply_to, file, edited_ts, html)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+			m.Chat, m.ID, m.Part, m.Ref, m.Sender, b2i(m.FromMe), m.TS, m.Kind, m.Text, m.ReplyTo, encodeFile(m.File), m.EditedTS, m.HTML)
 		if err != nil {
 			return 0, err
 		}
@@ -501,7 +530,7 @@ func (s *Store) InsertMessages(msgs []Message, countUnread bool) (int, error) {
 	return added, tx.Commit()
 }
 
-const msgCols = `chat, id, part, ref, sender, from_me, ts, kind, text, reply_to, file, edited_ts, gone`
+const msgCols = `chat, id, part, ref, sender, from_me, ts, kind, text, reply_to, file, edited_ts, gone, html`
 
 // msgRead is what a read of a message part selects: its columns, and
 // whether the message mentions the account.
@@ -511,7 +540,7 @@ func scanMessage(row interface{ Scan(...any) error }) (*Message, error) {
 	var m Message
 	var fromMe, gone int
 	var file string
-	err := row.Scan(&m.Chat, &m.ID, &m.Part, &m.Ref, &m.Sender, &fromMe, &m.TS, &m.Kind, &m.Text, &m.ReplyTo, &file, &m.EditedTS, &gone, &m.MentionsMe)
+	err := row.Scan(&m.Chat, &m.ID, &m.Part, &m.Ref, &m.Sender, &fromMe, &m.TS, &m.Kind, &m.Text, &m.ReplyTo, &file, &m.EditedTS, &gone, &m.HTML, &m.MentionsMe)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -714,16 +743,18 @@ func (s *Store) SetMentionsMe(chat, id string, mentions bool) error {
 	return err
 }
 
-// EditMessageByID replaces the text of one message part.
+// EditMessageByID replaces the text of one message part, which then has no
+// formatted text.
 func (s *Store) EditMessageByID(chat, id, part, text string, ts int64) error {
-	_, err := s.db.Exec(`UPDATE messages SET text = ?, edited_ts = ? WHERE chat = ? AND id = ? AND part = ?`, text, ts, chat, id, part)
+	_, err := s.db.Exec(`UPDATE messages SET text = ?, html = '', edited_ts = ? WHERE chat = ? AND id = ? AND part = ?`, text, ts, chat, id, part)
 	return err
 }
 
-// EditLiveMessageByID is EditMessageByID for a part that is not removed: a
-// removed part keeps its dropped text. It reports whether a part changed.
-func (s *Store) EditLiveMessageByID(chat, id, part, text string, ts int64) (bool, error) {
-	res, err := s.db.Exec(`UPDATE messages SET text = ?, edited_ts = ? WHERE chat = ? AND id = ? AND part = ? AND gone = 0`, text, ts, chat, id, part)
+// EditLiveMessageByID replaces the text and the formatted text (html, empty
+// when the edit has none) of a part that is not removed: a removed part
+// keeps its dropped text. It reports whether a part changed.
+func (s *Store) EditLiveMessageByID(chat, id, part, text, html string, ts int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE messages SET text = ?, html = ?, edited_ts = ? WHERE chat = ? AND id = ? AND part = ? AND gone = 0`, text, html, ts, chat, id, part)
 	if err != nil {
 		return false, err
 	}
@@ -733,7 +764,8 @@ func (s *Store) EditLiveMessageByID(chat, id, part, text string, ts int64) (bool
 
 // RestorePart puts back a removed part of a message whose other parts are
 // still there, as an edit that adds again a part an earlier edit took away
-// does: the part takes m's handle, kind, text and file, and the edit's time.
+// does: the part takes m's handle, kind, text, formatted text and file, and
+// the edit's time.
 // A part of a message removed whole stays removed. It reports whether a
 // part came back.
 func (s *Store) RestorePart(m Message, editedTS int64) (bool, error) {
@@ -742,10 +774,10 @@ func (s *Store) RestorePart(m Message, editedTS int64) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE messages SET ref = ?, kind = ?, text = ?, file = ?, edited_ts = ?, gone = 0
+	res, err := tx.Exec(`UPDATE messages SET ref = ?, kind = ?, text = ?, html = ?, file = ?, edited_ts = ?, gone = 0
 		WHERE chat = ? AND id = ? AND part = ? AND gone = 1
 		AND EXISTS (SELECT 1 FROM messages o WHERE o.chat = ? AND o.id = ? AND o.part <> ? AND o.gone = 0)`,
-		m.Ref, m.Kind, m.Text, encodeFile(m.File), editedTS, m.Chat, m.ID, m.Part, m.Chat, m.ID, m.Part)
+		m.Ref, m.Kind, m.Text, m.HTML, encodeFile(m.File), editedTS, m.Chat, m.ID, m.Part, m.Chat, m.ID, m.Part)
 	if err != nil {
 		return false, err
 	}
@@ -761,9 +793,9 @@ func (s *Store) RestorePart(m Message, editedTS int64) (bool, error) {
 }
 
 // MarkGone marks the message with a bridge handle as removed and drops its
-// text and file.
+// text, formatted text and file.
 func (s *Store) MarkGone(ref string) error {
-	_, err := s.db.Exec(`UPDATE messages SET gone = 1, text = '', file = '' WHERE ref = ?`, ref)
+	_, err := s.db.Exec(`UPDATE messages SET gone = 1, text = '', html = '', file = '' WHERE ref = ?`, ref)
 	return err
 }
 
@@ -771,7 +803,7 @@ func (s *Store) MarkGone(ref string) error {
 // text and files, as MarkGone does for one part, and returns the parts it
 // marked, in order: those that were not removed already.
 func (s *Store) MarkGoneByID(chat, id string) ([]string, error) {
-	rows, err := s.db.Query(`UPDATE messages SET gone = 1, text = '', file = '' WHERE chat = ? AND id = ? AND gone = 0 RETURNING part`, chat, id)
+	rows, err := s.db.Query(`UPDATE messages SET gone = 1, text = '', html = '', file = '' WHERE chat = ? AND id = ? AND gone = 0 RETURNING part`, chat, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1053,4 +1085,12 @@ func (s *Store) Counts() (chats, messages int, err error) {
 	}
 	err = s.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&messages)
 	return
+}
+
+// IsSender reports whether user sent a message stored in the Chat, removed
+// or not.
+func (s *Store) IsSender(chat, user string) (bool, error) {
+	var ok bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE chat = ? AND sender = ?)`, chat, user).Scan(&ok)
+	return ok, err
 }

@@ -183,6 +183,17 @@ type ReplyQuoter interface {
 	QuotesReplies() bool
 }
 
+// ShortcodeNetwork is an Adapter whose messages can hold emoji as
+// :shortcodes: that the Network's own app shows as the emoji, and that its
+// connector leaves as they are in some places (Slack, in a message's
+// header). The stand-in puts the emoji in their place before it stores a
+// message.
+type ShortcodeNetwork interface {
+	// Emoji is the Unicode emoji for a shortcode named without its colons,
+	// or "" when it names none, such as a workspace's own emoji.
+	Emoji(shortcode string) string
+}
+
 // BackfillTuner is an Adapter that changes the history settings every
 // account folder runs with, for its Network alone.
 type BackfillTuner interface {
@@ -335,6 +346,9 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 		s.mx.quotes = q.QuotesReplies()
 	}
 	s.mx.threads = s.mx.channels
+	if sc, ok := n.Adapter.(ShortcodeNetwork); ok {
+		s.mx.emoji = sc.Emoji
+	}
 	s.mx.percent.Store(-1)
 	s.mx.isOwn = s.isOwnUser
 	s.mx.self = s.selfUser
