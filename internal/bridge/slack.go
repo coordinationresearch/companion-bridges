@@ -154,6 +154,11 @@ func (Slack) SameReaction(emoji string, r *database.Reaction) bool {
 	return code != "" && string(r.EmojiID) == code
 }
 
+// Emoji implements ShortcodeNetwork with Slack's own list of shortcodes.
+// The connector turns them into emoji in most of a message, but leaves them
+// in a header block, which bots post.
+func (Slack) Emoji(shortcode string) string { return slackemoji.GetUnicode(shortcode) }
+
 // ConfirmChat implements ChatConfirmer through the connector's own chat
 // info, which asks Slack (conversations.info) with this sign-in's token.
 //

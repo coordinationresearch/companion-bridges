@@ -597,7 +597,8 @@ These fields are all optional additions to protocol 2.
   when the Network gave the member a picture. `avatar` is opaque and changes
   when the picture does; `file.get` with `chat`, `member` (the member's `id`)
   and `avatar` fetches it as a Chat's avatar is fetched, and answers `no_file`
-  for a replaced picture or a user who isn't a member. The account is
+  for a replaced picture or a user who is neither a member nor the sender of
+  a stored message in the Chat. The account is
   one member, whichever of its IDs the Network used. A member change sends
   `chat.changed` with the reason `members`. Changes that arrive within 300 ms
   of each other in one Chat make one event.
@@ -646,6 +647,28 @@ digits is a phone number. A hidden ID (LID) and a bot are always `network_id`,
 so a hidden ID never shows as a number. A message with no sender has no Handle.
 
 ### Messages
+
+These fields are optional additions to protocol 3, on `messages.page`,
+`messages.get`, `message.new` and `message.changed`.
+
+- `html` is the message's formatted text as the Network's connector rendered
+  it, beside `text`, which stays the plain form. It is there when the
+  connector gave formatting: headings, bold, links, lists and tables, as
+  Beeper's own API gives it. A file's caption has one when its caption is
+  formatted. A location, a file with no caption, a removed message and a
+  message with no formatting have none. An edit sets it again from the
+  edit's content, and an `edit` sent through the program clears it, since
+  its text is plain.
+- `sender_avatar` names the sender's picture, as a member's `avatar` does,
+  and `file.get` with `chat`, `member` (the sender's ID) and `avatar`
+  fetches it. A sender need not be among the Chat's `members`: Slack's
+  connector stores only the first 5 members of a channel, and a bot posts
+  in a channel without being one of them.
+
+On Slack an emoji shortcode such as `:bell:` in `text` and `html` is the emoji
+itself, as Slack's app shows it, header blocks included, which the connector
+leaves as shortcodes. A workspace's own emoji stays a shortcode. Shortcodes in
+code and in HTML attributes stay as they are.
 
 A reaction belongs to one part of a split message. When the Network names the
 part, the reaction shows on that part only. When it names none, or names a part

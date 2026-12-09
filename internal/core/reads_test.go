@@ -370,3 +370,53 @@ func TestMemberAvatar(t *testing.T) {
 		t.Errorf("file.get of a replaced picture: %q", code)
 	}
 }
+
+// A message names its sender's picture, and its formatted text, beside the
+// plain text. A sender outside the Chat's member list, such as a bot that
+// posts in a Slack channel whose stored members are the connector's first
+// five, still gets a face: file.get fetches it as a member's. A user who
+// neither is a member nor sent a stored message gets nothing.
+func TestSenderAvatarAndHTML(t *testing.T) {
+	h, st := readsHarness(t)
+	const bot = "invented-bot"
+	must(t, st.EnsureChat(fakeGroup, "", "group"))
+	_, err := st.SetMembers(fakeGroup, []store.Member{{ID: fakeOther}, {ID: fakeAccount, Self: true}})
+	must(t, err)
+	_, err = st.InsertMessages([]store.Message{
+		{Chat: fakeGroup, ID: "m1", Sender: bot, TS: 1000, Kind: "text", Text: "# Invented heading", HTML: "<h1>Invented heading</h1>"},
+		{Chat: fakeGroup, ID: "m2", Sender: fakeOther, TS: 2000, Kind: "text", Text: "plain"},
+	}, false)
+	must(t, err)
+	h.fake.mu.Lock()
+	h.fake.pictures = map[string]string{bot: "fixture:bot-1", fakeThird: "fixture:third-1"}
+	h.fake.mu.Unlock()
+
+	page := h.ok("messages.page", map[string]any{"chat": groupID})["messages"].([]any)
+	byID := map[string]map[string]any{}
+	for _, m := range page {
+		m := m.(map[string]any)
+		byID[m["id"].(string)] = m
+	}
+	fromBot, plain := byID["m1"], byID["m2"]
+	if fromBot["html"] != "<h1>Invented heading</h1>" || fromBot["text"] != "# Invented heading" {
+		t.Errorf("the formatted message: %v", fromBot)
+	}
+	if _, ok := plain["html"]; ok {
+		t.Errorf("a plain message carries html: %v", plain)
+	}
+	name, _ := fromBot["sender_avatar"].(string)
+	if name != avatarName("fixture:bot-1") {
+		t.Fatalf("the bot's sender_avatar: %v", fromBot)
+	}
+	if _, ok := plain["sender_avatar"]; ok {
+		t.Errorf("a sender with no picture has a sender_avatar: %v", plain)
+	}
+	f := h.ok("file.get", map[string]any{"chat": groupID, "member": bot, "avatar": name})
+	if f["mime"] != "image/png" {
+		t.Errorf("file.get of a sender's avatar: %v", f)
+	}
+	third := avatarName("fixture:third-1")
+	if _, code := h.call("file.get", map[string]any{"chat": groupID, "member": fakeThird, "avatar": third}); code != protocol.CodeNoFile {
+		t.Errorf("file.get of someone who neither is in the Chat nor wrote in it: %q", code)
+	}
+}
