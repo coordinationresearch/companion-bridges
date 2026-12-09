@@ -257,6 +257,12 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// RenameContact finds a person's Chats by member. The index is made here
+	// and not in a migration step for the same reason as above.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS members_member ON members (member, chat)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	// created_chats holds the Chats a chats.create on the account gave
 	// (MarkCreated). It is made here and not in a migration step for the same
 	// reason: an earlier head opens the folder and never reads the table.
@@ -1113,7 +1119,11 @@ func (s *Store) RenameContact(id, name string) ([]string, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return chats, tx.Commit()
+	// Chats are told only of a name that is stored.
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return chats, nil
 }
 
 // ContactName returns a person's name, or "".
