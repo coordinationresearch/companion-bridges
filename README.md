@@ -1014,8 +1014,8 @@ which it deletes for the account alone.
   account answers `not_signed_in`, a Chat that can't be left `unsupported`,
   and a missing key `key_required`. None of these uses the key.
 - A Chat can't be left when its Network leaves nothing (`hello`'s `leave`),
-  when it is one-to-one on any Network but X, a message request, one the store does not hold, or
-  one the account already left, or when the Network's own rule refuses it:
+  when it is one-to-one on any Network but X, a message request, one the
+  store does not hold, or one the account already left, or when the Network's own rule refuses it:
   Slack leaves channels and no group DM.
 - `done` says the Network took the leave. The Chat is marked left,
   `chat.changed` with the reason `gone` goes out once, the account leaves
@@ -1024,20 +1024,24 @@ which it deletes for the account alone.
   `messages.page`, `messages.get` and `file.get` still answer for it, with
   `left: true`. A left Chat takes no other write (`not_own_chat`), and a
   change the Network reports for it sends no `chat.changed`.
-- `not_done` says the Network surely refused, and the Chat is as it was.
+- `not_done` says the Network surely refused, and the Chat is as it was. A
+  refused retry of an `unsure` leave keeps that leave's mark.
 - `unsure` says the answer was lost. The Chat stays listed and can be left
   again under a new key, which changes nothing more if the first one took.
   It is marked leaving from before the Network is asked, so when the Network
-  then reports the Chat deleted, as X does after a leave, its history stays
-  and it is marked left and goes once.
+  then reports the Chat deleted, as X does after a leave, or the account out
+  of it, its history stays, the account leaves its `members`, and it is
+  marked left and goes once.
 - When the Network puts the account back, by sending it as a member again,
   sending the Chat again after deleting it, or sending a new message in it
-  (someone writing again in a one-to-one Chat X deleted), the mark clears and the Chat
-  comes back with `chat.changed` and the reason `created`. A sign-in again
+  (someone writing again in a one-to-one Chat X deleted), the mark clears
+  and the Chat comes back with `chat.changed` and the reason `created`. A sign-in again
   keeps a kept Chat left unless the new sign-in brought it again.
 
 Each Network leaves through its connector, called in the Chat's turn of
-bridgev2's queue, through the sign-in bridgev2 counts in the Chat.
+bridgev2's queue, through the sign-in bridgev2 counts in the Chat. A taken
+leave is stored in the same turn, so a return the Network reports after it
+is not undone.
 bridgev2's own record of the Chat stays, so the Network's report of the
 leave updates it:
 
