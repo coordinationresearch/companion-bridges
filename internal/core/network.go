@@ -548,3 +548,30 @@ type Deleter interface {
 	TakesDeletes() bool
 	Delete(ctx context.Context, chat string, target store.Message) error
 }
+
+// Leaver is a Session that may take the account out of a group or a channel
+// at the Network (chats.leave). A Session that is not one answers
+// chats.leave with unsupported before the key is used.
+type Leaver interface {
+	// CanLeave reports whether the account may leave chat now: a group or
+	// a channel the Network sent to this sign-in, of a kind its Network
+	// lets the account leave, never a one-to-one Chat or a message request.
+	CanLeave(chat string) bool
+	// Leave takes the account out of chat at the Network. A NotSent error
+	// says the Network surely did not take it; any other error leaves the
+	// outcome unsure.
+	Leave(ctx context.Context, chat string) error
+}
+
+// LeaveScope is a Network that says whether chats.leave can leave any of
+// its Chats. hello carries it per Network as leave, beside writes, so a
+// caller tells a Network that leaves nothing from a Chat it may not leave.
+type LeaveScope interface {
+	Leaves() bool
+}
+
+// LeavesOf is what hello says about n's leave.
+func LeavesOf(n Network) bool {
+	ls, ok := n.(LeaveScope)
+	return ok && ls.Leaves()
+}

@@ -952,6 +952,13 @@ type chatOut struct {
 	// false for a message request, which no write may reach. Absent on a
 	// Network whose writes reach only the own Chat or created Chats.
 	Writable *bool `json:"writable,omitempty"`
+	// CanLeave is true when chats.leave may take the account out of this
+	// Chat now (guardLeave): a group or a channel of a kind its Network
+	// lets the account leave. Absent when false.
+	CanLeave bool `json:"can_leave,omitempty"`
+	// Left is true for a Chat the account left through chats.leave. Its
+	// history stays, chats.get still answers, and chats.list leaves it out.
+	Left bool `json:"left,omitempty"`
 	// NameSource says where name came from, so an empty name is never
 	// mistaken for a name that has not loaded.
 	NameSource  string `json:"name_source"`
@@ -1071,6 +1078,8 @@ func (sl *slot) chatOut(c store.Chat) (chatOut, error) {
 		writable := sl.sess != nil && sl.svc.guardChat(sl, c.ID) == nil
 		out.Writable = &writable
 	}
+	out.Left = sl.st.LeaveState(c.ID) == store.Left
+	out.CanLeave = !out.Left && sl.svc.guardLeave(sl, c.ID) == nil
 	out.MemberCount, _ = sl.st.MemberCount(c.ID)
 	out.MemberNames, _ = sl.st.MemberNames(c.ID, 4)
 	if c.Avatar != "" {
@@ -1152,12 +1161,15 @@ func (sl *slot) State(state, code string) {
 	}
 }
 
-// ChatChanged implements Sink.
+// ChatChanged implements Sink. A Chat the account left sends nothing: a
+// change the Network reports after the leave would list it again. The
+// Network putting the account back clears the mark first (ClearLeave), so
+// that Chat's created goes out.
 func (sl *slot) ChatChanged(chat, reason string) {
 	defer safe.Catch("an event from the Network")
 	sl.sink(func() {
 		c, err := sl.st.GetChat(chat)
-		if err != nil || c == nil {
+		if err != nil || c == nil || sl.st.LeaveState(chat) == store.Left {
 			return
 		}
 		out, err := sl.chatOut(*c)
@@ -1229,7 +1241,7 @@ func decode(params json.RawMessage, into any) error {
 
 // Methods is every method Handle answers, in hello, so Companion can tell what
 // this build can do before it asks.
-var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "file.get", "events.since", "shutdown"}
+var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "chats.leave", "file.get", "events.since", "shutdown"}
 
 // Handle answers one request.
 func (s *Service) Handle(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -1276,6 +1288,8 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 		return s.networkRead(ctx, params)
 	case "chats.create":
 		return s.chatsCreate(ctx, params)
+	case "chats.leave":
+		return s.chatsLeave(ctx, params)
 	case "file.get":
 		return s.fileGet(ctx, params)
 	case "events.since":
@@ -1292,10 +1306,14 @@ func (s *Service) hello() (any, error) {
 		ID     string `json:"id"`
 		Flows  []Flow `json:"flows"`
 		Writes string `json:"writes"`
+		// Leave says whether chats.leave can leave any of the Network's
+		// Chats; each Chat's can_leave says whether it can leave that one.
+		Leave bool `json:"leave"`
 	}
 	var nets []networkOut
 	for _, name := range s.order {
-		nets = append(nets, networkOut{ID: name, Flows: s.networks[name].Flows(), Writes: WritesOf(s.networks[name])})
+		n := s.networks[name]
+		nets = append(nets, networkOut{ID: name, Flows: n.Flows(), Writes: WritesOf(n), Leave: LeavesOf(n)})
 	}
 	latest, err := s.journal.Latest()
 	if err != nil {
@@ -2157,7 +2175,9 @@ func (s *Service) messagesGet(params json.RawMessage) (any, error) {
 // keeps the own Chat rule, with one exception that guardReaction holds. No
 // flag, setting or parameter opens it.
 func (s *Service) guardChat(sl *slot, chat string) error {
-	if chat == "" {
+	if chat == "" || sl.st.LeaveState(chat) == store.Left {
+		// A Chat the account left takes no write: the Network would refuse
+		// it, or deliver it to a group the account is no longer in.
 		return protocol.Err(protocol.CodeNotOwnChat)
 	}
 	if sl.sess.IsOwnChat(chat) {
@@ -2205,7 +2225,7 @@ func (s *Service) guardReaction(ctx context.Context, message string, part *strin
 			return nil
 		}
 		own, ok := sl.sess.(OwnMessages)
-		if !ok || chat == "" {
+		if !ok || chat == "" || sl.st.LeaveState(chat) == store.Left {
 			return protocol.Err(protocol.CodeNotOwnChat)
 		}
 		target, err := sl.part(chat, message, part)
@@ -2214,6 +2234,21 @@ func (s *Service) guardReaction(ctx context.Context, message string, part *strin
 		}
 		return nil
 	}
+}
+
+// guardLeave is chats.leave's gate in place of guardChat: the Network
+// leaves Chats (LeavesOf), the Session is a Leaver, and it says the account
+// may leave chat now. It answers unsupported otherwise, a Chat the store
+// does not hold and one the account already left among them. It asks no
+// write scope and no own-message rule: a leave is no message, and the
+// Session's CanLeave holds the Network's own rule for which Chats it may
+// leave.
+func (s *Service) guardLeave(sl *slot, chat string) error {
+	lv, ok := sl.sess.(Leaver)
+	if !ok || !LeavesOf(s.networks[sl.network]) || chat == "" || sl.st.LeaveState(chat) == store.Left || !lv.CanLeave(chat) {
+		return protocol.Err(protocol.CodeUnsupported)
+	}
+	return nil
 }
 
 // Write statuses, as send and send.status report them.
@@ -2592,6 +2627,72 @@ func (s *Service) delete(ctx context.Context, params json.RawMessage) (any, erro
 		}
 		for _, part := range parts {
 			sl.MessageGone(chat, target.ID, part)
+		}
+		return map[string]any{}, nil
+	})
+}
+
+// chatsLeave takes the account out of a group or a channel at the Network,
+// under a key like every write. The Chat keeps its history: it is marked
+// left, chats.list leaves it out, and chat.changed with the reason gone
+// tells the caller. chats.get, messages.page and file.get still answer for
+// it.
+//
+// A key seen before answers what it did before any other check, since the
+// first leave makes the Chat one that can't be left. Then come the gate
+// (guardLeave, unsupported), the missing key and the signed-out check, none
+// of which uses the key.
+//
+// The Chat is marked leaving before the Network is asked, so a delete the
+// Network reports while the outcome is unknown keeps its history. A sure
+// refusal drops that mark; an unsure answer keeps it.
+func (s *Service) chatsLeave(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct{ Chat, Key string }
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	sl, chat, err := s.slotForChat(p.Chat)
+	if err != nil {
+		return nil, err
+	}
+	if account := sl.accountName(); p.Key != "" && account != "" {
+		w, err := s.writes.Get(sl.network, account, p.Key)
+		if err != nil {
+			return nil, err
+		}
+		if w != nil {
+			if w.Method != "chats.leave" || w.Chat != chat {
+				return nil, protocol.Err(protocol.CodeKeyReused)
+			}
+			return writeStatus(w), nil
+		}
+	}
+	return s.writeGated("chats.leave", p.Chat, p.Key, s.guardLeave, nil, func(sl *slot, chat string) (any, error) {
+		if err := sl.st.MarkLeaving(chat, time.Now().UnixMilli()); err != nil {
+			// Without the mark a delete the Network reports could take the
+			// Chat's history, so nothing goes out.
+			return nil, NotSent(err)
+		}
+		err := sl.sess.(Leaver).Leave(context.WithoutCancel(ctx), chat)
+		switch {
+		case err == nil:
+		case IsNotSent(err):
+			sl.st.ClearLeaving(chat)
+			return nil, err
+		default:
+			return nil, err
+		}
+		moved, err := sl.st.MarkLeft(chat, time.Now().UnixMilli())
+		if err != nil {
+			// The Network took the leave, so the answer is still done.
+			s.logf("a leave was not stored")
+			moved = true
+		}
+		// The account is no longer a member. A member list the Network
+		// sends later that holds it again means it was put back.
+		sl.st.RemoveMember(chat, store.Member{Self: true})
+		if moved {
+			sl.ChatGone(chat)
 		}
 		return map[string]any{}, nil
 	})
