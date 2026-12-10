@@ -14,6 +14,12 @@ import (
 // sign-in brought is never replaced by an older copy, and running them twice
 // adds nothing.
 var joinSteps = []string{
+	// A Chat the account left stays left, unless the new sign-in brought it
+	// again, which means the Network put the account back. This step runs
+	// first, so main.chats holds only what the new sign-in brought.
+	`INSERT INTO main.left_chats (chat, state, ts) SELECT k.chat, k.state, k.ts FROM kept.left_chats k
+		WHERE NOT EXISTS (SELECT 1 FROM main.chats c WHERE c.id = k.chat)
+		ON CONFLICT DO NOTHING`,
 	// A Chat in both keeps the new row and takes from the kept one only what
 	// the new row lacks.
 	`INSERT INTO main.chats (` + chatCols + `) SELECT ` + chatCols + ` FROM kept.chats WHERE true
