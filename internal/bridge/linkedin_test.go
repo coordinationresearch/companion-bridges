@@ -61,6 +61,14 @@ type liConnector struct {
 	// onCaps, when set, runs as bridgev2 asks a portal's room features,
 	// which it does for a send before it looks up the reply's target.
 	onCaps func()
+	// members and chatDeletes are the leaves the program handed over,
+	// whole, and leaveErr, when set, is how the Network answers one.
+	members     []*bridgev2.MatrixMembershipChange
+	chatDeletes []*bridgev2.MatrixDeleteChat
+	leaveErr    error
+	// leaveGate, when set, holds each leave until it closes, and
+	// leaveStarted closes as the first one reaches the connector.
+	leaveGate, leaveStarted chan struct{}
 }
 
 // working marks a send or receipt running until the returned func runs,

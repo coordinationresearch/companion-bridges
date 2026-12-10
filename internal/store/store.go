@@ -281,6 +281,14 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// left_chats holds the Chats the account left, or began to leave, through
+	// chats.leave (MarkLeaving, MarkLeft). It is made here for the same
+	// reason as created_chats: an earlier head opens the folder, never reads
+	// the table, and lists a left Chat again, which is all it loses.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS left_chats (chat TEXT PRIMARY KEY, state TEXT NOT NULL, ts INTEGER NOT NULL)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	// messages.html holds a message's formatted text (Message.HTML). It is
 	// added here and not in a migration step for the same reason: an earlier
 	// head names every column it writes, so it opens the file and leaves the
@@ -381,7 +389,7 @@ func (s *Store) DeleteChat(id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM chats WHERE id = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`, `DELETE FROM created_chats WHERE chat = ?`, `DELETE FROM channels WHERE chat = ?`, `DELETE FROM mentions WHERE chat = ?`, `DELETE FROM thread_replies WHERE chat = ?`} {
+	for _, q := range []string{`DELETE FROM chats WHERE id = ?`, `DELETE FROM members WHERE chat = ?`, `DELETE FROM reactions WHERE chat = ?`, `DELETE FROM messages WHERE chat = ?`, `DELETE FROM created_chats WHERE chat = ?`, `DELETE FROM channels WHERE chat = ?`, `DELETE FROM mentions WHERE chat = ?`, `DELETE FROM thread_replies WHERE chat = ?`, `DELETE FROM left_chats WHERE chat = ?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
@@ -407,6 +415,142 @@ func (s *Store) IsCreated(chat string) bool {
 		return false
 	}
 	return n > 0
+}
+
+// What a Chat's leave mark says (LeaveMark). The mark's whole life runs in
+// the Chat's turn of the Session's queue, under its leave gate: made just
+// before the Network is asked, confirmed, cleared or timed after its
+// answer there, and dropped only by evidence from the Network newer than
+// the mark's time (Return).
+const (
+	// LeaveNone: the account has not left the Chat through chats.leave.
+	LeaveNone = ""
+	// Leaving: a chats.leave reached the Network and its outcome is not
+	// known. The Chat is still listed and takes writes, and a delete the
+	// Network reports keeps its history.
+	Leaving = "leaving"
+	// Left: the Network took the leave, or reported the account out after
+	// one began. The Chat is no longer listed, takes no write, and keeps its
+	// history.
+	Left = "left"
+)
+
+// MarkLeaving records that a chats.leave of chat is about to reach the
+// Network, at ts in milliseconds, and reports whether this call made the
+// mark. A Chat already marked, by an earlier leave whose answer was lost,
+// keeps its mark, and only the leave that made a mark clears it
+// (ClearLeaving).
+func (s *Store) MarkLeaving(chat string, ts int64) (bool, error) {
+	return changed(s.db.Exec(`INSERT INTO left_chats (chat, state, ts) VALUES (?, ?, ?) ON CONFLICT (chat) DO NOTHING`, chat, Leaving, ts))
+}
+
+// TouchLeaving moves a Leaving mark's time to ts, after a leave whose
+// answer was lost: only evidence newer than the last try brings the Chat
+// back (Return).
+func (s *Store) TouchLeaving(chat string, ts int64) error {
+	_, err := s.db.Exec(`UPDATE left_chats SET ts = ? WHERE chat = ? AND state = ?`, ts, chat, Leaving)
+	return err
+}
+
+// ConfirmLeave records that the account is out of chat, at ts in
+// milliseconds, the Network having taken a leave or reported it, and drops
+// the account from the Chat's members, in one transaction. It returns the
+// mark it found; a Chat with no mark is left as it is.
+func (s *Store) ConfirmLeave(chat string, ts int64) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return LeaveNone, err
+	}
+	defer tx.Rollback()
+	var was string
+	if err := tx.QueryRow(`SELECT state FROM left_chats WHERE chat = ?`, chat).Scan(&was); err == sql.ErrNoRows {
+		return LeaveNone, nil
+	} else if err != nil {
+		return LeaveNone, err
+	}
+	if _, err := tx.Exec(`UPDATE left_chats SET state = ?, ts = ? WHERE chat = ? AND state != ?`, Left, ts, chat, Left); err != nil {
+		return LeaveNone, err
+	}
+	if _, err := tx.Exec(`DELETE FROM members WHERE chat = ? AND is_self = 1`, chat); err != nil {
+		return LeaveNone, err
+	}
+	return was, tx.Commit()
+}
+
+// ClearLeaving drops a leave mark that is still Leaving, as when the
+// Network surely refused the leave that made it. A Left mark stays.
+func (s *Store) ClearLeaving(chat string) error {
+	_, err := s.db.Exec(`DELETE FROM left_chats WHERE chat = ? AND state = ?`, chat, Leaving)
+	return err
+}
+
+// Return drops chat's leave mark when ts, the time of evidence from the
+// Network that the account is in the Chat, is newer than the mark, and
+// puts self back among its members, in one transaction. A zero ts is never
+// a return. It returns the mark it dropped, or LeaveNone when it dropped
+// none. self with no ID drops the mark and adds no member.
+func (s *Store) Return(chat string, self Member, ts int64) (string, error) {
+	if ts <= 0 {
+		return LeaveNone, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return LeaveNone, err
+	}
+	defer tx.Rollback()
+	var was string
+	var at int64
+	if err := tx.QueryRow(`SELECT state, ts FROM left_chats WHERE chat = ?`, chat).Scan(&was, &at); err == sql.ErrNoRows {
+		return LeaveNone, nil
+	} else if err != nil {
+		return LeaveNone, err
+	}
+	if ts <= at {
+		return LeaveNone, nil
+	}
+	if _, err := tx.Exec(`DELETE FROM left_chats WHERE chat = ?`, chat); err != nil {
+		return LeaveNone, err
+	}
+	if self.ID != "" {
+		if _, err := tx.Exec(`DELETE FROM members WHERE chat = ? AND is_self = 1 AND member != ?`, chat, self.ID); err != nil {
+			return LeaveNone, err
+		}
+		if _, err := tx.Exec(`INSERT INTO members (chat, member, is_self) SELECT ?1, ?2, 1 WHERE `+chatExists+`
+			ON CONFLICT (chat, member) DO UPDATE SET is_self = 1`, chat, self.ID); err != nil {
+			return LeaveNone, err
+		}
+	}
+	return was, tx.Commit()
+}
+
+// LeaveMark is chat's leave mark, LeaveNone, Leaving or Left, and its time
+// in milliseconds, or the error that kept it from being read.
+func (s *Store) LeaveMark(chat string) (string, int64, error) {
+	var state string
+	var ts int64
+	err := s.db.QueryRow(`SELECT state, ts FROM left_chats WHERE chat = ?`, chat).Scan(&state, &ts)
+	if err == sql.ErrNoRows {
+		return LeaveNone, 0, nil
+	}
+	return state, ts, err
+}
+
+// LeaveState is LeaveMark's state for what only shows a Chat: a failed read
+// answers LeaveNone. A check that refuses a write or keeps history uses
+// MayHaveLeft or LeaveMark instead.
+func (s *Store) LeaveState(chat string) string {
+	state, _, err := s.LeaveMark(chat)
+	if err != nil {
+		return LeaveNone
+	}
+	return state
+}
+
+// MayHaveLeft reports whether chat is marked left, or its mark could not be
+// read: a write's gate refuses either.
+func (s *Store) MayHaveLeft(chat string) bool {
+	state, _, err := s.LeaveMark(chat)
+	return err != nil || state == Left
 }
 
 const chatCols = `id, receiver, name, kind, unread, last_ts, muted_until, tag, avatar, read_id, read_ts`
@@ -435,16 +579,20 @@ type ChatCursor struct {
 	ID string `json:"i"`
 }
 
+// notLeft keeps a Chat the account left (Left) out of a list.
+const notLeft = `NOT EXISTS (SELECT 1 FROM left_chats l WHERE l.chat = chats.id AND l.state = '` + Left + `')`
+
 // ListChats returns Chats, newest first and by ID among Chats with the same
 // last_ts, which is 0 for every Chat with no message yet. after is the last
-// Chat of the page before, or nil to start at the newest.
+// Chat of the page before, or nil to start at the newest. A Chat the account
+// left is not listed.
 func (s *Store) ListChats(after *ChatCursor, limit int) ([]Chat, error) {
 	var rows *sql.Rows
 	var err error
 	if after == nil {
-		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats ORDER BY last_ts DESC, id LIMIT ?`, limit)
+		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats WHERE `+notLeft+` ORDER BY last_ts DESC, id LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats WHERE last_ts < ? OR (last_ts = ? AND id > ?)
+		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats WHERE (last_ts < ? OR (last_ts = ? AND id > ?)) AND `+notLeft+`
 			ORDER BY last_ts DESC, id LIMIT ?`, after.TS, after.TS, after.ID, limit)
 	}
 	if err != nil {

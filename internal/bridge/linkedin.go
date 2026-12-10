@@ -134,3 +134,13 @@ func (LinkedIn) CodeLifetime(int) time.Duration { return 0 }
 
 // Watch does nothing: LinkedIn gives no history progress.
 func (LinkedIn) Watch(*bridgev2.UserLogin, func(int)) {}
+
+// Leavable implements ChatLeaver: a group. The Session has already refused
+// a one-to-one Chat, whose delete on LinkedIn removes the conversation.
+func (LinkedIn) Leavable(portal *bridgev2.Portal) bool { return true }
+
+// Leave implements ChatLeaver through the connector's membership handling,
+// which removes the account from the conversation's participants.
+func (LinkedIn) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) error {
+	return leaveByMembership(ctx, login, portal)
+}

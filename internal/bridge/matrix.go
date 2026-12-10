@@ -199,11 +199,32 @@ func (m *matrix) memberFor(mxid id.UserID) (store.Member, bool) {
 	return store.Member{ID: string(user)}, true
 }
 
-// setMember records that one member joined or left a Chat.
-func (m *matrix) setMember(chat string, mxid id.UserID, in bool) {
+// setMember records that one member joined or left a Chat. ts is when the
+// Network made the change, or zero when it gave no time.
+//
+// The account joining a Chat with a leave mark is a return only when the
+// join is newer than the mark (returnedAt), and then the return puts it
+// back among the members; an older join, or one with no time, such as
+// bridgev2 ensuring the account is in a room after a restart, changes
+// nothing. The account leaving a Chat it was leaving is the Network taking
+// a leave whose answer was lost.
+func (m *matrix) setMember(chat string, mxid id.UserID, in bool, ts time.Time) {
 	who, ok := m.memberFor(mxid)
 	if !ok {
 		return
+	}
+	if in && who.Self {
+		state, _, err := m.st.LeaveMark(chat)
+		if err != nil {
+			m.calls.hit("member change not stored: leave mark unread")
+			return
+		}
+		if state != store.LeaveNone {
+			if !m.returnedAt(chat, millis(ts)) {
+				m.calls.hit("account's join no newer than its leave (no return)")
+			}
+			return
+		}
 	}
 	var changed bool
 	var err error
@@ -216,10 +237,70 @@ func (m *matrix) setMember(chat string, mxid id.UserID, in bool) {
 		m.calls.hit("member change not stored")
 		return
 	}
+	if !in && who.Self && m.st.LeaveState(chat) == store.Leaving {
+		// The leave's answer was lost, and this is the Network taking it, at
+		// the time it gave, so a message sent after it brings the Chat back.
+		at := millis(ts)
+		if at == 0 {
+			at = time.Now().UnixMilli()
+		}
+		m.confirmLeave(chat, at)
+	}
 	if changed {
 		m.calls.hit("member change stored")
 		m.membersChanged(chat)
 	}
+}
+
+// millis is ts in milliseconds, and 0 for no time.
+func millis(ts time.Time) int64 {
+	if ts.IsZero() {
+		return 0
+	}
+	return ts.UnixMilli()
+}
+
+// confirmLeave marks chat left after the Network reported the account out
+// of it, by a member change or a delete, during a leave whose answer was
+// lost. The Chat keeps its history but not the account as a member, and is
+// announced gone once. at is when the account left, in milliseconds.
+func (m *matrix) confirmLeave(chat string, at int64) {
+	was, err := m.st.ConfirmLeave(chat, at)
+	if err != nil {
+		m.calls.hit("leave not stored")
+		return
+	}
+	if was == store.Leaving {
+		m.calls.hit("leave confirmed by the Network")
+		m.sink.ChatGone(chat)
+	}
+}
+
+// returnedAt is the one rule for the account coming back to a Chat with a
+// leave mark: evidence from the Network at ts, in milliseconds, newer than
+// the mark, a join of the account or a message newly stored. The mark goes
+// and the account is back among the members, in one step (store.Return),
+// and a Chat that was no longer listed is announced as created. A zero ts
+// is never a return. It reports whether the Chat came back.
+func (m *matrix) returnedAt(chat string, ts int64) bool {
+	if ts <= 0 {
+		return false
+	}
+	if state, _, err := m.st.LeaveMark(chat); err != nil || state == store.LeaveNone {
+		return false
+	}
+	self, _ := m.memberFor(ownerMXID)
+	was, err := m.st.Return(chat, self, ts)
+	if err != nil || was == store.LeaveNone {
+		return false
+	}
+	m.calls.hit("left Chat returned")
+	if was == store.Left {
+		m.sink.ChatChanged(chat, "created")
+	} else {
+		m.membersChanged(chat)
+	}
+	return true
 }
 
 var _ bridgev2.MatrixConnector = (*matrix)(nil)
@@ -443,11 +524,26 @@ func (m *matrix) BatchSend(ctx context.Context, roomID id.RoomID, req *mautrix.R
 	if err := m.st.EnsureChat(chat, string(key.Receiver), ""); err != nil {
 		return nil, err
 	}
+	// Messages the Network sends in a run, as after a reconnect, bring back
+	// a Chat with a leave mark when one sent after the mark is stored here
+	// (returnedAt). Only messages this run stores count: newest is the latest
+	// of those not stored before.
+	var newest int64
+	if state, _, _ := m.st.LeaveMark(chat); state != store.LeaveNone {
+		for _, msg := range batch {
+			if old, _ := m.st.GetMessage(chat, msg.ID, msg.Part); old == nil {
+				newest = max(newest, msg.TS)
+			}
+		}
+	}
 	added, err := m.st.InsertMessages(batch, unread)
 	if err != nil {
 		return nil, err
 	}
 	m.calls.add("BatchSend messages stored", added)
+	if added > 0 {
+		m.returnedAt(chat, newest)
+	}
 	for i, evt := range req.Events {
 		if !later[i] {
 			continue
@@ -778,6 +874,7 @@ func (in *ingest) insert(msg store.Message, ts time.Time) error {
 		m.calls.hit("message already stored")
 	default:
 		m.calls.hit("message stored")
+		m.returnedAt(in.chat, msg.TS)
 		if !in.quiet {
 			m.sink.MessageNew(msg)
 		}
@@ -927,9 +1024,9 @@ func (a *api) SendState(ctx context.Context, roomID id.RoomID, eventType event.T
 		if member, ok := content.Parsed.(*event.MemberEventContent); ok && stateKey != "" {
 			switch member.Membership {
 			case event.MembershipJoin, event.MembershipInvite:
-				a.m.setMember(string(key.ID), id.UserID(stateKey), true)
+				a.m.setMember(string(key.ID), id.UserID(stateKey), true, ts)
 			case event.MembershipLeave, event.MembershipBan:
-				a.m.setMember(string(key.ID), id.UserID(stateKey), false)
+				a.m.setMember(string(key.ID), id.UserID(stateKey), false, ts)
 			}
 		}
 	}
@@ -978,6 +1075,12 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 	if err := a.m.st.EnsureChat(chat, string(key.Receiver), kind); err != nil {
 		return "", err
 	}
+	// A room made again for a Chat with a leave mark is no return by
+	// itself: bridgev2 gives no time for it, and makes one for an old event
+	// as readily as for a new one. The account stays off the members until
+	// evidence newer than the mark comes (returnedAt).
+	state, _, err := a.m.st.LeaveMark(chat)
+	marked := err != nil || state != store.LeaveNone
 	if name != "" {
 		a.m.st.SetChatName(chat, name)
 	}
@@ -994,7 +1097,7 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 	}
 	var members []store.Member
 	for _, mxid := range initial {
-		if who, ok := a.m.memberFor(mxid); ok {
+		if who, ok := a.m.memberFor(mxid); ok && !(marked && who.Self) {
 			members = append(members, who)
 		}
 	}
@@ -1017,15 +1120,33 @@ func isChannel(roomType string) bool {
 	return roomType == string(database.RoomTypeDefault)
 }
 
+// DeleteRoom deletes the Chat of a room bridgev2 deleted, and everything in
+// it. A Chat the account left through chats.leave, or began to leave, keeps
+// its history: the Network deleting it after a leave (X does) is the leave's
+// echo, even when the leave's own answer was lost. It is marked left and
+// announced gone once.
 func (a *api) DeleteRoom(ctx context.Context, roomID id.RoomID, puppetsOnly bool) error {
 	a.m.calls.hit("DeleteRoom")
 	if key, ok := portalKeyFor(roomID); ok && !puppetsOnly {
-		if c, err := a.m.st.GetChat(string(key.ID)); a.m.channels && err == nil && c == nil {
+		chat := string(key.ID)
+		if c, err := a.m.st.GetChat(chat); a.m.channels && err == nil && c == nil {
 			// A room with no Chat, such as the workspace's space, goes unsaid.
 			return nil
 		}
-		a.m.st.DeleteChat(string(key.ID))
-		a.m.sink.ChatGone(string(key.ID))
+		mark, _, err := a.m.st.LeaveMark(chat)
+		if err != nil {
+			// The mark that keeps a left Chat's history can't be read, so
+			// the history stays.
+			a.m.calls.hit("DeleteRoom with an unread leave mark (history kept)")
+			return nil
+		}
+		if mark != store.LeaveNone {
+			a.m.calls.hit("DeleteRoom of a left Chat (history kept)")
+			a.m.confirmLeave(chat, time.Now().UnixMilli())
+			return nil
+		}
+		a.m.st.DeleteChat(chat)
+		a.m.sink.ChatGone(chat)
 	}
 	return nil
 }
@@ -1163,10 +1284,15 @@ func (a *api) SetProfile(ctx context.Context, data any) error {
 
 // EnsureJoined records the caller as a member of the Chat, which is what
 // bridgev2 means by it. For a Chat that is not stored it records nothing.
+// It carries no time, so for the account in a Chat with a leave mark it
+// records nothing either: bridgev2 ensures the account is in a room before
+// the first event it handles there since the program started, a receipt or
+// the Network's delete of the Chat among them, which is no return.
 func (a *api) EnsureJoined(ctx context.Context, roomID id.RoomID, params ...bridgev2.EnsureJoinedParams) error {
 	a.m.calls.hit("EnsureJoined")
 	if key, ok := portalKeyFor(roomID); ok {
-		a.m.setMember(string(key.ID), a.mxid, true)
+		// No time: in a Chat with a leave mark it is no return (setMember).
+		a.m.setMember(string(key.ID), a.mxid, true, time.Time{})
 	}
 	return nil
 }
