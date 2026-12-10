@@ -430,10 +430,37 @@ const (
 )
 
 // MarkLeaving records that a chats.leave of chat is about to reach the
-// Network. A Chat already marked keeps its mark.
-func (s *Store) MarkLeaving(chat string, ts int64) error {
-	_, err := s.db.Exec(`INSERT INTO left_chats (chat, state, ts) VALUES (?, ?, ?) ON CONFLICT (chat) DO NOTHING`, chat, Leaving, ts)
-	return err
+// Network, and reports whether this call made the mark. A Chat already
+// marked, by an earlier leave whose answer was lost, keeps its mark, and
+// only the leave that made a mark may clear it (ClearLeaving).
+func (s *Store) MarkLeaving(chat string, ts int64) (bool, error) {
+	return changed(s.db.Exec(`INSERT INTO left_chats (chat, state, ts) VALUES (?, ?, ?) ON CONFLICT (chat) DO NOTHING`, chat, Leaving, ts))
+}
+
+// ConfirmLeave records that the account is out of chat, the Network having
+// taken a leave or reported it, and drops the account from the Chat's
+// members, in one transaction. It returns the mark it found: a Chat with no
+// mark, which the Network put the account back in since the leave began,
+// is left as it is.
+func (s *Store) ConfirmLeave(chat string, ts int64) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return LeaveNone, err
+	}
+	defer tx.Rollback()
+	var was string
+	if err := tx.QueryRow(`SELECT state FROM left_chats WHERE chat = ?`, chat).Scan(&was); err == sql.ErrNoRows {
+		return LeaveNone, nil
+	} else if err != nil {
+		return LeaveNone, err
+	}
+	if _, err := tx.Exec(`UPDATE left_chats SET state = ?, ts = ? WHERE chat = ? AND state != ?`, Left, ts, chat, Left); err != nil {
+		return LeaveNone, err
+	}
+	if _, err := tx.Exec(`DELETE FROM members WHERE chat = ? AND is_self = 1`, chat); err != nil {
+		return LeaveNone, err
+	}
+	return was, tx.Commit()
 }
 
 // MarkLeft records that the account has left chat, and reports whether

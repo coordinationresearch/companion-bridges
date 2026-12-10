@@ -558,10 +558,12 @@ type Leaver interface {
 	// leave (a group or a channel, and on X a one-to-one Chat too), never a
 	// message request.
 	CanLeave(chat string) bool
-	// Leave takes the account out of chat at the Network. A NotSent error
-	// says the Network surely did not take it; any other error leaves the
-	// outcome unsure.
-	Leave(ctx context.Context, chat string) error
+	// Leave takes the account out of chat at the Network. Once the Network
+	// takes it, Leave calls left before anything else the Network sends
+	// about chat is stored, so a later return to the Chat is not undone. A
+	// NotSent error says the Network surely did not take it; any other
+	// error leaves the outcome unsure.
+	Leave(ctx context.Context, chat string, left func()) error
 }
 
 // LeaveScope is a Network that says whether chats.leave can leave any of

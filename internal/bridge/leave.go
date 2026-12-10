@@ -101,7 +101,7 @@ func (s *Session) leavePortal(ctx context.Context, chat string) (*bridgev2.Porta
 // leave the bridge's settings don't bridge, nor its chat delete, which
 // deletes the portal and the room, and with the room the Chat's history.
 // bridgev2's portal stays: the Network's own report of the leave updates it.
-func (s *Session) Leave(ctx context.Context, chat string) error {
+func (s *Session) Leave(ctx context.Context, chat string, left func()) error {
 	lv, ok := chatLeaver(s.ad)
 	if !ok {
 		return core.NotSent(errors.New("this Network leaves no Chat"))
@@ -126,7 +126,11 @@ func (s *Session) Leave(ctx context.Context, chat string) error {
 		if _, err := s.readLogin(ctx, login, portal); err != nil {
 			return core.NotSent(err)
 		}
-		return lv.Leave(ctx, login, portal)
+		if err := lv.Leave(ctx, login, portal); err != nil {
+			return err
+		}
+		left()
+		return nil
 	})
 }
 

@@ -37,7 +37,7 @@ func listedIDs(t *testing.T, s *Store) map[string]bool {
 func TestLeftChatIsUnlistedAndKeepsItsHistory(t *testing.T) {
 	s := openTemp(t)
 	leftFixture(t, s)
-	if err := s.MarkLeaving(leftGroup, 1); err != nil {
+	if _, err := s.MarkLeaving(leftGroup, 1); err != nil {
 		t.Fatal(err)
 	}
 	if s.LeaveState(leftGroup) != Leaving || !listedIDs(t, s)[leftGroup] {
@@ -139,10 +139,42 @@ func TestJoinKeepsALeftChatLeft(t *testing.T) {
 }
 
 // DeleteChat drops the Chat's leave mark with the rest of it.
+// ConfirmLeave marks a leaving Chat left and drops the account from its
+// members, and leaves alone a Chat whose mark a return cleared.
+func TestConfirmLeave(t *testing.T) {
+	s := openTemp(t)
+	leftFixture(t, s)
+	for _, m := range []Member{{Self: true}, {ID: "15555550123"}} {
+		if _, err := s.AddMember(leftGroup, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if was, err := s.ConfirmLeave(leftGroup, 2); err != nil || was != LeaveNone || s.LeaveState(leftGroup) != LeaveNone {
+		t.Fatalf("no mark: %q, %v, state %q", was, err, s.LeaveState(leftGroup))
+	}
+	if n, _ := s.MemberCount(leftGroup); n != 2 {
+		t.Errorf("members with no mark: %d", n)
+	}
+	if made, err := s.MarkLeaving(leftGroup, 1); err != nil || !made {
+		t.Fatalf("the first mark: %v, %v", made, err)
+	}
+	if made, _ := s.MarkLeaving(leftGroup, 1); made {
+		t.Error("a second leave made the mark again")
+	}
+	for _, want := range []string{Leaving, Left} {
+		if was, err := s.ConfirmLeave(leftGroup, 2); err != nil || was != want {
+			t.Errorf("confirm: %q, %v; want %q", was, err, want)
+		}
+	}
+	if n, _ := s.MemberCount(leftGroup); n != 1 || s.LeaveState(leftGroup) != Left {
+		t.Errorf("after the confirm: %d members, state %q", n, s.LeaveState(leftGroup))
+	}
+}
+
 func TestDeleteChatDropsTheLeaveMark(t *testing.T) {
 	s := openTemp(t)
 	leftFixture(t, s)
-	if err := s.MarkLeaving(leftGroup, 1); err != nil {
+	if _, err := s.MarkLeaving(leftGroup, 1); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.DeleteChat(leftGroup); err != nil {

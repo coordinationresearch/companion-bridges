@@ -46,8 +46,11 @@ func (s leaveSess) CanLeave(chat string) bool {
 	return err == nil && c != nil && c.Kind == "group" && s.st.LeaveState(chat) != store.Left
 }
 
-func (s leaveSess) Leave(ctx context.Context, chat string) error {
+func (s leaveSess) Leave(ctx context.Context, chat string, left func()) error {
 	s.net.note("leave " + chat)
+	if *s.err == nil {
+		left()
+	}
 	return *s.err
 }
 
@@ -250,6 +253,15 @@ func TestLeaveWithNoAnswerIsUnsure(t *testing.T) {
 	}
 	if res := h.ok("chats.leave", map[string]any{"chat": leaveGroupID, "key": "U1"}); res["status"] != StatusUnsure || h.fake.called("leave") != 1 {
 		t.Errorf("the unsure key again: %v, %d calls", res, h.fake.called("leave"))
+	}
+	// A retry the Network refuses, as it may once the account is already
+	// out, keeps the mark the unsure leave made.
+	*leaveErr = NotSent(errSendFixture)
+	if res := h.ok("chats.leave", map[string]any{"chat": leaveGroupID, "key": "U3"}); res["status"] != StatusNotDone {
+		t.Errorf("a refused retry: %v", res)
+	}
+	if st.LeaveState(leaveGroup) != store.Leaving {
+		t.Errorf("a refused retry cleared the mark of the unsure leave: %q", st.LeaveState(leaveGroup))
 	}
 	*leaveErr = nil
 	if res := h.ok("chats.leave", map[string]any{"chat": leaveGroupID, "key": "U2"}); res["status"] != StatusDone {

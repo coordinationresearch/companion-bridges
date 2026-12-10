@@ -219,12 +219,33 @@ func (m *matrix) setMember(chat string, mxid id.UserID, in bool) {
 		m.calls.hit("member change not stored")
 		return
 	}
+	if !in && who.Self && m.st.LeaveState(chat) == store.Leaving {
+		// The Network says the account is out of a Chat it was leaving: the
+		// leave's answer was lost, and this is the Network taking it.
+		m.confirmLeave(chat)
+	}
 	if changed {
 		m.calls.hit("member change stored")
 		if in && who.Self {
 			m.returned(chat)
 		}
 		m.membersChanged(chat)
+	}
+}
+
+// confirmLeave marks chat left after the Network reported the account out
+// of it, by a member change or a delete, during a leave whose answer was
+// lost. The Chat keeps its history but not the account as a member, and is
+// announced gone once.
+func (m *matrix) confirmLeave(chat string) {
+	was, err := m.st.ConfirmLeave(chat, time.Now().UnixMilli())
+	if err != nil {
+		m.calls.hit("leave not stored")
+		return
+	}
+	if was == store.Leaving {
+		m.calls.hit("leave confirmed by the Network")
+		m.sink.ChatGone(chat)
 	}
 }
 
@@ -1060,9 +1081,7 @@ func (a *api) DeleteRoom(ctx context.Context, roomID id.RoomID, puppetsOnly bool
 		}
 		if a.m.st.LeaveState(chat) != store.LeaveNone {
 			a.m.calls.hit("DeleteRoom of a left Chat (history kept)")
-			if moved, err := a.m.st.MarkLeft(chat, time.Now().UnixMilli()); err == nil && moved {
-				a.m.sink.ChatGone(chat)
-			}
+			a.m.confirmLeave(chat)
 			return nil
 		}
 		a.m.st.DeleteChat(chat)

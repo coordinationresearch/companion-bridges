@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"maunium.net/go/mautrix"
@@ -84,7 +85,7 @@ func TestLinkedInLeavesAGroup(t *testing.T) {
 	if !sess.CanLeave(liGroup) || sess.CanLeave(liChat) || sess.CanLeave("") || sess.CanLeave("urn:li:msg_conversation:unknown") {
 		t.Fatalf("CanLeave: group %v, one-to-one %v", sess.CanLeave(liGroup), sess.CanLeave(liChat))
 	}
-	if err := sess.Leave(ctx, liChat); !core.IsNotSent(err) {
+	if err := sess.Leave(ctx, liChat, func() {}); !core.IsNotSent(err) {
 		t.Errorf("leaving a one-to-one Chat: %v", err)
 	}
 	// deliver's gate would refuse the leave as an event in a Chat LinkedIn
@@ -93,7 +94,7 @@ func TestLinkedInLeavesAGroup(t *testing.T) {
 	if sess.allows(ctx, sess.login(), selfEvent(portal, event.StateMember, &event.MemberEventContent{Membership: event.MembershipLeave})) {
 		t.Error("deliver's gate lets a membership change into a LinkedIn group")
 	}
-	if err := sess.Leave(ctx, liGroup); err != nil {
+	if err := sess.Leave(ctx, liGroup, func() {}); err != nil {
 		t.Fatalf("leave: %v", err)
 	}
 	conn.mu.Lock()
@@ -122,11 +123,11 @@ func TestLeaveRefusals(t *testing.T) {
 	key := networkid.PortalKey{ID: liGroup, Receiver: liAccount}
 	portal := addGroup(t, sess, key, database.RoomTypeGroupDM)
 	conn.leaveErr = bridgev2.WrapErrorInStatus(errors.New("fixture refusal")).WithIsCertain(true)
-	if err := sess.Leave(ctx, liGroup); !core.IsNotSent(err) {
+	if err := sess.Leave(ctx, liGroup, func() {}); !core.IsNotSent(err) {
 		t.Errorf("a sure refusal: %v", err)
 	}
 	conn.leaveErr = errors.New("fixture: no answer")
-	if err := sess.Leave(ctx, liGroup); err == nil || core.IsNotSent(err) {
+	if err := sess.Leave(ctx, liGroup, func() {}); err == nil || core.IsNotSent(err) {
 		t.Errorf("no answer: %v", err)
 	}
 	conn.leaveErr = nil
@@ -146,7 +147,7 @@ func TestLeaveRefusals(t *testing.T) {
 	if sess.CanLeave(liGroup) {
 		t.Error("a message request can be left")
 	}
-	if err := sess.Leave(ctx, liGroup); !core.IsNotSent(err) {
+	if err := sess.Leave(ctx, liGroup, func() {}); !core.IsNotSent(err) {
 		t.Errorf("leaving a message request: %v", err)
 	}
 	if n := len(conn.seen()); n != 2 {
@@ -170,7 +171,7 @@ func TestXLeavesAGroupAndAOneToOneChatByDeletingThemForTheAccount(t *testing.T) 
 		t.Fatalf("CanLeave: group %v, one-to-one %v", sess.CanLeave(group), sess.CanLeave(liChat))
 	}
 	for _, chat := range []string{group, liChat} {
-		if err := sess.Leave(ctx, chat); err != nil {
+		if err := sess.Leave(ctx, chat, func() {}); err != nil {
 			t.Fatalf("leave %s: %v", chat, err)
 		}
 	}
@@ -222,10 +223,10 @@ func TestSlackLeavesAChannelOnly(t *testing.T) {
 			t.Errorf("CanLeave(%s) = %v, want %v", chat, got, want)
 		}
 	}
-	if err := sess.Leave(ctx, slGroupDM); !core.IsNotSent(err) {
+	if err := sess.Leave(ctx, slGroupDM, func() {}); !core.IsNotSent(err) {
 		t.Errorf("leaving a group DM: %v", err)
 	}
-	if err := sess.Leave(ctx, slChannel); err != nil {
+	if err := sess.Leave(ctx, slChannel, func() {}); err != nil {
 		t.Fatalf("leave: %v", err)
 	}
 	conn.mu.Lock()
@@ -316,7 +317,7 @@ func TestHistoryKeptAfterALeaveWhoseAnswerWasLost(t *testing.T) {
 	room := standInGroup(t, m, group)
 	// chats.leave marks the Chat leaving before it asks the Network, and an
 	// unsure answer keeps the mark.
-	if err := m.st.MarkLeaving(group, 1); err != nil {
+	if _, err := m.st.MarkLeaving(group, 1); err != nil {
 		t.Fatal(err)
 	}
 	sink.reset()
@@ -329,14 +330,40 @@ func TestHistoryKeptAfterALeaveWhoseAnswerWasLost(t *testing.T) {
 	if msg == nil || msg.Text != "fixture one" || len(msg.Reactions) != 1 {
 		t.Fatalf("the message after the delete: %+v", msg)
 	}
-	if n, _ := m.st.MemberCount(group); n != 2 {
+	if n, _ := m.st.MemberCount(group); n != 1 {
 		t.Errorf("members after the delete: %d", n)
+	}
+	members, _ := m.st.Members(group)
+	for _, mem := range members {
+		if mem.Self {
+			t.Error("the account is still a member of the Chat it left")
+		}
 	}
 	if c, _ := m.st.GetChat(group); c == nil || c.Name != "Fixture Group" {
 		t.Errorf("the Chat after the delete: %+v", c)
 	}
 	if m.st.LeaveState(group) != store.Left || sink.count("chat gone") != 1 {
 		t.Errorf("state %q, events %v", m.st.LeaveState(group), sink.events)
+	}
+
+	// The Network reporting the account out of the group, rather than
+	// deleting it, also takes the leave.
+	const outGroup = "g5550000096"
+	otherRoom := standInGroup(t, m, outGroup)
+	if _, err := m.st.MarkLeaving(outGroup, 1); err != nil {
+		t.Fatal(err)
+	}
+	sink.reset()
+	for i := 0; i < 2; i++ {
+		if _, err := m.BotIntent().SendState(ctx, otherRoom, event.StateMember, ownerMXID.String(), &event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipLeave}}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.st.LeaveState(outGroup) != store.Left || sink.count("chat gone") != 1 {
+		t.Errorf("a self leave from the Network: state %q, events %v", m.st.LeaveState(outGroup), sink.events)
+	}
+	if msg, _ := m.st.GetMessage(outGroup, "g1", ""); msg == nil {
+		t.Error("a self leave from the Network took the history")
 	}
 
 	// The same holds for a one-to-one Chat X deleted for the account.
@@ -348,7 +375,7 @@ func TestHistoryKeptAfterALeaveWhoseAnswerWasLost(t *testing.T) {
 	if _, err := m.BatchSend(ctx, dmRoom, &mautrix.ReqBeeperBatchSend{Forward: true, Events: []*event.Event{e1}}, []*bridgev2.MatrixSendExtra{x1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.st.MarkLeaving("5550000001-5550000002", 1); err != nil {
+	if _, err := m.st.MarkLeaving("5550000001-5550000002", 1); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.BotIntent().DeleteRoom(ctx, dmRoom, false); err != nil {

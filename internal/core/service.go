@@ -2668,31 +2668,34 @@ func (s *Service) chatsLeave(ctx context.Context, params json.RawMessage) (any, 
 		}
 	}
 	return s.writeGated("chats.leave", p.Chat, p.Key, s.guardLeave, nil, func(sl *slot, chat string) (any, error) {
-		if err := sl.st.MarkLeaving(chat, time.Now().UnixMilli()); err != nil {
+		made, err := sl.st.MarkLeaving(chat, time.Now().UnixMilli())
+		if err != nil {
 			// Without the mark a delete the Network reports could take the
 			// Chat's history, so nothing goes out.
 			return nil, NotSent(err)
 		}
-		err := sl.sess.(Leaver).Leave(context.WithoutCancel(ctx), chat)
-		switch {
-		case err == nil:
-		case IsNotSent(err):
+		// left runs in the Chat's turn, before a later return to the Chat
+		// is stored: the account comes off the members, and a member list
+		// that holds it again means it was put back.
+		left := func() {
+			was, err := sl.st.ConfirmLeave(chat, time.Now().UnixMilli())
+			if err != nil {
+				// The Network took the leave, so the answer is still done.
+				s.logf("a leave was not stored")
+				was = store.Leaving
+			}
+			if was == store.Leaving {
+				sl.ChatGone(chat)
+			}
+		}
+		err = sl.sess.(Leaver).Leave(context.WithoutCancel(ctx), chat, left)
+		if IsNotSent(err) && made {
+			// A mark an earlier leave made stays: that leave's answer was
+			// lost, and the Network may yet report it taken.
 			sl.st.ClearLeaving(chat)
-			return nil, err
-		default:
-			return nil, err
 		}
-		moved, err := sl.st.MarkLeft(chat, time.Now().UnixMilli())
 		if err != nil {
-			// The Network took the leave, so the answer is still done.
-			s.logf("a leave was not stored")
-			moved = true
-		}
-		// The account is no longer a member. A member list the Network
-		// sends later that holds it again means it was put back.
-		sl.st.RemoveMember(chat, store.Member{Self: true})
-		if moved {
-			sl.ChatGone(chat)
+			return nil, err
 		}
 		return map[string]any{}, nil
 	})
