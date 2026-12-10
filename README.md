@@ -110,13 +110,18 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   any Chat the Network sent that isn't a message request, and edits and
   deletes nothing there, apart from LinkedIn's Chats above. This is the
   Owner's decision of 2026-12-06.
+- Leaves a group or a channel through `chats.leave` on WhatsApp (groups and
+  Channels), Instagram, LinkedIn and X (groups), and Slack (channels), and
+  keeps the Chat's history (see "Leaving a Chat" below). It leaves no
+  one-to-one Chat, and nothing on Roam.
 - Passes on when someone else starts or stops typing in a stored Chat, on
   every Network, as a `typing` live line that is never stored (decision of
   2026-12-07; see "Live lines" below). It sends no typing of its own.
 - Every write passes one gate, `guardChat` in `internal/core/service.go`, and
   no flag or setting opens it. `guardChange` narrows it for edits and
   deletes, and `guardReaction` also lets through a reaction, or its removal,
-  on a message the account sent itself on LinkedIn and X.
+  on a message the account sent itself on LinkedIn and X. `chats.leave`
+  passes `guardLeave` in its place.
 - Never sends the same request twice: each write carries a key, and
   `send.status` says whether a key never started, is done, is not done, or is
   unsure. Keys are kept per Network and account in `writes.db`, which signing
@@ -242,16 +247,24 @@ give carries `created_chat: true` when writes reach it as one a
 `chats.create` gave, and, on a Network whose writes say `any_chat`,
 `existing_chats` or `existing_and_created_chats`, `writable`: whether a write may go there now, false for a
 message request. A new Chat's `chat.changed` with the reason `created`
-already says `writable: true` when it is. `contacts.check`, `chats.create`, `network.read` and `delete` came after protocol 3
+already says `writable: true` when it is.
+
+Each Network in `hello` also carries `leave`: true when `chats.leave` can
+leave some of its Chats (`whatsapp`, `instagram`, `linkedin`, `slack` and
+`x`), false otherwise (`roam`). A Chat row's `can_leave` then says whether it
+can leave that Chat now, so a caller tells a Network that leaves nothing from
+a Chat it may not leave. A caller that sees no `leave` treats it as false.
+`contacts.check`, `chats.create`, `chats.leave`, `network.read` and `delete` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
-no difference but the `writes` value and the `methods` list.
+no difference but the `writes` and `leave` values, the `methods` list, and
+Chats that leave `chats.list` after a `chats.leave`.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
-`send.status`, `react`, `unreact`, `edit`, `delete`, `markRead`, `contacts.check`, `network.read`, `chats.create`, `file.get`,
+`send.status`, `react`, `unreact`, `edit`, `delete`, `markRead`, `contacts.check`, `network.read`, `chats.create`, `chats.leave`, `file.get`,
 `events.since`, `shutdown`. `hello` lists them in `methods`, so a caller can tell
-whether this build answers `contacts.check`, `network.read`, `chats.create` and `delete` before it asks.
+whether this build answers `contacts.check`, `network.read`, `chats.create`, `chats.leave` and `delete` before it asks.
 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
@@ -616,6 +629,11 @@ These fields are all optional additions to protocol 2.
   channel's `kind` is `group`. A group DM is `kind: "group"` without it, and
   a DM is `kind: "dm"`. A channel that becomes a group DM, or back, sends
   `chat.changed` with the reason `kind`.
+- `can_leave: true`, on both, marks a Chat `chats.leave` may leave now: a
+  group or a channel of a kind its Network leaves, that is not a message
+  request. Absent when false, and always on a one-to-one Chat.
+- `left: true`, on `chats.get`, marks a Chat the account left through
+  `chats.leave`. `chats.list` leaves such a Chat out.
 - `unread_mentions`, on Slack and Roam only and on every Chat there, counts the Chat's
   unread messages that mention the account (`mentions_me` below), 0 when
   none does.
@@ -977,6 +995,60 @@ IDs:
 - message: the connector's own ID, opaque, and only unique inside its Chat
 
 The error codes are the constants in `internal/protocol/protocol.go`.
+
+### Leaving a Chat
+
+`chats.leave` takes the account out of a group or a channel at the Network,
+under a write key like every write.
+
+    request   {"method": "chats.leave", "params": {"chat": "whatsapp##15555550100##120363000000000001@g.us", "key": "k-3"}}
+    answer    {"method": "chats.leave", "status": "done"}
+
+- The order of checks: a request that names no account's Chat answers as
+  any write does (`bad_request`, `unknown_network`, `unknown_account`). Then
+  a key seen before answers what it did, before any other check, since the
+  first leave makes the Chat one that can't be left. Then a signed-out
+  account answers `not_signed_in`, a Chat that can't be left `unsupported`,
+  and a missing key `key_required`. None of these uses the key.
+- A Chat can't be left when its Network leaves nothing (`hello`'s `leave`),
+  when it is one-to-one, a message request, one the store does not hold, or
+  one the account already left, or when the Network's own rule refuses it:
+  Slack leaves channels and no group DM.
+- `done` says the Network took the leave. The Chat is marked left,
+  `chat.changed` with the reason `gone` goes out once, the account leaves
+  its `members`, and `chats.list` leaves it out. Its history stays: its row,
+  messages, members, reactions and fetched files are kept, and `chats.get`,
+  `messages.page`, `messages.get` and `file.get` still answer for it, with
+  `left: true`. A left Chat takes no other write (`not_own_chat`), and a
+  change the Network reports for it sends no `chat.changed`.
+- `not_done` says the Network surely refused, and the Chat is as it was.
+- `unsure` says the answer was lost. The Chat stays listed and can be left
+  again under a new key, which changes nothing more if the first one took.
+  It is marked leaving from before the Network is asked, so when the Network
+  then reports the Chat deleted, as X does after a leave, its history stays
+  and it is marked left and goes once.
+- When the Network puts the account back, by sending it as a member again or
+  sending the Chat again after deleting it, the mark clears and the Chat
+  comes back with `chat.changed` and the reason `created`. A sign-in again
+  keeps a kept Chat left unless the new sign-in brought it again.
+
+Each Network leaves through its connector, called in the Chat's turn of
+bridgev2's queue, through the sign-in bridgev2 counts in the Chat.
+bridgev2's own record of the Chat stays, so the Network's report of the
+leave updates it:
+
+- WhatsApp: whatsmeow's `LeaveGroup` for a group, as the phone's Exit group
+  does, and `UnfollowNewsletter` for a Channel.
+- Instagram: the connector's membership handling (`LeaveGroup`). It looks up
+  the account's Instagram ID first and fails without one, so with none found
+  the program calls the client's `LeaveGroup` itself.
+- LinkedIn: the connector's membership handling, which removes the account
+  from the conversation's participants.
+- Slack: the connector's membership handling, which leaves the channel
+  (`conversations.leave`). Slack refuses a leave of the default channel.
+- X: the connector's chat delete for the account alone, which is how X
+  leaves a group.
+- Roam: none. Its connector has no leave yet.
 
 ### LinkedIn
 
