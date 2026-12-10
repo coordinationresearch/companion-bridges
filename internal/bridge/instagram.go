@@ -10,6 +10,9 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/igconnector"
 	"go.mau.fi/mautrix-meta/pkg/instameow"
 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
+	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
+	metatypes "go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/mautrix-meta/pkg/metaid"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -210,7 +213,8 @@ func (Instagram) Leavable(portal *bridgev2.Portal) bool { return true }
 // which leaves the thread (LeaveGroup). That handling first looks up the
 // account's Instagram ID and fails without it, though the leave needs none,
 // so with no ID found the leave goes to the client's LeaveGroup directly.
-// Its error there is unsure but for a client that isn't there.
+// Its error there is sorted as the connector's own handling sorts it
+// (instagramLeaveError).
 func (Instagram) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) error {
 	ic, ok := login.Client.(*igconnector.IGClient)
 	if !ok || ic == nil || ic.Client == nil || ic.Main == nil || ic.Main.DB == nil {
@@ -224,7 +228,24 @@ func (Instagram) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *b
 		return core.NotSent(errors.New("not a thread"))
 	}
 	_, err := ic.Client.LeaveGroup(ctx, &slidetypes.LeaveThreadRequest{ThreadID: strconv.FormatInt(thread, 10)})
-	if errors.Is(err, instameow.ErrClientIsNil) {
+	return instagramLeaveError(err)
+}
+
+// instagramLeaveError sorts an error from the client's LeaveGroup as the
+// connector's membership handling would (wrapInstagramError, which it does
+// not export): a sure refusal for a client that isn't connected, a sign-in
+// Instagram ended or holds for a check, content Instagram rejected, and a
+// thread it doesn't know. Anything else, a timeout or a retried request
+// among them, may have gone through and stays unsure.
+func instagramLeaveError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, instameow.ErrClientIsNil), errors.Is(err, dgw.ErrSocketNotOpen),
+		errors.Is(err, httpclient.ErrTokenInvalidated),
+		errors.Is(err, httpclient.ErrChallengeRequired), errors.Is(err, httpclient.ErrCheckpointRequired),
+		errors.Is(err, httpclient.ErrConsentRequired), errors.Is(err, httpclient.ErrAccountSuspended),
+		errors.Is(err, metatypes.ErrContentUnavailable), errors.Is(err, instameow.ErrThreadNotFound):
 		return core.NotSent(err)
 	}
 	return err

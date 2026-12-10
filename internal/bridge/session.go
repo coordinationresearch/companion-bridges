@@ -222,12 +222,16 @@ func (n *Network) KeepsSentChats() bool { return reactsOnOwnMessages(n.Adapter) 
 
 // Session is one account folder running one bridge.
 type Session struct {
-	ad   Adapter
-	br   *bridgev2.Bridge
-	conn bridgev2.NetworkConnector
-	mx   *matrix
-	st   *store.Store
-	dir  string
+	// leaving holds a lock per Chat, by the Chat's ID: a leave holds it
+	// whole, and deliver holds it for reading, so no write reaches the
+	// Network after a leave it waited on (chatLock).
+	leaving sync.Map
+	ad      Adapter
+	br      *bridgev2.Bridge
+	conn    bridgev2.NetworkConnector
+	mx      *matrix
+	st      *store.Store
+	dir     string
 
 	mu       sync.Mutex
 	proc     bridgev2.LoginProcess
@@ -977,6 +981,17 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 // reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that is
 // a message request is refused whatever else holds.
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
+	if key, ok := portalKeyFor(evt.RoomID); ok && s.st != nil {
+		// A write that came in while a leave of the Chat was waiting on the
+		// Network goes after it, and not at all once the account is out:
+		// on X it would bring back the conversation the leave deleted.
+		lock := s.chatLock(string(key.ID))
+		lock.RLock()
+		defer lock.RUnlock()
+		if s.st.MayHaveLeft(string(key.ID)) {
+			return core.NotSent(errNotOwnChat)
+		}
+	}
 	if !s.allows(ctx, login, evt) {
 		return core.NotSent(errNotOwnChat)
 	}
@@ -991,6 +1006,13 @@ func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *e
 		return errors.New("the bridge reported no success")
 	}
 	return nil
+}
+
+// chatLock is chat's lock between a leave and the writes deliver hands
+// bridgev2.
+func (s *Session) chatLock(chat string) *sync.RWMutex {
+	lock, _ := s.leaving.LoadOrStore(chat, &sync.RWMutex{})
+	return lock.(*sync.RWMutex)
 }
 
 // allows is deliver's gate, which MarkRead's direct call to the connector

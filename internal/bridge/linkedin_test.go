@@ -66,6 +66,9 @@ type liConnector struct {
 	members     []*bridgev2.MatrixMembershipChange
 	chatDeletes []*bridgev2.MatrixDeleteChat
 	leaveErr    error
+	// leaveGate, when set, holds each leave until it closes, and
+	// leaveStarted closes as the first one reaches the connector.
+	leaveGate, leaveStarted chan struct{}
 }
 
 // working marks a send or receipt running until the returned func runs,

@@ -13,7 +13,6 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
-	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
 // ChatLeaver is an Adapter whose Network lets the account leave some of its
@@ -64,27 +63,42 @@ func (n *Network) Leaves() bool {
 // It is its own gate, not deliver's (allows): a leave is no message, and on
 // LinkedIn and X fitsSentChat lets only messages, reactions and read marks
 // into a Chat the Network sent.
+//
+// It also asks what Leave does before it reaches the Network: that this
+// sign-in is the one bridgev2 counts in the Chat (readLogin). A room the
+// stand-in made a moment ago counts, as for writable (heldPortal), so the
+// event that announces a new Chat says it can be left.
 func (s *Session) CanLeave(chat string) bool {
 	login := s.login()
 	if login == nil || chat == "" {
 		return false
 	}
-	_, ok := s.leavePortal(context.Background(), chat)
-	return ok
+	ctx := context.Background()
+	portal, ok := s.leavePortal(ctx, chat, true)
+	if !ok {
+		return false
+	}
+	_, err := s.readLogin(ctx, login, portal)
+	return err == nil
 }
 
-// leavePortal is CanLeave's check, and the portal it found.
-func (s *Session) leavePortal(ctx context.Context, chat string) (*bridgev2.Portal, bool) {
+// leavePortal is CanLeave's check, and the portal it found. made lets a
+// portal whose room the stand-in made a moment ago count before bridgev2
+// records the room (heldPortal); Leave itself needs the room recorded.
+func (s *Session) leavePortal(ctx context.Context, chat string, made bool) (*bridgev2.Portal, bool) {
 	lv, ok := chatLeaver(s.ad)
 	if !ok || s.st == nil {
 		return nil, false
 	}
 	c, err := s.st.GetChat(chat)
-	if err != nil || c == nil || (c.Kind != "group" && c.Kind != "dm") || s.st.LeaveState(chat) == store.Left {
+	if err != nil || c == nil || (c.Kind != "group" && c.Kind != "dm") || s.st.MayHaveLeft(chat) {
 		return nil, false
 	}
 	key, _ := s.storedKey(chat)
 	portal := s.exactPortal(ctx, key)
+	if portal == nil && made && s.heldPortal(ctx, key) {
+		portal = s.keyedPortal(ctx, key)
+	}
 	if portal == nil || portal.MessageRequest {
 		return nil, false
 	}
@@ -110,7 +124,12 @@ func (s *Session) Leave(ctx context.Context, chat string, left func()) error {
 	if err != nil {
 		return err
 	}
-	portal, ok := s.leavePortal(ctx, chat)
+	// The whole leave holds the Chat's lock, so a write deliver took in
+	// meanwhile waits and then finds the Chat left.
+	lock := s.chatLock(chat)
+	lock.Lock()
+	defer lock.Unlock()
+	portal, ok := s.leavePortal(ctx, chat, false)
 	if !ok {
 		return core.NotSent(errors.New("the account may not leave this Chat"))
 	}
@@ -120,7 +139,7 @@ func (s *Session) Leave(ctx context.Context, chat string, left func()) error {
 		return core.NotSent(err)
 	}
 	return s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
-		if p, ok := s.leavePortal(ctx, chat); !ok || p.PortalKey != portal.PortalKey {
+		if p, ok := s.leavePortal(ctx, chat, false); !ok || p.PortalKey != portal.PortalKey {
 			return core.NotSent(errors.New("the account may not leave this Chat"))
 		}
 		if _, err := s.readLogin(ctx, login, portal); err != nil {

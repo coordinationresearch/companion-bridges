@@ -2,11 +2,17 @@ package bridge
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"go.mau.fi/mautrix-meta/pkg/instameow"
+	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
+	metatypes "go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/whatsmeow"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
@@ -25,8 +31,16 @@ func (c *liClient) HandleMatrixMembership(_ context.Context, msg *bridgev2.Matri
 	c.conn.mu.Lock()
 	c.conn.members = append(c.conn.members, msg)
 	err := c.conn.leaveErr
+	gate, started := c.conn.leaveGate, c.conn.leaveStarted
+	c.conn.leaveStarted = nil
 	c.conn.mu.Unlock()
 	c.conn.note("membership " + string(msg.Portal.ID))
+	if started != nil {
+		close(started)
+	}
+	if gate != nil {
+		<-gate
+	}
 	return nil, err
 }
 
@@ -412,12 +426,23 @@ func TestALeftChatReturnsWhenTheNetworkPutsTheAccountBack(t *testing.T) {
 	}
 	sink.reset()
 	// Someone else joining is no return.
-	m.setMember(group, m.FormatGhostMXID("15555550145"), true)
+	m.setMember(group, m.FormatGhostMXID("15555550145"), true, time.Time{})
 	if m.st.LeaveState(group) != store.Left || sink.count("chat created") != 0 {
 		t.Fatalf("another member's join: state %q, events %v", m.st.LeaveState(group), sink.events)
 	}
+	// bridgev2 ensuring the account is in the room, as it does before the
+	// first event it handles there after a restart, is no return: the
+	// Network's delete that follows still keeps the history.
 	owner, _, _ := m.NewUserIntent(ctx, ownerMXID, "")
 	if err := owner.EnsureJoined(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	if m.st.LeaveState(group) != store.Left || sink.count("chat created") != 0 {
+		t.Fatalf("bridgev2's EnsureJoined: state %q, events %v", m.st.LeaveState(group), sink.events)
+	}
+	// The Network sending the account as a member again is.
+	join := &event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipJoin}}
+	if _, err := m.BotIntent().SendState(ctx, room, event.StateMember, ownerMXID.String(), join, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if m.st.LeaveState(group) != store.LeaveNone || sink.count("chat created") != 1 {
@@ -492,5 +517,205 @@ func TestALeftChatReturnsWhenTheNetworkPutsTheAccountBack(t *testing.T) {
 	}
 	if msg, _ := m.st.GetMessage(group, "g1", ""); msg == nil || m.st.LeaveState(group) != store.Left {
 		t.Errorf("a message during a leave, then the delete: %+v, %q", msg, m.st.LeaveState(group))
+	}
+}
+
+// A send that comes in while a leave of the Chat waits on the Network goes
+// after the leave, and not at all once the account is out: on X it would
+// bring back the conversation the leave deleted.
+func TestAWriteWaitingOnALeaveIsRefused(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, st := openLinkedIn(t)
+	addGroup(t, sess, networkid.PortalKey{ID: liGroup, Receiver: liAccount}, database.RoomTypeGroupDM)
+	conn.leaveGate, conn.leaveStarted = make(chan struct{}), make(chan struct{})
+	started := conn.leaveStarted
+	if _, err := st.MarkLeaving(liGroup, 1); err != nil {
+		t.Fatal(err)
+	}
+	left := make(chan error, 1)
+	go func() {
+		left <- sess.Leave(ctx, liGroup, func() { st.ConfirmLeave(liGroup, time.Now().UnixMilli()) })
+	}()
+	<-started
+	sent := make(chan error, 1)
+	go func() {
+		_, err := sess.Send(ctx, liGroup, core.Outgoing{Text: "fixture"})
+		sent <- err
+	}()
+	// Time for the send to reach bridgev2's queue behind the leave, as it
+	// did when nothing held it.
+	time.Sleep(100 * time.Millisecond)
+	close(conn.leaveGate)
+	if err := <-left; err != nil {
+		t.Fatalf("the leave: %v", err)
+	}
+	if err := <-sent; !core.IsNotSent(err) {
+		t.Errorf("the send after the leave: %v", err)
+	}
+	conn.mu.Lock()
+	n := len(conn.msgs)
+	conn.mu.Unlock()
+	if n != 0 {
+		t.Errorf("the connector got %d messages after the leave", n)
+	}
+}
+
+// CanLeave says what Leave would: no for a shared Chat this sign-in has no
+// record in, which Leave refuses before the Network (readLogin).
+func TestCanLeaveAsksForTheSignInLeaveUses(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, _ := openLinkedIn(t)
+	shared := networkid.PortalKey{ID: "urn:li:msg_conversation:shared"}
+	addGroup(t, sess, shared, database.RoomTypeGroupDM)
+	if !sess.CanLeave(string(shared.ID)) {
+		t.Fatal("a shared group this sign-in is in can't be left")
+	}
+	up, err := sess.br.DB.UserPortal.Get(ctx, sess.login().UserLogin, shared)
+	if err != nil || up == nil {
+		t.Fatalf("this sign-in's record of the Chat: %v, %v", up, err)
+	}
+	if err := sess.br.DB.UserPortal.Delete(ctx, up); err != nil {
+		t.Fatal(err)
+	}
+	if sess.CanLeave(string(shared.ID)) {
+		t.Error("CanLeave says yes to a Chat Leave refuses")
+	}
+	if err := sess.Leave(ctx, string(shared.ID), func() {}); !core.IsNotSent(err) {
+		t.Errorf("Leave in a Chat with no record for this sign-in: %v", err)
+	}
+	if n := len(conn.seen()); n != 0 {
+		t.Errorf("the connector saw %v", conn.seen())
+	}
+}
+
+// CanLeave counts a room the stand-in made a moment ago, before bridgev2
+// records it, as writable does (heldPortal), so the event that announces a
+// new group says it can be left. Leave itself waits for the record.
+func TestCanLeaveCountsARoomJustMade(t *testing.T) {
+	ctx := context.Background()
+	sess, _, _ := openLinkedIn(t)
+	const fresh = "urn:li:msg_conversation:fresh"
+	key := networkid.PortalKey{ID: fresh, Receiver: liAccount}
+	portal, err := sess.br.GetPortalByKey(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.RoomType = database.RoomTypeGroupDM
+	if err := portal.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.st.EnsureChat(fresh, liAccount, "group"); err != nil {
+		t.Fatal(err)
+	}
+	if sess.CanLeave(fresh) {
+		t.Fatal("a group with no room can be left")
+	}
+	sess.mx.made.Store(key, time.Now())
+	if !sess.CanLeave(fresh) {
+		t.Error("a group whose room was just made can't be left")
+	}
+	if err := sess.Leave(ctx, fresh, func() {}); !core.IsNotSent(err) {
+		t.Errorf("Leave before bridgev2 records the room: %v", err)
+	}
+}
+
+// Instagram's direct LeaveGroup sorts its errors as the connector does.
+func TestInstagramLeaveErrors(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		sure bool
+	}{
+		{instameow.ErrClientIsNil, true},
+		{dgw.ErrSocketNotOpen, true},
+		{httpclient.ErrTokenInvalidated, true},
+		{httpclient.ErrChallengeRequired, true},
+		{httpclient.ErrAccountSuspended, true},
+		{fmt.Errorf("wrapped: %w", metatypes.ErrContentUnavailable), true},
+		{instameow.ErrThreadNotFound, true},
+		{dgw.ErrAckTimeout, false},
+		{context.DeadlineExceeded, false},
+		{httpclient.ErrRequestFailed, false},
+		{errors.New("fixture: something else"), false},
+	} {
+		got := instagramLeaveError(c.err)
+		if got == nil || core.IsNotSent(got) != c.sure {
+			t.Errorf("%v: %v, want sure %v", c.err, got, c.sure)
+		}
+	}
+	if instagramLeaveError(nil) != nil {
+		t.Error("no error became one")
+	}
+}
+
+// When the leave mark can't be read, the Network's delete keeps the
+// Chat's history. The mark's column is renamed, so its read fails and a
+// delete of the Chat would still go through.
+func TestDeleteRoomKeepsHistoryWhenTheLeaveMarkCannotBeRead(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newStandIn(t)
+	const group = "g5550000095"
+	room := standInGroup(t, m, group)
+	raw, err := sql.Open("sqlite", filepath.Join(m.dir, "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`ALTER TABLE left_chats RENAME COLUMN state TO state_gone`); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.BotIntent().DeleteRoom(ctx, room, false); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := m.st.GetMessage(group, "g1", ""); msg == nil {
+		t.Error("the delete took the history of a Chat whose leave mark can't be read")
+	}
+}
+
+// A forward run brings a left Chat back only by a message it stores that
+// was sent after the leave: one an older run stored first doesn't count
+// again. A leave the Network reports by the account's own member change is
+// timed by the Network's clock, so a message sent after it, which the
+// program handles later, still brings the Chat back.
+func TestAReturnCountsOnlyMessagesSentAfterTheLeave(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newStandIn(t)
+	const group = "g5550000094"
+	room := standInGroup(t, m, group)
+	if _, err := m.st.MarkLeft(group, 5000); err != nil {
+		t.Fatal(err)
+	}
+	ghost := m.GhostIntent(fixtureOther).GetMXID()
+	newer, xNewer := textEvent(m, ghost, "n1", "fixture newer", 6000)
+	if _, err := m.BatchSend(ctx, room, &mautrix.ReqBeeperBatchSend{Events: []*event.Event{newer}}, []*bridgev2.MatrixSendExtra{xNewer}); err != nil {
+		t.Fatal(err)
+	}
+	older, xOlder := textEvent(m, ghost, "o1", "fixture older", 100)
+	newer, xNewer = textEvent(m, ghost, "n1", "fixture newer", 6000)
+	if _, err := m.BatchSend(ctx, room, &mautrix.ReqBeeperBatchSend{Forward: true, Events: []*event.Event{older, newer}}, []*bridgev2.MatrixSendExtra{xOlder, xNewer}); err != nil {
+		t.Fatal(err)
+	}
+	if m.st.LeaveState(group) != store.Left {
+		t.Errorf("a forward run that stored only an older message brought the Chat back")
+	}
+
+	const other = "g5550000093"
+	otherRoom := standInGroup(t, m, other)
+	if _, err := m.st.MarkLeaving(other, 1); err != nil {
+		t.Fatal(err)
+	}
+	leftAt := time.Now().Add(-time.Hour)
+	leave := &event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipLeave}}
+	if _, err := m.BotIntent().SendState(ctx, otherRoom, event.StateMember, ownerMXID.String(), leave, leftAt); err != nil {
+		t.Fatal(err)
+	}
+	if at, ok := m.st.LeftAt(other); !ok || at != leftAt.UnixMilli() {
+		t.Fatalf("the leave's time: %d, %v; want %d", at, ok, leftAt.UnixMilli())
+	}
+	later, xLater := textEvent(m, ghost, "l1", "fixture later", leftAt.Add(time.Minute).UnixMilli())
+	if _, err := m.GhostIntent(fixtureOther).SendMessage(ctx, otherRoom, later.Type, &later.Content, xLater); err != nil {
+		t.Fatal(err)
+	}
+	if m.st.LeaveState(other) != store.LeaveNone {
+		t.Errorf("a message sent after the Network's leave left the Chat %q", m.st.LeaveState(other))
 	}
 }
