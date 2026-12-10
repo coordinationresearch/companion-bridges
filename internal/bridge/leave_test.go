@@ -452,4 +452,45 @@ func TestALeftChatReturnsWhenTheNetworkPutsTheAccountBack(t *testing.T) {
 	if m.st.LeaveState(group) != store.LeaveNone || sink.count("chat created") != 1 || sink.count("new") != 1 {
 		t.Errorf("a new message: state %q, events %v", m.st.LeaveState(group), sink.events)
 	}
+
+	// A message sent before the leave, stored late, brings nothing back,
+	// and one stored during a leave still waiting on its answer keeps the
+	// mark that keeps the history.
+	if _, err := m.st.MarkLeft(group, 5000); err != nil {
+		t.Fatal(err)
+	}
+	e3, x3 := textEvent(m, m.GhostIntent(fixtureOther).GetMXID(), "g3", "fixture three", 4000)
+	if _, err := m.GhostIntent(fixtureOther).SendMessage(ctx, room, e3.Type, &e3.Content, x3); err != nil {
+		t.Fatal(err)
+	}
+	if m.st.LeaveState(group) != store.Left {
+		t.Errorf("an older message brought the Chat back: %q", m.st.LeaveState(group))
+	}
+	// An older run of history brings nothing back; a forward run with a
+	// message sent after the leave does.
+	for i, forward := range []bool{false, true} {
+		e, x := textEvent(m, m.GhostIntent(fixtureOther).GetMXID(), fmt.Sprintf("b%d", i), "fixture run", 6000)
+		if _, err := m.BatchSend(ctx, room, &mautrix.ReqBeeperBatchSend{Forward: forward, Events: []*event.Event{e}}, []*bridgev2.MatrixSendExtra{x}); err != nil {
+			t.Fatal(err)
+		}
+		if back := m.st.LeaveState(group) == store.LeaveNone; back != forward {
+			t.Errorf("a run (forward %v) brought the Chat back: %v", forward, back)
+		}
+	}
+	if _, err := m.st.ClearLeave(group); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.st.MarkLeaving(group, 1); err != nil {
+		t.Fatal(err)
+	}
+	e4, x4 := textEvent(m, m.GhostIntent(fixtureOther).GetMXID(), "g4", "fixture four", 7000)
+	if _, err := m.GhostIntent(fixtureOther).SendMessage(ctx, room, e4.Type, &e4.Content, x4); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.BotIntent().DeleteRoom(ctx, room, false); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := m.st.GetMessage(group, "g1", ""); msg == nil || m.st.LeaveState(group) != store.Left {
+		t.Errorf("a message during a leave, then the delete: %+v, %q", msg, m.st.LeaveState(group))
+	}
 }

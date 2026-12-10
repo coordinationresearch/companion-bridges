@@ -249,6 +249,18 @@ func (m *matrix) confirmLeave(chat string) {
 	}
 }
 
+// messageAfterLeave brings back a Chat the account left when a message
+// newly stored in it was sent after the leave, at ts in milliseconds:
+// someone wrote again in a one-to-one Chat X deleted for the account, or the
+// account was put back in a group. A message sent before the leave, or
+// during one still waiting on its answer, says nothing, and the mark that
+// keeps the Chat's history stays.
+func (m *matrix) messageAfterLeave(chat string, ts int64) {
+	if at, ok := m.st.LeftAt(chat); ok && ts > at {
+		m.returned(chat)
+	}
+}
+
 // returned clears chat's leave mark, as the Network has put the account
 // back in it, and announces a Chat that was no longer listed as created.
 func (m *matrix) returned(chat string) {
@@ -488,6 +500,16 @@ func (m *matrix) BatchSend(ctx context.Context, roomID id.RoomID, req *mautrix.R
 		return nil, err
 	}
 	m.calls.add("BatchSend messages stored", added)
+	if req.Forward && added > 0 {
+		// New messages the Network sends in a run, as after a reconnect,
+		// bring back a Chat left before they were sent. Older history
+		// never does.
+		var newest int64
+		for _, msg := range batch {
+			newest = max(newest, msg.TS)
+		}
+		m.messageAfterLeave(chat, newest)
+	}
 	for i, evt := range req.Events {
 		if !later[i] {
 			continue
@@ -818,10 +840,7 @@ func (in *ingest) insert(msg store.Message, ts time.Time) error {
 		m.calls.hit("message already stored")
 	default:
 		m.calls.hit("message stored")
-		// A new message in a Chat the account left means it is in the
-		// Chat again: someone wrote in a one-to-one Chat X deleted for the
-		// account, or the account was put back in a group.
-		m.returned(in.chat)
+		m.messageAfterLeave(in.chat, msg.TS)
 		if !in.quiet {
 			m.sink.MessageNew(msg)
 		}

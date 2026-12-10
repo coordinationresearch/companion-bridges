@@ -2681,8 +2681,11 @@ func (s *Service) chatsLeave(ctx context.Context, params json.RawMessage) (any, 
 			was, err := sl.st.ConfirmLeave(chat, time.Now().UnixMilli())
 			if err != nil {
 				// The Network took the leave, so the answer is still done.
+				// The Chat stays marked leaving and listed: the Network's
+				// later report of the leave, or a leave under a new key,
+				// stores it, and gone goes out then.
 				s.logf("a leave was not stored")
-				was = store.Leaving
+				return
 			}
 			if was == store.Leaving {
 				sl.ChatGone(chat)

@@ -491,6 +491,16 @@ func (s *Store) ClearLeave(chat string) (string, error) {
 	return state, nil
 }
 
+// LeftAt is when the account left chat, in milliseconds, and false when
+// chat is not marked left.
+func (s *Store) LeftAt(chat string) (int64, bool) {
+	var ts int64
+	if err := s.db.QueryRow(`SELECT ts FROM left_chats WHERE chat = ? AND state = ?`, chat, Left).Scan(&ts); err != nil {
+		return 0, false
+	}
+	return ts, true
+}
+
 // LeaveState is chat's leave mark: LeaveNone, Leaving or Left. A failed
 // read answers LeaveNone.
 func (s *Store) LeaveState(chat string) string {

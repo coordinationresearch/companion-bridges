@@ -1033,8 +1033,9 @@ which it deletes for the account alone.
   of it, its history stays, the account leaves its `members`, and it is
   marked left and goes once.
 - When the Network puts the account back, by sending it as a member again,
-  sending the Chat again after deleting it, or sending a new message in it
-  (someone writing again in a one-to-one Chat X deleted), the mark clears
+  sending the Chat again after deleting it, or sending a message in it that
+  was sent after the leave (someone writing again in a one-to-one Chat X
+  deleted), alone or in a forward run, the mark clears
   and the Chat comes back with `chat.changed` and the reason `created`. A sign-in again
   keeps a kept Chat left unless the new sign-in brought it again.
 
