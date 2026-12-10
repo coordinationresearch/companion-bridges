@@ -199,7 +199,10 @@ func (m *matrix) memberFor(mxid id.UserID) (store.Member, bool) {
 	return store.Member{ID: string(user)}, true
 }
 
-// setMember records that one member joined or left a Chat.
+// setMember records that one member joined or left a Chat. The account
+// itself joining a Chat it left through chats.leave means the Network put
+// it back: the leave mark clears, and a Chat that was no longer listed is
+// announced as created again.
 func (m *matrix) setMember(chat string, mxid id.UserID, in bool) {
 	who, ok := m.memberFor(mxid)
 	if !ok {
@@ -218,7 +221,23 @@ func (m *matrix) setMember(chat string, mxid id.UserID, in bool) {
 	}
 	if changed {
 		m.calls.hit("member change stored")
+		if in && who.Self {
+			m.returned(chat)
+		}
 		m.membersChanged(chat)
+	}
+}
+
+// returned clears chat's leave mark, as the Network has put the account
+// back in it, and announces a Chat that was no longer listed as created.
+func (m *matrix) returned(chat string) {
+	was, err := m.st.ClearLeave(chat)
+	if err != nil || was == store.LeaveNone {
+		return
+	}
+	m.calls.hit("left Chat returned")
+	if was == store.Left {
+		m.sink.ChatChanged(chat, "created")
 	}
 }
 
@@ -978,6 +997,11 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 	if err := a.m.st.EnsureChat(chat, string(key.Receiver), kind); err != nil {
 		return "", err
 	}
+	// A room made again for a Chat the account left means the Network sent
+	// it again: the account is back. The created below announces it.
+	if was, err := a.m.st.ClearLeave(chat); err == nil && was != store.LeaveNone {
+		a.m.calls.hit("left Chat returned")
+	}
 	if name != "" {
 		a.m.st.SetChatName(chat, name)
 	}
@@ -1017,15 +1041,28 @@ func isChannel(roomType string) bool {
 	return roomType == string(database.RoomTypeDefault)
 }
 
+// DeleteRoom deletes the Chat of a room bridgev2 deleted, and everything in
+// it. A Chat the account left through chats.leave, or began to leave, keeps
+// its history: the Network deleting it after a leave (X does) is the leave's
+// echo, even when the leave's own answer was lost. It is marked left and
+// announced gone once.
 func (a *api) DeleteRoom(ctx context.Context, roomID id.RoomID, puppetsOnly bool) error {
 	a.m.calls.hit("DeleteRoom")
 	if key, ok := portalKeyFor(roomID); ok && !puppetsOnly {
-		if c, err := a.m.st.GetChat(string(key.ID)); a.m.channels && err == nil && c == nil {
+		chat := string(key.ID)
+		if c, err := a.m.st.GetChat(chat); a.m.channels && err == nil && c == nil {
 			// A room with no Chat, such as the workspace's space, goes unsaid.
 			return nil
 		}
-		a.m.st.DeleteChat(string(key.ID))
-		a.m.sink.ChatGone(string(key.ID))
+		if a.m.st.LeaveState(chat) != store.LeaveNone {
+			a.m.calls.hit("DeleteRoom of a left Chat (history kept)")
+			if moved, err := a.m.st.MarkLeft(chat, time.Now().UnixMilli()); err == nil && moved {
+				a.m.sink.ChatGone(chat)
+			}
+			return nil
+		}
+		a.m.st.DeleteChat(chat)
+		a.m.sink.ChatGone(chat)
 	}
 	return nil
 }

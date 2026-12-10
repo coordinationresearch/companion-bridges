@@ -13,6 +13,7 @@ import (
 	"go.mau.fi/mautrix-whatsapp/pkg/connector"
 	"go.mau.fi/mautrix-whatsapp/pkg/connector/wadb"
 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -351,4 +352,49 @@ func savedNames(contacts map[types.JID]types.ContactInfo, lidOf func(types.JID) 
 		}
 	}
 	return out
+}
+
+// Leavable implements ChatLeaver: a group, or a Channel the account follows.
+func (WhatsApp) Leavable(portal *bridgev2.Portal) bool {
+	jid, err := waid.ParsePortalID(portal.ID)
+	return err == nil && (jid.Server == types.GroupServer || jid.Server == types.NewsletterServer)
+}
+
+// Leave implements ChatLeaver through whatsmeow: LeaveGroup for a group,
+// which leaves it as the phone's Exit group does, and the connector's own
+// unfollow for a Channel. The connector's membership handling would remove
+// the account from a group as an admin removes a member, which is not the
+// phone's leave, and its chat delete reads the stand-in's member info.
+func (WhatsApp) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) error {
+	client := waClient(login)
+	if client == nil || client.Client == nil {
+		return core.NotSent(errors.New("not signed in"))
+	}
+	jid, err := waid.ParsePortalID(portal.ID)
+	if err != nil {
+		return core.NotSent(err)
+	}
+	switch jid.Server {
+	case types.GroupServer:
+		return whatsAppLeaveError(client.Client.LeaveGroup(ctx, jid))
+	case types.NewsletterServer:
+		return whatsAppLeaveError(client.Client.UnfollowNewsletter(ctx, jid))
+	}
+	return core.NotSent(errors.New("not a group or a Channel"))
+}
+
+// whatsAppLeaveError sorts whatsmeow's answer to a leave: no connection, or
+// WhatsApp's own refusal of the query, is sure; a timeout, a dropped
+// connection or anything else is unsure.
+func whatsAppLeaveError(err error) error {
+	var iq *whatsmeow.IQError
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, whatsmeow.ErrNotConnected), errors.Is(err, whatsmeow.ErrNotLoggedIn), errors.Is(err, whatsmeow.ErrClientIsNil):
+		return core.NotSent(err)
+	case errors.As(err, &iq):
+		return core.NotSent(err)
+	}
+	return err
 }

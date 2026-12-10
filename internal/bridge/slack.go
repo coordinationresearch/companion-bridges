@@ -261,3 +261,16 @@ func (Slack) TeamName(ctx context.Context, login *bridgev2.UserLogin) string {
 	}
 	return row.Name
 }
+
+// Leavable implements ChatLeaver: a channel, public or private. Slack lets
+// no one leave a group DM.
+func (Slack) Leavable(portal *bridgev2.Portal) bool {
+	return portal.RoomType == database.RoomTypeDefault
+}
+
+// Leave implements ChatLeaver through the connector's membership handling,
+// which leaves the channel (conversations.leave). Slack refuses a leave of
+// the workspace's default channel.
+func (Slack) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) error {
+	return leaveByMembership(ctx, login, portal)
+}

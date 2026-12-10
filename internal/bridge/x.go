@@ -6,6 +6,7 @@ import (
 
 	twitter "go.mau.fi/mautrix-twitter/pkg/connector"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
@@ -85,3 +86,22 @@ func (X) CodeLifetime(int) time.Duration { return 0 }
 
 // Watch does nothing: X gives no figure for how far history has come in.
 func (X) Watch(*bridgev2.UserLogin, func(int)) {}
+
+// Leavable implements ChatLeaver by xLeavable.
+func (X) Leavable(portal *bridgev2.Portal) bool { return xLeavable(portal) }
+
+// xLeavable is X's whole rule for which Chats the account may leave: a
+// group. X's delete of a one-to-one conversation removes it from the
+// account's inbox, which is another act, so a one-to-one Chat stays out
+// until the Owner decides otherwise. The Session refuses a one-to-one Chat
+// before this rule too.
+func xLeavable(portal *bridgev2.Portal) bool {
+	return portal.RoomType != database.RoomTypeDM
+}
+
+// Leave implements ChatLeaver through the connector's chat delete for the
+// account alone, which is how X leaves a group. X may then report the Chat
+// deleted; its history stays (DeleteRoom).
+func (X) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) error {
+	return leaveByDeleteChat(ctx, login, portal)
+}
