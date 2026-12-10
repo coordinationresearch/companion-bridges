@@ -3,9 +3,12 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
@@ -46,12 +49,23 @@ func (s leaveSess) CanLeave(chat string) bool {
 	return err == nil && c != nil && c.Kind == "group" && s.st.LeaveState(chat) != store.Left
 }
 
+// leaveHook, when a test sets it, answers each leave in place of leaveErr.
+var leaveHook func(left func()) error
+
 func (s leaveSess) Leave(ctx context.Context, chat string, left func()) error {
 	s.net.note("leave " + chat)
+	if leaveHook != nil {
+		return leaveHook(left)
+	}
 	if *s.err == nil {
 		left()
 	}
 	return *s.err
+}
+
+func (s leaveSess) FetchOlder(ctx context.Context, chat string) error {
+	s.net.note("older " + chat)
+	return nil
 }
 
 // leaveHarness is a signed-in fake account on a Network that leaves, whose
@@ -320,5 +334,73 @@ func TestLeftChatFileIsStillRead(t *testing.T) {
 	path, _ := res["path"].(string)
 	if _, err := os.Stat(path); err != nil || filepath.Dir(path) != filepath.Join(h.dir, "fake", fakeAccount, "files") {
 		t.Errorf("file.get after the leave: %v, %v", res, err)
+	}
+}
+
+// Two leaves of one Chat under different keys take turns: the first one's
+// refusal clears only its own mark, never one the second is counting on,
+// so the second, which the Network takes, marks the Chat left.
+func TestTwoLeavesOfAChatTakeTurns(t *testing.T) {
+	h, st, _ := leaveHarness(t)
+	first, second := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	leaveHook = func(left func()) error {
+		if calls.Add(1) == 1 {
+			<-first
+			return NotSent(errSendFixture)
+		}
+		<-second
+		left()
+		return nil
+	}
+	t.Cleanup(func() { leaveHook = nil })
+	answers := make(chan string, 2)
+	leave := func(key string) {
+		raw, _ := json.Marshal(map[string]any{"chat": leaveGroupID, "key": key})
+		res, err := h.svc.Handle(context.Background(), "chats.leave", raw)
+		if err != nil {
+			answers <- protocol.CodeOf(err)
+			return
+		}
+		answers <- res.(map[string]any)["status"].(string)
+	}
+	go leave("T1")
+	for calls.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	go leave("T2")
+	// Time for the second leave to reach the Network, as it did when
+	// nothing kept the two apart.
+	time.Sleep(100 * time.Millisecond)
+	close(first)
+	if a := <-answers; a != StatusNotDone {
+		t.Fatalf("the first leave: %s", a)
+	}
+	close(second)
+	if a := <-answers; a != StatusDone {
+		t.Fatalf("the second leave: %s", a)
+	}
+	if st.LeaveState(leaveGroup) != store.Left || goneEvents(h, leaveGroupID) != 1 {
+		t.Errorf("after the two leaves: state %q, gone %d", st.LeaveState(leaveGroup), goneEvents(h, leaveGroupID))
+	}
+}
+
+// A Chat the account left answers older history from the store: asking
+// the Network could make its room again, which reads as a return.
+func TestOlderHistoryOfALeftChatStaysInTheStore(t *testing.T) {
+	h, _, _ := leaveHarness(t)
+	h.ok("messages.page", map[string]any{"chat": leaveGroupID, "older": true})
+	if n := h.fake.called("older"); n != 1 {
+		t.Fatalf("older history before the leave asked the Network %d times", n)
+	}
+	if res := h.ok("chats.leave", map[string]any{"chat": leaveGroupID, "key": "O1"}); res["status"] != StatusDone {
+		t.Fatalf("the leave: %v", res)
+	}
+	res := h.ok("messages.page", map[string]any{"chat": leaveGroupID, "older": true})
+	if n := h.fake.called("older"); n != 1 {
+		t.Errorf("older history of a left Chat asked the Network")
+	}
+	if msgs, _ := res["messages"].([]any); len(msgs) != 1 {
+		t.Errorf("older history of a left Chat: %v", res)
 	}
 }

@@ -501,14 +501,33 @@ func (s *Store) LeftAt(chat string) (int64, bool) {
 	return ts, true
 }
 
-// LeaveState is chat's leave mark: LeaveNone, Leaving or Left. A failed
-// read answers LeaveNone.
-func (s *Store) LeaveState(chat string) string {
+// LeaveMark is chat's leave mark: LeaveNone, Leaving or Left, or the error
+// that kept it from being read.
+func (s *Store) LeaveMark(chat string) (string, error) {
 	var state string
-	if err := s.db.QueryRow(`SELECT state FROM left_chats WHERE chat = ?`, chat).Scan(&state); err != nil {
+	err := s.db.QueryRow(`SELECT state FROM left_chats WHERE chat = ?`, chat).Scan(&state)
+	if err == sql.ErrNoRows {
+		return LeaveNone, nil
+	}
+	return state, err
+}
+
+// LeaveState is LeaveMark for what only shows a Chat: a failed read
+// answers LeaveNone. A check that refuses a write or keeps history uses
+// MayHaveLeft or LeaveMark instead.
+func (s *Store) LeaveState(chat string) string {
+	state, err := s.LeaveMark(chat)
+	if err != nil {
 		return LeaveNone
 	}
 	return state
+}
+
+// MayHaveLeft reports whether chat is marked left, or its mark could not be
+// read: a write's check refuses either.
+func (s *Store) MayHaveLeft(chat string) bool {
+	state, err := s.LeaveMark(chat)
+	return err != nil || state == Left
 }
 
 const chatCols = `id, receiver, name, kind, unread, last_ts, muted_until, tag, avatar, read_id, read_ts`

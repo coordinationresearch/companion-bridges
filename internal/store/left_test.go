@@ -184,3 +184,23 @@ func TestDeleteChatDropsTheLeaveMark(t *testing.T) {
 		t.Errorf("mark after DeleteChat: %q", s.LeaveState(leftGroup))
 	}
 }
+
+// A leave mark that can't be read is an error for LeaveMark, and counts as
+// left for MayHaveLeft, so a check that keeps history or refuses a write
+// fails closed. LeaveState, which only shows a Chat, answers LeaveNone.
+func TestALeaveMarkThatCannotBeReadCountsAsLeft(t *testing.T) {
+	s := openTemp(t)
+	leftFixture(t, s)
+	if mark, err := s.LeaveMark(leftGroup); err != nil || mark != LeaveNone || s.MayHaveLeft(leftGroup) {
+		t.Fatalf("no mark: %q, %v, %v", mark, err, s.MayHaveLeft(leftGroup))
+	}
+	if _, err := s.db.Exec(`ALTER TABLE left_chats RENAME COLUMN state TO state_gone`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LeaveMark(leftGroup); err == nil {
+		t.Error("an unreadable mark read without an error")
+	}
+	if !s.MayHaveLeft(leftGroup) || s.LeaveState(leftGroup) != LeaveNone {
+		t.Errorf("an unreadable mark: MayHaveLeft %v, LeaveState %q", s.MayHaveLeft(leftGroup), s.LeaveState(leftGroup))
+	}
+}

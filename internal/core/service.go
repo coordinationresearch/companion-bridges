@@ -53,6 +53,10 @@ type Build struct {
 
 // Service owns the data folder and answers every method.
 type Service struct {
+	// leaves holds a lock per Chat being left, by the Chat's ID, so one
+	// leave's refusal never clears the mark another leave of the Chat is
+	// counting on (chatsLeave).
+	leaves   sync.Map
 	dataDir  string
 	build    Build
 	networks map[string]Network
@@ -2116,7 +2120,9 @@ func (s *Service) messagesPage(ctx context.Context, params json.RawMessage) (any
 	if p.Older && sl.kept {
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
-	if p.Older {
+	// A Chat the account left answers from the store: asking the Network
+	// could make its room again, which reads as the account's return.
+	if p.Older && !sl.st.MayHaveLeft(chat) {
 		fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		fetched = sl.sess.FetchOlder(fetchCtx, chat) == nil
 		cancel()
@@ -2177,7 +2183,10 @@ func (s *Service) messagesGet(params json.RawMessage) (any, error) {
 func (s *Service) guardChat(sl *slot, chat string) error {
 	if chat == "" || sl.st.LeaveState(chat) == store.Left {
 		// A Chat the account left takes no write: the Network would refuse
-		// it, or deliver it to a group the account is no longer in.
+		// it, or deliver it to a group the account is no longer in. A mark
+		// that can't be read passes here, where a failing store would
+		// otherwise refuse a key's replay, and the Session refuses it
+		// before the Network (the bridge's deliver).
 		return protocol.Err(protocol.CodeNotOwnChat)
 	}
 	if sl.sess.IsOwnChat(chat) {
@@ -2245,7 +2254,7 @@ func (s *Service) guardReaction(ctx context.Context, message string, part *strin
 // leave.
 func (s *Service) guardLeave(sl *slot, chat string) error {
 	lv, ok := sl.sess.(Leaver)
-	if !ok || !LeavesOf(s.networks[sl.network]) || chat == "" || sl.st.LeaveState(chat) == store.Left || !lv.CanLeave(chat) {
+	if !ok || !LeavesOf(s.networks[sl.network]) || chat == "" || sl.st.MayHaveLeft(chat) || !lv.CanLeave(chat) {
 		return protocol.Err(protocol.CodeUnsupported)
 	}
 	return nil
@@ -2668,6 +2677,11 @@ func (s *Service) chatsLeave(ctx context.Context, params json.RawMessage) (any, 
 		}
 	}
 	return s.writeGated("chats.leave", p.Chat, p.Key, s.guardLeave, nil, func(sl *slot, chat string) (any, error) {
+		// One leave of a Chat at a time, from its mark to its answer, so a
+		// refusal clears only a mark no other leave is counting on.
+		lock, _ := s.leaves.LoadOrStore(p.Chat, &sync.Mutex{})
+		lock.(*sync.Mutex).Lock()
+		defer lock.(*sync.Mutex).Unlock()
 		made, err := sl.st.MarkLeaving(chat, time.Now().UnixMilli())
 		if err != nil {
 			// Without the mark a delete the Network reports could take the
