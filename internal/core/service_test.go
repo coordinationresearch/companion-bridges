@@ -769,18 +769,25 @@ func TestUnknownThingsGetFixedCodes(t *testing.T) {
 // signInAgain runs a whole sign-in for the fixture account and waits for it.
 func (h *harness) signInAgain() {
 	h.t.Helper()
-	h.ok("login.start", map[string]any{"network": "fake", "flow": "qr"})
+	login := h.ok("login.start", map[string]any{"network": "fake", "flow": "qr"})["login"]
 	h.fake.steps <- &Step{Type: StepComplete, Account: fakeAccount}
+	// The sign-in has ended once its last login.step is out: complete, or
+	// failed when the program undid it. That event follows everything the
+	// end does, an undone sign-in's folder removal among it. The list of
+	// sign-ins empties sooner, before that removal, so waiting on the list
+	// let a test see the undone folder still there.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		h.svc.mu.Lock()
-		n := len(h.svc.logins)
-		h.svc.mu.Unlock()
-		if n == 0 {
-			return
+		for _, item := range h.ok("events.since", map[string]any{"seq": 0, "limit": 5000})["events"].([]any) {
+			ev := item.(map[string]any)
+			data, _ := ev["data"].(map[string]any)
+			step, _ := data["step"].(map[string]any)
+			if ev["event"] == "login.step" && data["login"] == login && (step["type"] == StepComplete || step["type"] == StepFailed) {
+				return
+			}
 		}
 		if time.Now().After(deadline) {
-			h.t.Fatal("the sign-in did not complete")
+			h.t.Fatal("the sign-in did not end")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
