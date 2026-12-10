@@ -20,9 +20,10 @@ import (
 // Chats through chats.leave. WhatsApp, Instagram, LinkedIn, Slack and X are
 // five; Roam is none yet.
 type ChatLeaver interface {
-	// Leavable reports whether the account may leave portal, a group or a
-	// channel the Network sent, by the Network's own rule. The Session has
-	// already refused a one-to-one Chat and a message request.
+	// Leavable reports whether the account may leave portal, a Chat the
+	// Network sent, by the Network's own rule. The Session has already
+	// refused a message request, and a one-to-one Chat unless the Adapter is
+	// a OneToOneLeaver.
 	Leavable(portal *bridgev2.Portal) bool
 	// Leave takes the account out of portal at the Network. It runs in the
 	// portal's turn. A NotSent error says the Network surely did not take
@@ -35,17 +36,30 @@ func chatLeaver(ad Adapter) (ChatLeaver, bool) {
 	return l, ok
 }
 
+// OneToOneLeaver is a ChatLeaver whose Network lets the account leave a
+// one-to-one Chat too: X, where the leave deletes the conversation for the
+// account alone (the Owner's decision of 2026-12-10). Every other Network
+// leaves groups and channels only.
+type OneToOneLeaver interface {
+	LeavesOneToOne() bool
+}
+
+func leavesOneToOne(ad Adapter) bool {
+	l, ok := ad.(OneToOneLeaver)
+	return ok && l.LeavesOneToOne()
+}
+
 // Leaves implements core.LeaveScope.
 func (n *Network) Leaves() bool {
 	_, ok := chatLeaver(n.Adapter)
 	return ok
 }
 
-// CanLeave implements core.Leaver. The store must hold chat as a group, not
-// marked left, and bridgev2 must hold its portal with a room under the same
-// key, which it makes when the Network sends the Chat: a portal that is no
-// one-to-one Chat and no message request, and that the Adapter's rule lets
-// the account leave.
+// CanLeave implements core.Leaver. The store must hold chat, not marked
+// left, and bridgev2 must hold its portal with a room under the same key,
+// which it makes when the Network sends the Chat: a portal that is no
+// message request, no one-to-one Chat unless the Adapter leaves those
+// (OneToOneLeaver), and that the Adapter's rule lets the account leave.
 //
 // It is its own gate, not deliver's (allows): a leave is no message, and on
 // LinkedIn and X fitsSentChat lets only messages, reactions and read marks
@@ -66,12 +80,15 @@ func (s *Session) leavePortal(ctx context.Context, chat string) (*bridgev2.Porta
 		return nil, false
 	}
 	c, err := s.st.GetChat(chat)
-	if err != nil || c == nil || c.Kind != "group" || s.st.LeaveState(chat) == store.Left {
+	if err != nil || c == nil || (c.Kind != "group" && c.Kind != "dm") || s.st.LeaveState(chat) == store.Left {
 		return nil, false
 	}
 	key, _ := s.storedKey(chat)
 	portal := s.exactPortal(ctx, key)
-	if portal == nil || portal.MessageRequest || portal.RoomType == database.RoomTypeDM {
+	if portal == nil || portal.MessageRequest {
+		return nil, false
+	}
+	if (c.Kind == "dm" || portal.RoomType == database.RoomTypeDM) && !leavesOneToOne(s.ad) {
 		return nil, false
 	}
 	return portal, lv.Leavable(portal)

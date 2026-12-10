@@ -553,9 +553,10 @@ type Deleter interface {
 // at the Network (chats.leave). A Session that is not one answers
 // chats.leave with unsupported before the key is used.
 type Leaver interface {
-	// CanLeave reports whether the account may leave chat now: a group or
-	// a channel the Network sent to this sign-in, of a kind its Network
-	// lets the account leave, never a one-to-one Chat or a message request.
+	// CanLeave reports whether the account may leave chat now: a Chat the
+	// Network sent to this sign-in, of a kind its Network lets the account
+	// leave (a group or a channel, and on X a one-to-one Chat too), never a
+	// message request.
 	CanLeave(chat string) bool
 	// Leave takes the account out of chat at the Network. A NotSent error
 	// says the Network surely did not take it; any other error leaves the

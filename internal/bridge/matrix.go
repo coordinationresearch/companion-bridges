@@ -202,7 +202,7 @@ func (m *matrix) memberFor(mxid id.UserID) (store.Member, bool) {
 // setMember records that one member joined or left a Chat. The account
 // itself joining a Chat it left through chats.leave means the Network put
 // it back: the leave mark clears, and a Chat that was no longer listed is
-// announced as created again.
+// announced as created again. A new message there does the same (insert).
 func (m *matrix) setMember(chat string, mxid id.UserID, in bool) {
 	who, ok := m.memberFor(mxid)
 	if !ok {
@@ -797,6 +797,10 @@ func (in *ingest) insert(msg store.Message, ts time.Time) error {
 		m.calls.hit("message already stored")
 	default:
 		m.calls.hit("message stored")
+		// A new message in a Chat the account left means it is in the
+		// Chat again: someone wrote in a one-to-one Chat X deleted for the
+		// account, or the account was put back in a group.
+		m.returned(in.chat)
 		if !in.quiet {
 			m.sink.MessageNew(msg)
 		}

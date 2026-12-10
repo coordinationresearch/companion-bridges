@@ -111,9 +111,10 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   deletes nothing there, apart from LinkedIn's Chats above. This is the
   Owner's decision of 2026-12-06.
 - Leaves a group or a channel through `chats.leave` on WhatsApp (groups and
-  Channels), Instagram, LinkedIn and X (groups), and Slack (channels), and
-  keeps the Chat's history (see "Leaving a Chat" below). It leaves no
-  one-to-one Chat, and nothing on Roam.
+  Channels), Instagram and LinkedIn (groups), Slack (channels) and X (groups
+  and one-to-one Chats, the Owner's decision of 2026-12-10), and keeps the
+  Chat's history (see "Leaving a Chat" below). It leaves no one-to-one Chat
+  elsewhere, and nothing on Roam.
 - Passes on when someone else starts or stops typing in a stored Chat, on
   every Network, as a `typing` live line that is never stored (decision of
   2026-12-07; see "Live lines" below). It sends no typing of its own.
@@ -630,8 +631,9 @@ These fields are all optional additions to protocol 2.
   a DM is `kind: "dm"`. A channel that becomes a group DM, or back, sends
   `chat.changed` with the reason `kind`.
 - `can_leave: true`, on both, marks a Chat `chats.leave` may leave now: a
-  group or a channel of a kind its Network leaves, that is not a message
-  request. Absent when false, and always on a one-to-one Chat.
+  group or a channel of a kind its Network leaves, or on X a one-to-one
+  Chat, that is not a message request. Absent when false, and on every
+  other Network's one-to-one Chats.
 - `left: true`, on `chats.get`, marks a Chat the account left through
   `chats.leave`. `chats.list` leaves such a Chat out.
 - `unread_mentions`, on Slack and Roam only and on every Chat there, counts the Chat's
@@ -999,7 +1001,8 @@ The error codes are the constants in `internal/protocol/protocol.go`.
 ### Leaving a Chat
 
 `chats.leave` takes the account out of a group or a channel at the Network,
-under a write key like every write.
+under a write key like every write. On X it also takes a one-to-one Chat,
+which it deletes for the account alone.
 
     request   {"method": "chats.leave", "params": {"chat": "whatsapp##15555550100##120363000000000001@g.us", "key": "k-3"}}
     answer    {"method": "chats.leave", "status": "done"}
@@ -1011,7 +1014,7 @@ under a write key like every write.
   account answers `not_signed_in`, a Chat that can't be left `unsupported`,
   and a missing key `key_required`. None of these uses the key.
 - A Chat can't be left when its Network leaves nothing (`hello`'s `leave`),
-  when it is one-to-one, a message request, one the store does not hold, or
+  when it is one-to-one on any Network but X, a message request, one the store does not hold, or
   one the account already left, or when the Network's own rule refuses it:
   Slack leaves channels and no group DM.
 - `done` says the Network took the leave. The Chat is marked left,
@@ -1027,8 +1030,9 @@ under a write key like every write.
   It is marked leaving from before the Network is asked, so when the Network
   then reports the Chat deleted, as X does after a leave, its history stays
   and it is marked left and goes once.
-- When the Network puts the account back, by sending it as a member again or
-  sending the Chat again after deleting it, the mark clears and the Chat
+- When the Network puts the account back, by sending it as a member again,
+  sending the Chat again after deleting it, or sending a new message in it
+  (someone writing again in a one-to-one Chat X deleted), the mark clears and the Chat
   comes back with `chat.changed` and the reason `created`. A sign-in again
   keeps a kept Chat left unless the new sign-in brought it again.
 
@@ -1047,7 +1051,9 @@ leave updates it:
 - Slack: the connector's membership handling, which leaves the channel
   (`conversations.leave`). Slack refuses a leave of the default channel.
 - X: the connector's chat delete for the account alone, which is how X
-  leaves a group.
+  leaves a group, and deletes a one-to-one conversation for the account
+  without touching the other person's copy. `xLeavable` in `x.go` is X's
+  whole rule.
 - Roam: none. Its connector has no leave yet.
 
 ### LinkedIn

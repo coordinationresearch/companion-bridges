@@ -45,6 +45,7 @@ func (c *liClient) HandleMatrixDeleteChat(_ context.Context, msg *bridgev2.Matri
 type xLeaveFixture struct{ liFixture }
 
 func (xLeaveFixture) Leavable(portal *bridgev2.Portal) bool { return X{}.Leavable(portal) }
+func (xLeaveFixture) LeavesOneToOne() bool                  { return X{}.LeavesOneToOne() }
 func (xLeaveFixture) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) error {
 	return X{}.Leave(ctx, login, portal)
 }
@@ -153,37 +154,61 @@ func TestLeaveRefusals(t *testing.T) {
 	}
 }
 
-// X leaves a group by the connector's chat delete for the account alone,
-// past deliver's gate, and bridgev2's portal and room stay, so the Chat's
-// history is not deleted by the program's own call.
-func TestXLeavesAGroupByDeletingItForTheAccount(t *testing.T) {
+// X leaves a group, and a one-to-one Chat (the Owner's decision of
+// 2026-12-10), by the connector's chat delete for the account alone, past
+// deliver's gate. bridgev2's portal and room stay, so the Chat's history is
+// not deleted by the program's own call. A message request stays shut.
+func TestXLeavesAGroupAndAOneToOneChatByDeletingThemForTheAccount(t *testing.T) {
 	ctx := context.Background()
 	sess, conn, st := openLinkedIn(t)
 	sess.ad = xLeaveFixture{liFixture{conn: conn}}
 	const group = "g5550000099"
 	key := networkid.PortalKey{ID: group, Receiver: liAccount}
 	addGroup(t, sess, key, database.RoomTypeGroupDM)
-	if !sess.CanLeave(group) || sess.CanLeave(liChat) {
+	dmKey := networkid.PortalKey{ID: liChat, Receiver: liAccount}
+	if !sess.CanLeave(group) || !sess.CanLeave(liChat) {
 		t.Fatalf("CanLeave: group %v, one-to-one %v", sess.CanLeave(group), sess.CanLeave(liChat))
 	}
-	if err := sess.Leave(ctx, group); err != nil {
-		t.Fatalf("leave: %v", err)
+	for _, chat := range []string{group, liChat} {
+		if err := sess.Leave(ctx, chat); err != nil {
+			t.Fatalf("leave %s: %v", chat, err)
+		}
 	}
 	conn.mu.Lock()
 	deletes := conn.chatDeletes
 	conn.mu.Unlock()
-	if len(deletes) != 1 || deletes[0].Content.DeleteForEveryone || deletes[0].Portal.PortalKey != key {
+	if len(deletes) != 2 || deletes[0].Content.DeleteForEveryone || deletes[1].Content.DeleteForEveryone ||
+		deletes[0].Portal.PortalKey != key || deletes[1].Portal.PortalKey != dmKey {
 		t.Fatalf("the connector got %+v", deletes)
 	}
-	if sess.exactPortal(ctx, key) == nil {
-		t.Error("the leave deleted bridgev2's portal")
+	for _, k := range []networkid.PortalKey{key, dmKey} {
+		if sess.exactPortal(ctx, k) == nil {
+			t.Errorf("the leave deleted bridgev2's portal %s", k.ID)
+		}
+		if c, _ := st.GetChat(string(k.ID)); c == nil {
+			t.Errorf("the leave deleted the Chat %s", k.ID)
+		}
 	}
-	if c, _ := st.GetChat(group); c == nil {
-		t.Error("the leave deleted the Chat")
+	dm := sess.exactPortal(ctx, dmKey)
+	dm.MessageRequest = true
+	if err := dm.Save(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if !xLeavable(&bridgev2.Portal{Portal: &database.Portal{RoomType: database.RoomTypeGroupDM}}) ||
-		xLeavable(&bridgev2.Portal{Portal: &database.Portal{RoomType: database.RoomTypeDM}}) {
-		t.Error("X's rule: groups only")
+	if sess.CanLeave(liChat) {
+		t.Error("a one-to-one message request can be left")
+	}
+	for typ, want := range map[database.RoomType]bool{database.RoomTypeGroupDM: true, database.RoomTypeDM: true, database.RoomTypeDefault: true, database.RoomTypeSpace: false} {
+		if xLeavable(&bridgev2.Portal{Portal: &database.Portal{RoomType: typ}}) != want {
+			t.Errorf("X's rule for %q: want %v", typ, want)
+		}
+	}
+	if !(X{}).LeavesOneToOne() {
+		t.Error("X leaves no one-to-one Chat")
+	}
+	for _, ad := range []Adapter{WhatsApp{}, NewInstagram(), LinkedIn{}, Slack{}} {
+		if leavesOneToOne(ad) {
+			t.Errorf("%s leaves one-to-one Chats", ad.Name())
+		}
 	}
 }
 
@@ -314,6 +339,25 @@ func TestHistoryKeptAfterALeaveWhoseAnswerWasLost(t *testing.T) {
 		t.Errorf("state %q, events %v", m.st.LeaveState(group), sink.events)
 	}
 
+	// The same holds for a one-to-one Chat X deleted for the account.
+	dmRoom := m.GenerateDeterministicRoomID(networkid.PortalKey{ID: "5550000001-5550000002"})
+	if _, err := m.BotIntent().CreateRoom(ctx, &mautrix.ReqCreateRoom{IsDirect: true, BeeperLocalRoomID: dmRoom}); err != nil {
+		t.Fatal(err)
+	}
+	e1, x1 := textEvent(m, m.GhostIntent(fixtureOther).GetMXID(), "d1", "fixture dm", 1000)
+	if _, err := m.BatchSend(ctx, dmRoom, &mautrix.ReqBeeperBatchSend{Forward: true, Events: []*event.Event{e1}}, []*bridgev2.MatrixSendExtra{x1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.st.MarkLeaving("5550000001-5550000002", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.BotIntent().DeleteRoom(ctx, dmRoom, false); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := m.st.GetMessage("5550000001-5550000002", "d1", ""); msg == nil || m.st.LeaveState("5550000001-5550000002") != store.Left {
+		t.Errorf("the one-to-one Chat after the delete: %+v, %q", msg, m.st.LeaveState("5550000001-5550000002"))
+	}
+
 	// Without a leave the Network's delete still deletes the Chat.
 	other := standInGroup(t, m, "g5550000097")
 	if err := m.BotIntent().DeleteRoom(ctx, other, false); err != nil {
@@ -366,5 +410,19 @@ func TestALeftChatReturnsWhenTheNetworkPutsTheAccountBack(t *testing.T) {
 	}
 	if msg, _ := m.st.GetMessage(group, "g1", ""); msg == nil {
 		t.Error("the returned Chat lost its history")
+	}
+
+	// A new message in a left Chat, as when someone writes again in a
+	// one-to-one Chat X deleted for the account.
+	if _, err := m.st.MarkLeft(group, 3); err != nil {
+		t.Fatal(err)
+	}
+	sink.reset()
+	e2, x2 := textEvent(m, m.GhostIntent(fixtureOther).GetMXID(), "g2", "fixture two", 2000)
+	if _, err := m.GhostIntent(fixtureOther).SendMessage(ctx, room, e2.Type, &e2.Content, x2); err != nil {
+		t.Fatal(err)
+	}
+	if m.st.LeaveState(group) != store.LeaveNone || sink.count("chat created") != 1 || sink.count("new") != 1 {
+		t.Errorf("a new message: state %q, events %v", m.st.LeaveState(group), sink.events)
 	}
 }
