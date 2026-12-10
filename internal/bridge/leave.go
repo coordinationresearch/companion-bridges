@@ -13,6 +13,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
 // ChatLeaver is an Adapter whose Network lets the account leave some of its
@@ -78,6 +79,9 @@ func (s *Session) CanLeave(chat string) bool {
 	if !ok {
 		return false
 	}
+	if s.st.MayHaveLeft(chat) {
+		return false
+	}
 	_, err := s.readLogin(ctx, login, portal)
 	return err == nil
 }
@@ -91,7 +95,7 @@ func (s *Session) leavePortal(ctx context.Context, chat string, made bool) (*bri
 		return nil, false
 	}
 	c, err := s.st.GetChat(chat)
-	if err != nil || c == nil || (c.Kind != "group" && c.Kind != "dm") || s.st.MayHaveLeft(chat) {
+	if err != nil || c == nil || (c.Kind != "group" && c.Kind != "dm") {
 		return nil, false
 	}
 	key, _ := s.storedKey(chat)
@@ -108,14 +112,21 @@ func (s *Session) leavePortal(ctx context.Context, chat string, made bool) (*bri
 	return portal, lv.Leavable(portal)
 }
 
-// Leave implements core.Leaver. It runs whole in the portal's turn of
-// bridgev2's queue (inTurn), as Delete does, and hands the Adapter the
-// leave there, through the sign-in bridgev2 counts in the Chat (readLogin).
+// Leave implements core.Leaver. It holds the Chat's leave gate for
+// writing (chatLock), so every write waits for it (gated), and runs in the
+// portal's turn of bridgev2's queue (inTurn), as Delete does, so the
+// Network's own events about the Chat come before or after it, never
+// between. The Chat's leave mark lives whole in that turn: made just before
+// the Adapter takes the leave, through the sign-in bridgev2 counts in the
+// Chat (readLogin), then confirmed with gone once, cleared after a sure
+// refusal of a leave that made it, or timed to now when the answer was
+// lost. The lock order is always the gate, then the turn.
+//
 // It never goes through bridgev2's own membership handling, which drops a
 // leave the bridge's settings don't bridge, nor its chat delete, which
 // deletes the portal and the room, and with the room the Chat's history.
 // bridgev2's portal stays: the Network's own report of the leave updates it.
-func (s *Session) Leave(ctx context.Context, chat string, left func()) error {
+func (s *Session) Leave(ctx context.Context, chat string) error {
 	lv, ok := chatLeaver(s.ad)
 	if !ok {
 		return core.NotSent(errors.New("this Network leaves no Chat"))
@@ -124,8 +135,6 @@ func (s *Session) Leave(ctx context.Context, chat string, left func()) error {
 	if err != nil {
 		return err
 	}
-	// The whole leave holds the Chat's lock, so a write deliver took in
-	// meanwhile waits and then finds the Chat left.
 	lock := s.chatLock(chat)
 	lock.Lock()
 	defer lock.Unlock()
@@ -145,11 +154,42 @@ func (s *Session) Leave(ctx context.Context, chat string, left func()) error {
 		if _, err := s.readLogin(ctx, login, portal); err != nil {
 			return core.NotSent(err)
 		}
-		if err := lv.Leave(ctx, login, portal); err != nil {
-			return err
+		state, _, err := s.st.LeaveMark(chat)
+		switch {
+		case err != nil:
+			return core.NotSent(fmt.Errorf("the leave mark can't be read: %w", err))
+		case state == store.Left:
+			return core.NotSent(errors.New("the account already left this Chat"))
 		}
-		left()
-		return nil
+		// A Leaving mark is an earlier leave whose answer was lost; this one
+		// tries again under it, and leaves it as it is on a refusal.
+		made, err := s.st.MarkLeaving(chat, time.Now().UnixMilli())
+		if err != nil {
+			// Without the mark a delete the Network reports could take the
+			// Chat's history, so nothing goes out.
+			return core.NotSent(err)
+		}
+		err = lv.Leave(ctx, login, portal)
+		switch {
+		case err == nil:
+			was, err := s.st.ConfirmLeave(chat, time.Now().UnixMilli())
+			if err != nil {
+				// The Network took the leave, so the answer is still done.
+				// The Chat stays marked leaving and listed: the Network's
+				// report of the leave, or another leave, stores it.
+				s.mx.calls.hit("leave not stored")
+			} else if was == store.Leaving {
+				s.mx.sink.ChatGone(chat)
+			}
+		case core.IsNotSent(err):
+			if made {
+				s.st.ClearLeaving(chat)
+			}
+		default:
+			// Only evidence newer than this try brings the Chat back.
+			s.st.TouchLeaving(chat, time.Now().UnixMilli())
+		}
+		return err
 	})
 }
 

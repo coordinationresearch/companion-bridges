@@ -417,31 +417,45 @@ func (s *Store) IsCreated(chat string) bool {
 	return n > 0
 }
 
-// What a Chat's leave mark says (LeaveState).
+// What a Chat's leave mark says (LeaveMark). The mark's whole life runs in
+// the Chat's turn of the Session's queue, under its leave gate: made just
+// before the Network is asked, confirmed, cleared or timed after its
+// answer there, and dropped only by evidence from the Network newer than
+// the mark's time (Return).
 const (
 	// LeaveNone: the account has not left the Chat through chats.leave.
 	LeaveNone = ""
-	// Leaving: a chats.leave began and its outcome is not known. The Chat is
-	// still listed, and a delete the Network reports keeps its history.
+	// Leaving: a chats.leave reached the Network and its outcome is not
+	// known. The Chat is still listed and takes writes, and a delete the
+	// Network reports keeps its history.
 	Leaving = "leaving"
-	// Left: the Network took the leave, or deleted the Chat after one began.
-	// The Chat is no longer listed, and its history stays.
+	// Left: the Network took the leave, or reported the account out after
+	// one began. The Chat is no longer listed, takes no write, and keeps its
+	// history.
 	Left = "left"
 )
 
 // MarkLeaving records that a chats.leave of chat is about to reach the
-// Network, and reports whether this call made the mark. A Chat already
-// marked, by an earlier leave whose answer was lost, keeps its mark, and
-// only the leave that made a mark may clear it (ClearLeaving).
+// Network, at ts in milliseconds, and reports whether this call made the
+// mark. A Chat already marked, by an earlier leave whose answer was lost,
+// keeps its mark, and only the leave that made a mark clears it
+// (ClearLeaving).
 func (s *Store) MarkLeaving(chat string, ts int64) (bool, error) {
 	return changed(s.db.Exec(`INSERT INTO left_chats (chat, state, ts) VALUES (?, ?, ?) ON CONFLICT (chat) DO NOTHING`, chat, Leaving, ts))
 }
 
-// ConfirmLeave records that the account is out of chat, the Network having
-// taken a leave or reported it, and drops the account from the Chat's
-// members, in one transaction. It returns the mark it found: a Chat with no
-// mark, which the Network put the account back in since the leave began,
-// is left as it is.
+// TouchLeaving moves a Leaving mark's time to ts, after a leave whose
+// answer was lost: only evidence newer than the last try brings the Chat
+// back (Return).
+func (s *Store) TouchLeaving(chat string, ts int64) error {
+	_, err := s.db.Exec(`UPDATE left_chats SET ts = ? WHERE chat = ? AND state = ?`, ts, chat, Leaving)
+	return err
+}
+
+// ConfirmLeave records that the account is out of chat, at ts in
+// milliseconds, the Network having taken a leave or reported it, and drops
+// the account from the Chat's members, in one transaction. It returns the
+// mark it found; a Chat with no mark is left as it is.
 func (s *Store) ConfirmLeave(chat string, ts int64) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -463,60 +477,69 @@ func (s *Store) ConfirmLeave(chat string, ts int64) (string, error) {
 	return was, tx.Commit()
 }
 
-// MarkLeft records that the account has left chat, and reports whether
-// the mark changed: false when the Chat was already marked left.
-func (s *Store) MarkLeft(chat string, ts int64) (bool, error) {
-	return changed(s.db.Exec(`INSERT INTO left_chats (chat, state, ts) VALUES (?, ?, ?)
-		ON CONFLICT (chat) DO UPDATE SET state = excluded.state, ts = excluded.ts WHERE state != excluded.state`, chat, Left, ts))
-}
-
 // ClearLeaving drops a leave mark that is still Leaving, as when the
-// Network surely refused the leave. A Left mark stays.
+// Network surely refused the leave that made it. A Left mark stays.
 func (s *Store) ClearLeaving(chat string) error {
 	_, err := s.db.Exec(`DELETE FROM left_chats WHERE chat = ? AND state = ?`, chat, Leaving)
 	return err
 }
 
-// ClearLeave drops chat's leave mark, whatever it says, as when the
-// Network puts the account back in the Chat. It returns the mark it
-// dropped, or LeaveNone.
-func (s *Store) ClearLeave(chat string) (string, error) {
-	state := s.LeaveState(chat)
-	if state == LeaveNone {
+// Return drops chat's leave mark when ts, the time of evidence from the
+// Network that the account is in the Chat, is newer than the mark, and
+// puts self back among its members, in one transaction. A zero ts is never
+// a return. It returns the mark it dropped, or LeaveNone when it dropped
+// none. self with no ID drops the mark and adds no member.
+func (s *Store) Return(chat string, self Member, ts int64) (string, error) {
+	if ts <= 0 {
 		return LeaveNone, nil
 	}
-	if _, err := s.db.Exec(`DELETE FROM left_chats WHERE chat = ?`, chat); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return LeaveNone, err
 	}
-	return state, nil
-}
-
-// LeftAt is when the account left chat, in milliseconds, and false when
-// chat is not marked left.
-func (s *Store) LeftAt(chat string) (int64, bool) {
-	var ts int64
-	if err := s.db.QueryRow(`SELECT ts FROM left_chats WHERE chat = ? AND state = ?`, chat, Left).Scan(&ts); err != nil {
-		return 0, false
+	defer tx.Rollback()
+	var was string
+	var at int64
+	if err := tx.QueryRow(`SELECT state, ts FROM left_chats WHERE chat = ?`, chat).Scan(&was, &at); err == sql.ErrNoRows {
+		return LeaveNone, nil
+	} else if err != nil {
+		return LeaveNone, err
 	}
-	return ts, true
-}
-
-// LeaveMark is chat's leave mark: LeaveNone, Leaving or Left, or the error
-// that kept it from being read.
-func (s *Store) LeaveMark(chat string) (string, error) {
-	var state string
-	err := s.db.QueryRow(`SELECT state FROM left_chats WHERE chat = ?`, chat).Scan(&state)
-	if err == sql.ErrNoRows {
+	if ts <= at {
 		return LeaveNone, nil
 	}
-	return state, err
+	if _, err := tx.Exec(`DELETE FROM left_chats WHERE chat = ?`, chat); err != nil {
+		return LeaveNone, err
+	}
+	if self.ID != "" {
+		if _, err := tx.Exec(`DELETE FROM members WHERE chat = ? AND is_self = 1 AND member != ?`, chat, self.ID); err != nil {
+			return LeaveNone, err
+		}
+		if _, err := tx.Exec(`INSERT INTO members (chat, member, is_self) SELECT ?1, ?2, 1 WHERE `+chatExists+`
+			ON CONFLICT (chat, member) DO UPDATE SET is_self = 1`, chat, self.ID); err != nil {
+			return LeaveNone, err
+		}
+	}
+	return was, tx.Commit()
 }
 
-// LeaveState is LeaveMark for what only shows a Chat: a failed read
+// LeaveMark is chat's leave mark, LeaveNone, Leaving or Left, and its time
+// in milliseconds, or the error that kept it from being read.
+func (s *Store) LeaveMark(chat string) (string, int64, error) {
+	var state string
+	var ts int64
+	err := s.db.QueryRow(`SELECT state, ts FROM left_chats WHERE chat = ?`, chat).Scan(&state, &ts)
+	if err == sql.ErrNoRows {
+		return LeaveNone, 0, nil
+	}
+	return state, ts, err
+}
+
+// LeaveState is LeaveMark's state for what only shows a Chat: a failed read
 // answers LeaveNone. A check that refuses a write or keeps history uses
 // MayHaveLeft or LeaveMark instead.
 func (s *Store) LeaveState(chat string) string {
-	state, err := s.LeaveMark(chat)
+	state, _, err := s.LeaveMark(chat)
 	if err != nil {
 		return LeaveNone
 	}
@@ -524,9 +547,9 @@ func (s *Store) LeaveState(chat string) string {
 }
 
 // MayHaveLeft reports whether chat is marked left, or its mark could not be
-// read: a write's check refuses either.
+// read: a write's gate refuses either.
 func (s *Store) MayHaveLeft(chat string) bool {
-	state, err := s.LeaveMark(chat)
+	state, _, err := s.LeaveMark(chat)
 	return err != nil || state == Left
 }
 

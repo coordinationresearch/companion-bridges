@@ -53,10 +53,6 @@ type Build struct {
 
 // Service owns the data folder and answers every method.
 type Service struct {
-	// leaves holds a lock per Chat being left, by the Chat's ID, so one
-	// leave's refusal never clears the mark another leave of the Chat is
-	// counting on (chatsLeave).
-	leaves   sync.Map
 	dataDir  string
 	build    Build
 	networks map[string]Network
@@ -106,9 +102,13 @@ type slot struct {
 	// Session is a KeptSession, and it never changes for the slot's life.
 	kept bool
 
-	mu          sync.Mutex
-	state       string
-	code        string
+	mu    sync.Mutex
+	state string
+	code  string
+	// chatEvents orders a Chat's changes against its going: ChatChanged
+	// holds it from its read of the leave mark to its emit, and ChatGone
+	// for its emit, so no change of a Chat follows its gone.
+	chatEvents  sync.Mutex
 	account     string
 	loginID     string
 	loginCancel context.CancelFunc
@@ -1167,11 +1167,15 @@ func (sl *slot) State(state, code string) {
 
 // ChatChanged implements Sink. A Chat the account left sends nothing: a
 // change the Network reports after the leave would list it again. The
-// Network putting the account back clears the mark first (ClearLeave), so
-// that Chat's created goes out.
+// Network putting the account back clears the mark first (store.Return), so
+// that Chat's created goes out. The Session stores a leave before it calls
+// ChatGone, so a change either goes out before the gone or finds the Chat
+// left (chatEvents).
 func (sl *slot) ChatChanged(chat, reason string) {
 	defer safe.Catch("an event from the Network")
 	sl.sink(func() {
+		sl.chatEvents.Lock()
+		defer sl.chatEvents.Unlock()
 		c, err := sl.st.GetChat(chat)
 		if err != nil || c == nil || sl.st.LeaveState(chat) == store.Left {
 			return
@@ -1188,6 +1192,8 @@ func (sl *slot) ChatChanged(chat, reason string) {
 func (sl *slot) ChatGone(chat string) {
 	defer safe.Catch("an event from the Network")
 	sl.sink(func() {
+		sl.chatEvents.Lock()
+		defer sl.chatEvents.Unlock()
 		sl.emit("chat.changed", map[string]any{"chat": map[string]any{"id": chatID(sl.network, sl.accountName(), chat)}, "reason": "gone"})
 	})
 }
@@ -2660,62 +2666,37 @@ func (s *Service) chatsLeave(ctx context.Context, params json.RawMessage) (any, 
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
-	sl, chat, err := s.slotForChat(p.Chat)
-	if err != nil {
-		return nil, err
-	}
-	if account := sl.accountName(); p.Key != "" && account != "" {
-		w, err := s.writes.Get(sl.network, account, p.Key)
-		if err != nil {
-			return nil, err
-		}
-		if w != nil {
-			if w.Method != "chats.leave" || w.Chat != chat {
-				return nil, protocol.Err(protocol.CodeKeyReused)
-			}
-			return writeStatus(w), nil
-		}
-	}
-	return s.writeGated("chats.leave", p.Chat, p.Key, s.guardLeave, nil, func(sl *slot, chat string) (any, error) {
-		// One leave of a Chat at a time, from its mark to its answer, so a
-		// refusal clears only a mark no other leave is counting on.
-		lock, _ := s.leaves.LoadOrStore(p.Chat, &sync.Mutex{})
-		lock.(*sync.Mutex).Lock()
-		defer lock.(*sync.Mutex).Unlock()
-		made, err := sl.st.MarkLeaving(chat, time.Now().UnixMilli())
-		if err != nil {
-			// Without the mark a delete the Network reports could take the
-			// Chat's history, so nothing goes out.
-			return nil, NotSent(err)
-		}
-		// left runs in the Chat's turn, before a later return to the Chat
-		// is stored: the account comes off the members, and a member list
-		// that holds it again means it was put back.
-		left := func() {
-			was, err := sl.st.ConfirmLeave(chat, time.Now().UnixMilli())
-			if err != nil {
-				// The Network took the leave, so the answer is still done.
-				// The Chat stays marked leaving and listed: the Network's
-				// later report of the leave, or a leave under a new key,
-				// stores it, and gone goes out then.
-				s.logf("a leave was not stored")
-				return
-			}
-			if was == store.Leaving {
-				sl.ChatGone(chat)
-			}
-		}
-		err = sl.sess.(Leaver).Leave(context.WithoutCancel(ctx), chat, left)
-		if IsNotSent(err) && made {
-			// A mark an earlier leave made stays: that leave's answer was
-			// lost, and the Network may yet report it taken.
-			sl.st.ClearLeaving(chat)
-		}
-		if err != nil {
+	// The Session owns the leave mark: it makes, confirms or clears it in
+	// the Chat's turn, around the Network's answer (Leaver).
+	res, err := s.writeGated("chats.leave", p.Chat, p.Key, s.guardLeave, nil, func(sl *slot, chat string) (any, error) {
+		if err := sl.sess.(Leaver).Leave(context.WithoutCancel(ctx), chat); err != nil {
 			return nil, err
 		}
 		return map[string]any{}, nil
 	})
+	if err == nil || p.Key == "" {
+		return res, err
+	}
+	// A refusal before the key is used: a key seen before answers what it
+	// did, since the first leave makes the Chat one that can't be left. A
+	// key's record never goes away, so looking after the refusal finds one
+	// that a leave under the same key finished meanwhile.
+	sl, chat, slotErr := s.slotForChat(p.Chat)
+	if slotErr != nil {
+		return nil, err
+	}
+	account := sl.accountName()
+	if account == "" {
+		return nil, err
+	}
+	w, getErr := s.writes.Get(sl.network, account, p.Key)
+	if getErr != nil || w == nil {
+		return nil, err
+	}
+	if w.Method != "chats.leave" || w.Chat != chat {
+		return nil, protocol.Err(protocol.CodeKeyReused)
+	}
+	return writeStatus(w), nil
 }
 
 func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, error) {

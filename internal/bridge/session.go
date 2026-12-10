@@ -981,17 +981,15 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 // reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that is
 // a message request is refused whatever else holds.
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
-	if key, ok := portalKeyFor(evt.RoomID); ok && s.st != nil {
-		// A write that came in while a leave of the Chat was waiting on the
-		// Network goes after it, and not at all once the account is out:
-		// on X it would bring back the conversation the leave deleted.
-		lock := s.chatLock(string(key.ID))
-		lock.RLock()
-		defer lock.RUnlock()
-		if s.st.MayHaveLeft(string(key.ID)) {
-			return core.NotSent(errNotOwnChat)
-		}
+	key, ok := portalKeyFor(evt.RoomID)
+	if !ok {
+		return s.deliverNow(ctx, login, evt)
 	}
+	return s.gated(string(key.ID), func() error { return s.deliverNow(ctx, login, evt) })
+}
+
+// deliverNow is deliver once the Chat's leave gate lets the write through.
+func (s *Session) deliverNow(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
 	if !s.allows(ctx, login, evt) {
 		return core.NotSent(errNotOwnChat)
 	}
@@ -1008,8 +1006,27 @@ func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *e
 	return nil
 }
 
-// chatLock is chat's lock between a leave and the writes deliver hands
-// bridgev2.
+// gated runs a write to chat under the Chat's leave gate, held for reading:
+// a write that came in while a leave waited on the Network goes after it,
+// and not at all once the account is out, which on X would bring back the
+// conversation the leave deleted. A Chat whose mark can't be read takes no
+// write; one whose leave is still unsure takes them. Every write that
+// reaches the connector goes through it: deliver, Delete and MarkRead.
+func (s *Session) gated(chat string, write func() error) error {
+	if s.st == nil {
+		return write()
+	}
+	lock := s.chatLock(chat)
+	lock.RLock()
+	defer lock.RUnlock()
+	if s.st.MayHaveLeft(chat) {
+		return core.NotSent(errNotOwnChat)
+	}
+	return write()
+}
+
+// chatLock is chat's leave gate: a leave holds it for writing, and every
+// write (gated) for reading. It is always taken before the portal's turn.
 func (s *Session) chatLock(chat string) *sync.RWMutex {
 	lock, _ := s.leaving.LoadOrStore(chat, &sync.RWMutex{})
 	return lock.(*sync.RWMutex)
@@ -1430,6 +1447,11 @@ func (s *Session) Edit(ctx context.Context, chat string, target store.Message, t
 // then refused as one to a message bridgev2 does not hold, and the Network's
 // own report of the removal finds nothing left to remove a second time.
 func (s *Session) Delete(ctx context.Context, chat string, target store.Message) error {
+	return s.gated(chat, func() error { return s.delete(ctx, chat, target) })
+}
+
+// delete is Delete under the Chat's leave gate.
+func (s *Session) delete(ctx context.Context, chat string, target store.Message) error {
 	remover, ok := s.remover()
 	if !ok {
 		return core.NotSent(errors.New("this Network takes no deletes"))
@@ -1509,6 +1531,11 @@ func (s *Session) Delete(ctx context.Context, chat string, target store.Message)
 // never saw, such as one kept history brought back. A record in another Chat
 // is refused either way.
 func (s *Session) MarkRead(ctx context.Context, chat string, upTo *store.Message, cutoff bool) error {
+	return s.gated(chat, func() error { return s.markRead(ctx, chat, upTo, cutoff) })
+}
+
+// markRead is MarkRead under the Chat's leave gate.
+func (s *Session) markRead(ctx context.Context, chat string, upTo *store.Message, cutoff bool) error {
 	login, err := s.ready()
 	if err != nil {
 		return err

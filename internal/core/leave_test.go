@@ -21,53 +21,6 @@ const (
 	leaveGroupID = "fake##" + fakeAccount + "##" + leaveGroup
 )
 
-// leaveNet is the fake as a Network that leaves groups. leaveErr is how it
-// answers a leave.
-type leaveNet struct {
-	*fakeNet
-	leaveErr *error
-}
-
-func (n leaveNet) Leaves() bool { return true }
-
-func (n leaveNet) Open(ctx context.Context, dir string, st *store.Store, sink Sink) (Session, error) {
-	s, err := n.fakeNet.Open(ctx, dir, st, sink)
-	if err != nil {
-		return nil, err
-	}
-	return leaveSess{fakeSess: s.(*fakeSess), err: n.leaveErr}, nil
-}
-
-type leaveSess struct {
-	*fakeSess
-	err *error
-}
-
-// CanLeave is the bridge's rule on the fake: a stored group not left.
-func (s leaveSess) CanLeave(chat string) bool {
-	c, err := s.st.GetChat(chat)
-	return err == nil && c != nil && c.Kind == "group" && s.st.LeaveState(chat) != store.Left
-}
-
-// leaveHook, when a test sets it, answers each leave in place of leaveErr.
-var leaveHook func(left func()) error
-
-func (s leaveSess) Leave(ctx context.Context, chat string, left func()) error {
-	s.net.note("leave " + chat)
-	if leaveHook != nil {
-		return leaveHook(left)
-	}
-	if *s.err == nil {
-		left()
-	}
-	return *s.err
-}
-
-func (s leaveSess) FetchOlder(ctx context.Context, chat string) error {
-	s.net.note("older " + chat)
-	return nil
-}
-
 // leaveHarness is a signed-in fake account on a Network that leaves, whose
 // store holds a group with a member, a message with a file and the account
 // itself, and a one-to-one Chat.
@@ -310,9 +263,8 @@ func TestALeftChatReturns(t *testing.T) {
 	if count("name") != 0 {
 		t.Error("a change in a left Chat was sent")
 	}
-	was, err := st.ClearLeave(leaveGroup)
-	if err != nil || was != store.Left {
-		t.Fatalf("ClearLeave: %q, %v", was, err)
+	if was := clearMark(t, st, leaveGroup); was != store.Left {
+		t.Fatalf("the return found %q", was)
 	}
 	sl.ChatChanged(leaveGroup, "created")
 	if count("created") != 1 || !isListed(h, leaveGroupID) {
@@ -337,54 +289,6 @@ func TestLeftChatFileIsStillRead(t *testing.T) {
 	}
 }
 
-// Two leaves of one Chat under different keys take turns: the first one's
-// refusal clears only its own mark, never one the second is counting on,
-// so the second, which the Network takes, marks the Chat left.
-func TestTwoLeavesOfAChatTakeTurns(t *testing.T) {
-	h, st, _ := leaveHarness(t)
-	first, second := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	leaveHook = func(left func()) error {
-		if calls.Add(1) == 1 {
-			<-first
-			return NotSent(errSendFixture)
-		}
-		<-second
-		left()
-		return nil
-	}
-	t.Cleanup(func() { leaveHook = nil })
-	answers := make(chan string, 2)
-	leave := func(key string) {
-		raw, _ := json.Marshal(map[string]any{"chat": leaveGroupID, "key": key})
-		res, err := h.svc.Handle(context.Background(), "chats.leave", raw)
-		if err != nil {
-			answers <- protocol.CodeOf(err)
-			return
-		}
-		answers <- res.(map[string]any)["status"].(string)
-	}
-	go leave("T1")
-	for calls.Load() == 0 {
-		time.Sleep(time.Millisecond)
-	}
-	go leave("T2")
-	// Time for the second leave to reach the Network, as it did when
-	// nothing kept the two apart.
-	time.Sleep(100 * time.Millisecond)
-	close(first)
-	if a := <-answers; a != StatusNotDone {
-		t.Fatalf("the first leave: %s", a)
-	}
-	close(second)
-	if a := <-answers; a != StatusDone {
-		t.Fatalf("the second leave: %s", a)
-	}
-	if st.LeaveState(leaveGroup) != store.Left || goneEvents(h, leaveGroupID) != 1 {
-		t.Errorf("after the two leaves: state %q, gone %d", st.LeaveState(leaveGroup), goneEvents(h, leaveGroupID))
-	}
-}
-
 // A Chat the account left answers older history from the store: asking
 // the Network could make its room again, which reads as a return.
 func TestOlderHistoryOfALeftChatStaysInTheStore(t *testing.T) {
@@ -402,5 +306,101 @@ func TestOlderHistoryOfALeftChatStaysInTheStore(t *testing.T) {
 	}
 	if msgs, _ := res["messages"].([]any); len(msgs) != 1 {
 		t.Errorf("older history of a left Chat: %v", res)
+	}
+}
+
+// A change of a Chat sent while a leave of it ends goes out before the
+// leave's gone, or not at all: one that read the Chat before the leave
+// and paused building its row never follows the gone, which would list the
+// Chat again for a caller reading the journal in order.
+func TestNoChangeOfAChatFollowsItsGone(t *testing.T) {
+	h, _, _ := leaveHarness(t)
+	sl := h.svc.slotFor("fake", fakeAccount)
+	paused, resume := make(chan struct{}), make(chan struct{})
+	// Only the first CanLeave, the change's, pauses; the leave's own goes
+	// straight through.
+	var calls atomic.Int32
+	canLeaveHook = func() {
+		if calls.Add(1) == 1 {
+			close(paused)
+			<-resume
+		}
+	}
+	t.Cleanup(func() { canLeaveHook = nil })
+	changed := make(chan struct{})
+	go func() {
+		sl.ChatChanged(leaveGroup, "members")
+		close(changed)
+	}()
+	<-paused
+	left := make(chan map[string]any, 1)
+	go func() { left <- h.ok("chats.leave", map[string]any{"chat": leaveGroupID, "key": "E1"}) }()
+	time.Sleep(100 * time.Millisecond)
+	close(resume)
+	<-changed
+	if res := <-left; res["status"] != StatusDone {
+		t.Fatalf("the leave: %v", res)
+	}
+	gone := false
+	for _, item := range h.ok("events.since", map[string]any{"seq": 0, "limit": 5000})["events"].([]any) {
+		ev := item.(map[string]any)
+		data, _ := ev["data"].(map[string]any)
+		chat, _ := data["chat"].(map[string]any)
+		if ev["event"] != "chat.changed" || chat["id"] != leaveGroupID {
+			continue
+		}
+		if gone {
+			t.Errorf("a change after the gone: %v", data["reason"])
+		}
+		gone = gone || data["reason"] == "gone"
+	}
+	if !gone {
+		t.Error("no gone")
+	}
+}
+
+// Two leaves under one key, the second checked only after the first has
+// finished, both answer done: a key seen before answers what it did even
+// when the Chat can no longer be left.
+func TestALeaveKeyAnswersDoneToARequestThatRacedIt(t *testing.T) {
+	h, _, _ := leaveHarness(t)
+	firstIn, secondIn := make(chan struct{}), make(chan struct{})
+	releaseFirst, releaseSecond := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	canLeaveHook = func() {
+		switch calls.Add(1) {
+		case 1:
+			close(firstIn)
+			<-releaseFirst
+		case 2:
+			close(secondIn)
+			<-releaseSecond
+		}
+	}
+	t.Cleanup(func() { canLeaveHook = nil })
+	answers := make(chan string, 2)
+	leave := func() {
+		raw, _ := json.Marshal(map[string]any{"chat": leaveGroupID, "key": "S1"})
+		res, err := h.svc.Handle(context.Background(), "chats.leave", raw)
+		if err != nil {
+			answers <- protocol.CodeOf(err)
+			return
+		}
+		answers <- res.(map[string]any)["status"].(string)
+	}
+	go leave()
+	<-firstIn
+	go leave()
+	<-secondIn
+	close(releaseFirst)
+	if a := <-answers; a != StatusDone {
+		t.Fatalf("the first leave: %s", a)
+	}
+	close(releaseSecond)
+	if a := <-answers; a != StatusDone {
+		t.Errorf("the second leave under the same key: %s", a)
+	}
+	if n := h.fake.called("leave"); n != 1 {
+		t.Errorf("the Network got %d leaves", n)
 	}
 }

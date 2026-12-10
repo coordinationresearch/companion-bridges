@@ -367,8 +367,11 @@ func (WhatsApp) Leavable(portal *bridgev2.Portal) bool {
 // phone's leave, and its chat delete reads the stand-in's member info.
 func (WhatsApp) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) error {
 	client := waClient(login)
-	if client == nil || client.Client == nil {
+	if client == nil {
 		return core.NotSent(errors.New("not signed in"))
+	}
+	if err := whatsAppReady(client.Client); err != nil {
+		return err
 	}
 	jid, err := waid.ParsePortalID(portal.ID)
 	if err != nil {
@@ -383,17 +386,31 @@ func (WhatsApp) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *br
 	return core.NotSent(errors.New("not a group or a Channel"))
 }
 
-// whatsAppLeaveError sorts whatsmeow's answer to a leave: no connection, or
-// WhatsApp's own refusal of the query, is sure; a timeout, a dropped
-// connection or anything else is unsure.
-func whatsAppLeaveError(err error) error {
-	var iq *whatsmeow.IQError
+// whatsAppReady is the leave's own check that nothing can go out: no
+// client, no connection or no sign-in. whatsmeow's ErrNotConnected is no
+// such proof once the leave is asked, since it also comes after the query
+// went out and the connection dropped, so a leave checks before it asks.
+func whatsAppReady(client *whatsmeow.Client) error {
 	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, whatsmeow.ErrNotConnected), errors.Is(err, whatsmeow.ErrNotLoggedIn), errors.Is(err, whatsmeow.ErrClientIsNil):
-		return core.NotSent(err)
-	case errors.As(err, &iq):
+	case client == nil:
+		return core.NotSent(errors.New("not signed in"))
+	case !client.IsConnected():
+		return core.NotSent(whatsmeow.ErrNotConnected)
+	case !client.IsLoggedIn():
+		return core.NotSent(errors.New("not signed in to WhatsApp"))
+	}
+	return nil
+}
+
+// whatsAppLeaveError sorts whatsmeow's answer to a leave. Only a client
+// that isn't there is sure: whatsmeow returns it before building the query.
+// Everything else may follow a query WhatsApp took: ErrNotConnected after
+// the connection dropped mid-query, an IQError for a malformed answer or
+// for WhatsApp refusing a resend of a leave it already took, a timeout,
+// and anything later. Those stay unsure, and the leave mark keeps the
+// Chat's history.
+func whatsAppLeaveError(err error) error {
+	if errors.Is(err, whatsmeow.ErrClientIsNil) {
 		return core.NotSent(err)
 	}
 	return err

@@ -19,6 +19,17 @@ func leftFixture(t *testing.T, s *Store) {
 	}
 }
 
+// markLeft takes chat through a leave the Network took, at ts.
+func markLeft(t *testing.T, s *Store, chat string, ts int64) {
+	t.Helper()
+	if _, err := s.MarkLeaving(chat, ts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ConfirmLeave(chat, ts); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func listedIDs(t *testing.T, s *Store) map[string]bool {
 	t.Helper()
 	chats, err := s.ListChats(nil, 100)
@@ -43,11 +54,11 @@ func TestLeftChatIsUnlistedAndKeepsItsHistory(t *testing.T) {
 	if s.LeaveState(leftGroup) != Leaving || !listedIDs(t, s)[leftGroup] {
 		t.Fatalf("a Chat being left: state %q, listed %v", s.LeaveState(leftGroup), listedIDs(t, s))
 	}
-	if moved, err := s.MarkLeft(leftGroup, 2); err != nil || !moved {
-		t.Fatalf("MarkLeft from leaving: %v, %v", moved, err)
+	if was, err := s.ConfirmLeave(leftGroup, 2); err != nil || was != Leaving {
+		t.Fatalf("ConfirmLeave from leaving: %q, %v", was, err)
 	}
-	if moved, _ := s.MarkLeft(leftGroup, 3); moved {
-		t.Error("MarkLeft of a Chat already left reported a change")
+	if was, _ := s.ConfirmLeave(leftGroup, 3); was != Left {
+		t.Errorf("ConfirmLeave of a Chat already left found %q", was)
 	}
 	if listed := listedIDs(t, s); listed[leftGroup] || !listed["other@g.us"] {
 		t.Errorf("listed after the leave: %v", listed)
@@ -62,14 +73,14 @@ func TestLeftChatIsUnlistedAndKeepsItsHistory(t *testing.T) {
 	if err := s.ClearLeaving(leftGroup); err != nil || s.LeaveState(leftGroup) != Left {
 		t.Errorf("ClearLeaving dropped a left mark: %q, %v", s.LeaveState(leftGroup), err)
 	}
-	if was, err := s.ClearLeave(leftGroup); err != nil || was != Left {
-		t.Errorf("ClearLeave answered %q, %v", was, err)
+	if was, err := s.Return(leftGroup, Member{ID: "15555550100", Self: true}, 4); err != nil || was != Left {
+		t.Errorf("Return answered %q, %v", was, err)
 	}
 	if !listedIDs(t, s)[leftGroup] {
 		t.Error("a Chat whose mark cleared is not listed")
 	}
-	if was, _ := s.ClearLeave(leftGroup); was != LeaveNone {
-		t.Errorf("a second ClearLeave answered %q", was)
+	if was, _ := s.Return(leftGroup, Member{ID: "15555550100", Self: true}, 5); was != LeaveNone {
+		t.Errorf("a second Return answered %q", was)
 	}
 }
 
@@ -81,9 +92,7 @@ func TestPagingSkipsALeftChat(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.MarkLeft("b", 1); err != nil {
-		t.Fatal(err)
-	}
+	markLeft(t, s, "b", 1)
 	var seen []string
 	var after *ChatCursor
 	for {
@@ -111,12 +120,8 @@ func TestJoinKeepsALeftChatLeft(t *testing.T) {
 		t.Fatal(err)
 	}
 	leftFixture(t, kept)
-	if _, err := kept.MarkLeft(leftGroup, 1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := kept.MarkLeft("other@g.us", 1); err != nil {
-		t.Fatal(err)
-	}
+	markLeft(t, kept, leftGroup, 1)
+	markLeft(t, kept, "other@g.us", 1)
 	kept.Close()
 	to, err := Open(filepath.Join(dir, "new.db"))
 	if err != nil {
@@ -138,7 +143,6 @@ func TestJoinKeepsALeftChatLeft(t *testing.T) {
 	}
 }
 
-// DeleteChat drops the Chat's leave mark with the rest of it.
 // ConfirmLeave marks a leaving Chat left and drops the account from its
 // members, and leaves alone a Chat whose mark a return cleared.
 func TestConfirmLeave(t *testing.T) {
@@ -171,6 +175,44 @@ func TestConfirmLeave(t *testing.T) {
 	}
 }
 
+// Return drops a mark only for evidence newer than it, never for a zero
+// time, and puts the account back among the members in the same step.
+func TestReturnNeedsEvidenceNewerThanTheMark(t *testing.T) {
+	s := openTemp(t)
+	leftFixture(t, s)
+	self := Member{ID: "15555550100", Self: true}
+	if _, err := s.AddMember(leftGroup, Member{ID: "15555550123"}); err != nil {
+		t.Fatal(err)
+	}
+	markLeft(t, s, leftGroup, 5000)
+	for _, ts := range []int64{0, 4000, 5000} {
+		if was, err := s.Return(leftGroup, self, ts); err != nil || was != LeaveNone || s.LeaveState(leftGroup) != Left {
+			t.Errorf("evidence at %d: %q, %v, state %q", ts, was, err, s.LeaveState(leftGroup))
+		}
+	}
+	if n, _ := s.MemberCount(leftGroup); n != 1 {
+		t.Errorf("members before the return: %d", n)
+	}
+	if was, err := s.Return(leftGroup, self, 5001); err != nil || was != Left || s.LeaveState(leftGroup) != LeaveNone {
+		t.Errorf("newer evidence: %q, %v, state %q", was, err, s.LeaveState(leftGroup))
+	}
+	members, _ := s.Members(leftGroup)
+	if len(members) != 2 {
+		t.Errorf("members after the return: %+v", members)
+	}
+	// An unsure leave's time moves to its last try.
+	if _, err := s.MarkLeaving(leftGroup, 6000); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TouchLeaving(leftGroup, 7000); err != nil {
+		t.Fatal(err)
+	}
+	if state, at, err := s.LeaveMark(leftGroup); err != nil || state != Leaving || at != 7000 {
+		t.Errorf("after TouchLeaving: %q, %d, %v", state, at, err)
+	}
+}
+
+// DeleteChat drops the Chat's leave mark with the rest of it.
 func TestDeleteChatDropsTheLeaveMark(t *testing.T) {
 	s := openTemp(t)
 	leftFixture(t, s)
@@ -191,13 +233,13 @@ func TestDeleteChatDropsTheLeaveMark(t *testing.T) {
 func TestALeaveMarkThatCannotBeReadCountsAsLeft(t *testing.T) {
 	s := openTemp(t)
 	leftFixture(t, s)
-	if mark, err := s.LeaveMark(leftGroup); err != nil || mark != LeaveNone || s.MayHaveLeft(leftGroup) {
+	if mark, _, err := s.LeaveMark(leftGroup); err != nil || mark != LeaveNone || s.MayHaveLeft(leftGroup) {
 		t.Fatalf("no mark: %q, %v, %v", mark, err, s.MayHaveLeft(leftGroup))
 	}
 	if _, err := s.db.Exec(`ALTER TABLE left_chats RENAME COLUMN state TO state_gone`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.LeaveMark(leftGroup); err == nil {
+	if _, _, err := s.LeaveMark(leftGroup); err == nil {
 		t.Error("an unreadable mark read without an error")
 	}
 	if !s.MayHaveLeft(leftGroup) || s.LeaveState(leftGroup) != LeaveNone {
