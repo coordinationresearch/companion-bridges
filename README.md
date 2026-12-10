@@ -1019,43 +1019,53 @@ which it deletes for the account alone.
   can't be read, one bridgev2 counts another sign-in in, or when the
   Network's own rule refuses it: Slack leaves channels and no group DM.
 - Two leaves of one Chat take turns, so one's refusal never clears the
-  mark the other counts on.
+  mark the other counts on, and two under one key answer alike: the second
+  waits for the first, then answers what it did.
 - `done` says the Network took the leave. The Chat is marked left,
   `chat.changed` with the reason `gone` goes out once, the account leaves
   its `members`, and `chats.list` leaves it out. Its history stays: its row,
   messages, members, reactions and fetched files are kept, and `chats.get`,
   `messages.page`, `messages.get` and `file.get` still answer for it, with
   `left: true`; `messages.page` with `older` answers from the store alone.
-  A left Chat takes no other write (`not_own_chat`): a write that came in
-  while the leave waited on the Network goes after it and is refused. A
-  change the Network reports for it sends no `chat.changed`.
+  A left Chat takes no other write (`not_own_chat`): a send, reaction,
+  edit, delete or read mark that came in while the leave waited on the
+  Network goes after it and is refused. A change the Network reports for
+  it sends no `chat.changed`, and none sent as the leave ends follows its
+  `gone`.
 - `not_done` says the Network surely refused, and the Chat is as it was. A
   refused retry of an `unsure` leave keeps that leave's mark.
-- `unsure` says the answer was lost. The Chat stays listed and can be left
-  again under a new key, which changes nothing more if the first one took.
+- `unsure` says the answer was lost. The Chat stays listed, takes writes,
+  and can be left again under a new key, which changes nothing more if the
+  first one took.
   It is marked leaving from before the Network is asked, so when the Network
   then reports the Chat deleted, as X does after a leave, or the account out
   of it, its history stays, the account leaves its `members`, and it is
   marked left and goes once.
-- When the Network puts the account back, by sending it as a member again,
-  sending the Chat again after deleting it, or sending a message in it that
-  was sent after the leave (someone writing again in a one-to-one Chat X
-  deleted), alone or in a forward run, the mark clears and the Chat comes
-  back with `chat.changed` and the reason `created`. bridgev2 ensuring the
-  account is in the room, as it does after a restart, is no return. A
-  leave the Network reports by the account's own member change is timed by
-  the Network's clock. A sign-in again keeps a kept Chat left unless the
-  new sign-in brought it again.
+- The Chat comes back only on evidence newer than its mark's time: the
+  account's own join with a later time, or a message sent after it
+  (someone writing again in a one-to-one Chat X deleted), live or in a
+  run. The mark clears, the account is a member again, and `chat.changed`
+  goes out with the reason `created`. A join with an older time or none,
+  such as bridgev2 ensuring the account is in the room after a restart,
+  and the Chat's room made again, which carries no time, are no return.
+  The same rule holds while the Chat is marked leaving, against the last
+  try's time. A leave the Network reports by the account's own member
+  change is timed by the Network's clock. A sign-in again keeps a kept
+  Chat left unless the new sign-in brought it again.
 
 Each Network leaves through its connector, called in the Chat's turn of
-bridgev2's queue, through the sign-in bridgev2 counts in the Chat. A taken
-leave is stored in the same turn, so a return the Network reports after it
-is not undone.
+bridgev2's queue, through the sign-in bridgev2 counts in the Chat. The
+Session keeps the mark: it is made in that turn, under the Chat's lock that
+every write takes for reading, and stored there once the Network answers,
+so nothing the Network reports in an earlier turn undoes it.
 bridgev2's own record of the Chat stays, so the Network's report of the
 leave updates it:
 
 - WhatsApp: whatsmeow's `LeaveGroup` for a group, as the phone's Exit group
-  does, and `UnfollowNewsletter` for a Channel.
+  does, and `UnfollowNewsletter` for a Channel. Only its own checks before
+  asking (no client, no connection, not signed in) are `not_done`: a lost
+  connection or an IQ error can follow a leave WhatsApp took, so they are
+  `unsure`.
 - Instagram: the connector's membership handling (`LeaveGroup`). It looks up
   the account's Instagram ID first and fails without one, so with none found
   the program calls the client's `LeaveGroup` itself.
