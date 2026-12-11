@@ -577,6 +577,23 @@ func (s *Session) CanWrite(chat string) bool {
 	return ok && s.anyChat(login, key) && (!writesExistingChats(s.ad) || s.heldPortal(context.Background(), key)) && !s.messageRequest(context.Background(), key)
 }
 
+// CanRead implements core.ChatReader: CanWrite's rule, or IsCreatedChat's,
+// with a message request let through. bridgev2 accepts a request only
+// before it hands the connector a message or a reaction, and MarkRead hands
+// the connector the receipt itself, whose handler on LinkedIn, Instagram,
+// X, WhatsApp and Slack marks the conversation read and accepts nothing.
+func (s *Session) CanRead(chat string) bool {
+	login := s.login()
+	if login == nil || chat == "" {
+		return false
+	}
+	key, ok := s.storedKey(chat)
+	if !ok {
+		return false
+	}
+	return (s.anyChat(login, key) && (!writesExistingChats(s.ad) || s.heldPortal(context.Background(), key))) || s.createdChat(login, key)
+}
+
 // heldPortal reports whether bridgev2 holds a portal keyed key with a room,
 // which it makes when the Network sends the Chat with its info, message
 // request flag included. Any remote event, a typing notice or a receipt
@@ -678,7 +695,8 @@ func (s *Session) anyChat(login *bridgev2.UserLogin, key networkid.PortalKey) bo
 // messageRequest reports whether bridgev2 holds the portal keyed key as a
 // message request. bridgev2 accepts such a request before it hands the
 // connector a message or a reaction there (autoAcceptMessageRequest), so no
-// write may go to one. A portal it cannot read counts as one.
+// write but a read mark (CanRead) may go to one. A portal it cannot read
+// counts as one.
 func (s *Session) messageRequest(ctx context.Context, key networkid.PortalKey) bool {
 	if s.br == nil {
 		return true
@@ -979,7 +997,7 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 // a Chat the store holds is let through too, and on one whose Adapter writes to the Chats chats.create
 // gave (LinkedIn), a room for such a Chat. The other exception is
 // reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that is
-// a message request is refused whatever else holds.
+// a message request is refused whatever else holds, but for a read receipt.
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
 	key, ok := portalKeyFor(evt.RoomID)
 	if !ok {
@@ -1033,10 +1051,11 @@ func (s *Session) chatLock(chat string) *sync.RWMutex {
 }
 
 // allows is deliver's gate, which MarkRead's direct call to the connector
-// passes too.
+// passes too. A message request takes no event but a read receipt, which
+// never accepts it (CanRead).
 func (s *Session) allows(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) bool {
 	key, ok := portalKeyFor(evt.RoomID)
-	return ok && !s.messageRequest(ctx, key) && (s.ad.IsOwnChat(login, key.ID) || (s.anyChat(login, key) && s.fitsSentChat(ctx, login, key, evt)) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt))
+	return ok && (evt.Type == event.EphemeralEventReceipt || !s.messageRequest(ctx, key)) && (s.ad.IsOwnChat(login, key.ID) || (s.anyChat(login, key) && s.fitsSentChat(ctx, login, key, evt)) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt))
 }
 
 // networkError is a write's failure as the connector gave it: a sure

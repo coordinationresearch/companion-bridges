@@ -247,8 +247,11 @@ A caller that doesn't know a value treats it as `own_chat_only`. A Chat `chats.l
 give carries `created_chat: true` when writes reach it as one a
 `chats.create` gave, and, on a Network whose writes say `any_chat`,
 `existing_chats` or `existing_and_created_chats`, `writable`: whether a write may go there now, false for a
-message request. A new Chat's `chat.changed` with the reason `created`
-already says `writable: true` when it is.
+message request, and `readable`: whether `markRead` may go there now, the
+same as `writable` but true for a message request the Network sent. A new
+Chat's `chat.changed` with the reason `created` already says
+`writable: true` when it is. A caller that gets no `readable` reads
+`writable` in its place.
 
 Each Network in `hello` also carries `leave`: true when `chats.leave` can
 leave some of its Chats (`whatsapp`, `instagram`, `linkedin`, `slack` and
@@ -739,11 +742,21 @@ write names a part as such a string, not as a number.
   the same again. Every other rule holds there as everywhere: one emoji per
   reaction, no write to a message request, `edit` and `delete` only on the
   account's own message, and a key on every write.
-- No write goes to a Chat the Network holds as a message request, since
-  bridgev2 accepts the request before it sends a message or a reaction
-  there. Such a Chat is not own, a message in it is not the account's for
-  `react` and `unreact`, which answer `not_own_chat`, and `deliver` refuses
-  any event for it. LinkedIn, Instagram and X all mark message requests.
+- No write but `markRead` goes to a Chat the Network holds as a message
+  request, since bridgev2 accepts the request before it sends a message or
+  a reaction there. Such a Chat is not own, a message in it is not the
+  account's for `react` and `unreact`, which answer `not_own_chat`, and
+  `deliver` refuses any event for it but a read receipt. LinkedIn,
+  Instagram and X all mark message requests.
+- `markRead` reaches a message request the Network sent (`guardRead`,
+  `CanRead`), so opening a request marks it read on the Network as it does
+  any other Chat. It never accepts the request: the program hands the
+  connector the receipt itself, bridgev2 accepts a request only before a
+  message or a reaction (`autoAcceptMessageRequest`), and the read receipt
+  handlers of LinkedIn, Instagram, X, WhatsApp and Slack (checked against
+  the versions in `go.mod` on 2026-12-10) mark the conversation read and
+  accept nothing. Sends, replies, reactions, edits, deletes and leaves stay
+  refused there.
 - `send` takes an optional `reply_to` and `reply_to_part`, with the same rule.
   A reply goes out only when bridgev2 holds its target in the same Chat;
   otherwise, as for a message kept history brought back that this sign-in's
@@ -821,7 +834,8 @@ write names a part as such a string, not as a number.
 
 X has no own Chat: the Owner chose to treat none as own, though the connector
 knows a Chat of the account with itself. `send`, `react`, `unreact` and
-`markRead` reach any Chat X has sent that is not a message request. `edit` and
+`markRead` reach any Chat X has sent that is not a message request, and
+`markRead` a message request too. `edit` and
 `delete` answer `not_own_chat` and store no key. The connector would edit
 or delete for everyone only in a Chat that has its encryption keys, and
 elsewhere would delete for the account alone. X's Chat ID is the
@@ -1126,7 +1140,7 @@ the Owner's decision of 2026-11-24.
 
 No LinkedIn Chat is own. `send`, `react`, `unreact` and `markRead` reach any
 Chat LinkedIn has sent that is not a message request, the Owner's decision of
-2026-12-06. The connector marks the whole conversation read, whatever `up_to`
+2026-12-06, and `markRead` a message request too. The connector marks the whole conversation read, whatever `up_to`
 names. `edit` and `delete` reach only a Chat a `chats.create` gave. `deliver`
 holds the same rules (`fitsSentChat`), and lets a reaction through only with
 one emoji, on a message bridgev2 holds in that Chat. Edits and removals

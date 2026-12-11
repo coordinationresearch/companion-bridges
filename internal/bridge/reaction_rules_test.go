@@ -135,6 +135,42 @@ func TestXReactionNeverAcceptsAMessageRequest(t *testing.T) {
 	}
 }
 
+// A read mark reaches an X Chat that is a message request, and accepts
+// nothing: the connector gets the receipt, no accept, and bridgev2 still
+// holds the Chat as a request. chats.get says writable false and readable
+// true, and every other write stays refused.
+func TestXReadMarkReachesAMessageRequestAndAcceptsNothing(t *testing.T) {
+	h := xSignedInWithChats(t)
+	kc := recordKeys(h)
+	sess := h.session()
+	markMessageRequest(t, sess.br, xGroupKey)
+	chat := h.ok("chats.get", map[string]any{"chat": xGroupChat})["chat"].(map[string]any)
+	if chat["writable"] != false || chat["readable"] != true {
+		t.Errorf("a message request reads writable %v, readable %v", chat["writable"], chat["readable"])
+	}
+	if res := h.ok("markRead", map[string]any{"chat": xGroupChat, "key": "x-mr-read", "up_to": "x-g-2"}); res["status"] != core.StatusDone {
+		t.Fatalf("mark read in a message request: %v", res)
+	}
+	if w := h.conn.written(); len(w) != 1 || w[0] != "read "+xGroup {
+		t.Errorf("the Network got %v, want one read", w)
+	}
+	if _, accepts := kc.seen(); len(accepts) != 0 {
+		t.Errorf("the read mark accepted %q", accepts)
+	}
+	if !sess.messageRequest(context.Background(), xGroupKey) {
+		t.Error("the read mark took the Chat out of the request")
+	}
+	for _, m := range []string{"send", "react", "edit", "delete"} {
+		params := map[string]any{"chat": xGroupChat, "key": "x-mr-w-" + m, "text": "fixture", "message": "x-g-2", "emoji": "👍"}
+		if _, code := h.call(m, params); code != protocol.CodeNotOwnChat {
+			t.Errorf("%s in a message request answered %q", m, code)
+		}
+	}
+	if w := h.conn.written(); len(w) != 1 {
+		t.Errorf("refused writes reached the Network: %v", w[1:])
+	}
+}
+
 // LinkedIn holds the same two rules in deliver: a reaction is one emoji, and
 // none goes to a Chat that is a message request.
 func TestLinkedInReactionIsOneEmojiAndNeverInAMessageRequest(t *testing.T) {

@@ -431,6 +431,17 @@ type ChatWriter interface {
 	CanWrite(chat string) bool
 }
 
+// ChatReader is a Session that says which Chats a read mark may reach. A
+// read mark never accepts a message request (no connector's read receipt
+// handler does, and bridgev2 accepts one only before a message or a
+// reaction), so it reaches the Chats CanWrite and IsCreatedChat allow and
+// the message requests among the Chats the Network sent too.
+type ChatReader interface {
+	// CanRead reports whether markRead may go to chat: CanWrite's or
+	// IsCreatedChat's rule, with a message request let through.
+	CanRead(chat string) bool
+}
+
 // OwnMessages is a Session on a Network where the account owns no Chat but
 // may react to a message it sent itself, such as LinkedIn and X. A reaction
 // and its removal on such a message are the only writes it lets out of the

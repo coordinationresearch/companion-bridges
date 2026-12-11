@@ -119,12 +119,13 @@ func TestWhatsAppWritesToAnyChat(t *testing.T) {
 	}
 }
 
-// A Chat the Network holds as a message request takes no write on WhatsApp
-// either, and a Chat the Network never sent is refused before it is made.
+// A Chat the Network holds as a message request takes no write but a read
+// mark on WhatsApp either, and a Chat the Network never sent is refused
+// before it is made.
 func TestWhatsAppStillRefusesRequestsAndUnknownChats(t *testing.T) {
 	h := waSignedInWithChats(t)
 	markMessageRequest(t, h.session().br, xGroupKey)
-	for _, m := range []string{"send", "react", "markRead"} {
+	for _, m := range []string{"send", "react"} {
 		params := map[string]any{"chat": waGroupChat, "key": "mr-" + m, "text": "fixture", "message": "x-g-1", "emoji": "👍"}
 		if _, code := h.call(m, params); code != protocol.CodeNotOwnChat {
 			t.Errorf("%s in a message request answered %q", m, code)
