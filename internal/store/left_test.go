@@ -245,6 +245,13 @@ func TestALeaveMarkThatCannotBeReadCountsAsLeft(t *testing.T) {
 	if !s.MayHaveLeft(leftGroup) || s.LeaveState(leftGroup) != LeaveNone {
 		t.Errorf("an unreadable mark: MayHaveLeft %v, LeaveState %q", s.MayHaveLeft(leftGroup), s.LeaveState(leftGroup))
 	}
+	// Neither list gives a Chat as one the account is in when the marks
+	// can't be read.
+	for _, withLeft := range []bool{false, true} {
+		if _, err := s.ListChats(nil, 100, withLeft); err == nil {
+			t.Errorf("a list with left %v read unreadable marks without an error", withLeft)
+		}
+	}
 }
 
 // withLeft lists a left Chat too, in its place by time, and pages over it.

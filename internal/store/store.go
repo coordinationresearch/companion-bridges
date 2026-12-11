@@ -589,7 +589,10 @@ const notLeft = `NOT EXISTS (SELECT 1 FROM left_chats l WHERE l.chat = chats.id 
 func (s *Store) ListChats(after *ChatCursor, limit int, withLeft bool) ([]Chat, error) {
 	left := notLeft
 	if withLeft {
-		left = "1"
+		// Still read the marks, so a list with left Chats fails as the
+		// default one does when they can't be read, rather than giving a
+		// left Chat as one the account is in.
+		left = "(" + notLeft + " OR 1)"
 	}
 	var rows *sql.Rows
 	var err error
