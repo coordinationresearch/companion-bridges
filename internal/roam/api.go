@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Request is one of Roam's requests or client messages, named by its kind.
@@ -192,14 +193,12 @@ type LeaveGroupResponse struct {
 
 // Left reports what the answer says of the account's membership of
 // groupID: out when a field says it is out and none says it is in. With
-// neither field, or the two at odds, the answer says nothing sure.
+// neither field, the two at odds, or a list with an empty or null entry,
+// the answer says nothing sure.
 func (r *LeaveGroupResponse) Left(groupID string) (left, known bool) {
 	in, out := false, false
-	if r.MemberOfGroupIDs != nil {
-		listed := false
-		for _, id := range r.MemberOfGroupIDs {
-			listed = listed || id == groupID
-		}
+	if r.MemberOfGroupIDs != nil && !slices.Contains(r.MemberOfGroupIDs, "") {
+		listed := slices.Contains(r.MemberOfGroupIDs, groupID)
 		in, out = listed, !listed
 	}
 	if r.Permissions != nil && r.Permissions.IsExistingMember != nil {

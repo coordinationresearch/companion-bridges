@@ -70,6 +70,9 @@ func TestLeaveGroupAnswer(t *testing.T) {
 		{`{"memberOfGroupIds":[],"permissions":{"isExistingMember":true}}`, false, false},
 		{`{"memberAddresses":[]}`, false, false},
 		{`{"permissions":{"joinGroup":true}}`, false, false},
+		{`{"memberOfGroupIds":[null]}`, false, false},
+		{`{"memberOfGroupIds":["other",""]}`, false, false},
+		{`{"memberOfGroupIds":[null],"permissions":{"isExistingMember":false}}`, true, true},
 	} {
 		var r roam.LeaveGroupResponse
 		if err := json.Unmarshal([]byte(c.raw), &r); err != nil {

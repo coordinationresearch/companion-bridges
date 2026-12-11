@@ -84,8 +84,9 @@ type RPCError struct {
 	Origin  string
 	Message string
 	// Refused holds when the answer was Roam's own refusal: status "error"
-	// with an error object. An answer with no status, another status, or
-	// no error object is not known to be one.
+	// with an error that gives a message or a reason. An answer with no
+	// status, another status, or an error that gives neither is not known
+	// to be one.
 	Refused bool
 }
 

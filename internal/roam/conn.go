@@ -397,10 +397,11 @@ func (c *Conn) answer(payload json.RawMessage) {
 		return
 	}
 	if a.Response.Status != "success" {
-		e := &RPCError{Kind: p.kind, Refused: a.Response.Status == "error" && a.Response.Error != nil}
+		e := &RPCError{Kind: p.kind}
 		if a.Response.Error != nil {
 			e.Message, e.Origin, e.Reason = a.Response.Error.Message, a.Response.Error.Origin, a.Response.Error.Metadata.Reason
 		}
+		e.Refused = a.Response.Status == "error" && (e.Message != "" || e.Reason != "")
 		p.ch <- result{err: e}
 		return
 	}

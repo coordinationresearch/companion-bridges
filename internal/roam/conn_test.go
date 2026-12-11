@@ -127,9 +127,11 @@ func TestCallRefusal(t *testing.T) {
 // status, or no error object, is an RPCError not known to be a refusal.
 func TestUnshapedErrorAnswerIsNoRefusal(t *testing.T) {
 	for name, resp := range map[string]roamtest.Raw{
-		"no status":  {"error": map[string]any{"message": "refused", "origin": "server"}},
-		"odd status": {"status": "pending"},
-		"no error":   {"status": "error"},
+		"no status":   {"error": map[string]any{"message": "refused", "origin": "server"}},
+		"odd status":  {"status": "pending"},
+		"no error":    {"status": "error"},
+		"empty error": {"status": "error", "error": map[string]any{}},
+		"bare origin": {"status": "error", "error": map[string]any{"origin": "server"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fake := roamtest.New(t)
