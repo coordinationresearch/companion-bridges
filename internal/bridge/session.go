@@ -1354,8 +1354,10 @@ func (s *Session) KeepsSeveralReactions() bool {
 
 // Unreact implements core.Session. bridgev2 takes a reaction back when the
 // Owner redacts its event, so this finds the account's own reaction on the
-// part in bridgev2's record and hands over a redaction of it.
-func (s *Session) Unreact(ctx context.Context, chat string, target store.Message) (string, error) {
+// part in bridgev2's record and hands over a redaction of it. emoji, when
+// not "", names the reaction (sameReaction), and one with another emoji is
+// never taken back.
+func (s *Session) Unreact(ctx context.Context, chat string, target store.Message, emoji string) (string, error) {
 	login, err := s.ready()
 	if err != nil {
 		return "", err
@@ -1370,7 +1372,7 @@ func (s *Session) Unreact(ctx context.Context, chat string, target store.Message
 	}
 	var own *database.Reaction
 	for _, r := range reactions {
-		if r.MXID == "" || !login.Client.IsThisUser(ctx, r.SenderID) {
+		if r.MXID == "" || !login.Client.IsThisUser(ctx, r.SenderID) || (emoji != "" && !s.sameReaction(emoji, r)) {
 			continue
 		}
 		// The reaction on the part named wins; WhatsApp keeps one reaction
@@ -1380,7 +1382,7 @@ func (s *Session) Unreact(ctx context.Context, chat string, target store.Message
 		}
 	}
 	if own == nil {
-		return "", core.NotSent(errors.New("the account has no reaction on this message"))
+		return "", core.NotSent(errors.New("the account has no such reaction on this message"))
 	}
 	evt := &event.Event{
 		Type: event.EventRedaction, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
@@ -1424,13 +1426,70 @@ type reactionMatcher interface {
 	SameReaction(emoji string, r *database.Reaction) bool
 }
 
-// sameReaction reports whether emoji, as the store keeps it, names r.
+// sameReaction reports whether emoji, as the store keeps it, names r. A
+// variation selector on either side doesn't count: Networks keep ❤️ with
+// or without one.
 func (s *Session) sameReaction(emoji string, r *database.Reaction) bool {
 	if r.Emoji == emoji || (r.EmojiID != "" && string(r.EmojiID) == emoji) {
 		return true
 	}
+	if bare := withoutVariation(emoji); bare != "" && (withoutVariation(r.Emoji) == bare || withoutVariation(string(r.EmojiID)) == bare) {
+		return true
+	}
 	m, ok := s.ad.(reactionMatcher)
 	return ok && m.SameReaction(emoji, r)
+}
+
+// withoutVariation is s without its emoji and text presentation selectors.
+func withoutVariation(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\uFE0F' || r == '\uFE0E' {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// CustomEmojiReactor is an Adapter whose Network reacts with a custom emoji
+// named by its key (Slack). KnowsCustomEmoji reports whether the
+// connector, signed in as login, knows key as one of the account's emoji.
+// OwnsCustomEmoji reports whether key names an emoji of login's own
+// workspace, known to the connector or not.
+type CustomEmojiReactor interface {
+	KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) (bool, error)
+	OwnsCustomEmoji(login *bridgev2.UserLogin, key string) bool
+}
+
+// ReactsWithCustomEmoji implements core.CustomEmojiScope.
+func (n *Network) ReactsWithCustomEmoji() bool {
+	_, ok := n.Adapter.(CustomEmojiReactor)
+	return ok
+}
+
+// TakesCustomEmoji implements core.CustomEmoji: the Adapter reacts with
+// custom emoji.
+func (s *Session) TakesCustomEmoji() bool {
+	_, ok := s.ad.(CustomEmojiReactor)
+	return ok
+}
+
+// KnowsCustomEmoji implements core.CustomEmoji through the Adapter, for the
+// signed-in account.
+func (s *Session) KnowsCustomEmoji(ctx context.Context, key string) (bool, error) {
+	ce, ok := s.ad.(CustomEmojiReactor)
+	login := s.login()
+	if !ok || login == nil {
+		return false, nil
+	}
+	return ce.KnowsCustomEmoji(ctx, login, key)
+}
+
+// OwnsCustomEmoji implements core.CustomEmoji through the Adapter, for the
+// signed-in account.
+func (s *Session) OwnsCustomEmoji(key string) bool {
+	ce, ok := s.ad.(CustomEmojiReactor)
+	login := s.login()
+	return ok && login != nil && ce.OwnsCustomEmoji(login, key)
 }
 
 // TakesEdits implements core.Editor: the Network's connector handles edits,

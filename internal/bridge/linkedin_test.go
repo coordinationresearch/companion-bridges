@@ -293,7 +293,7 @@ func TestLinkedInKnowsItsOwnMessages(t *testing.T) {
 	if _, err := sess.React(ctx, liChat, mine, "👍"); err != nil {
 		t.Fatalf("react on the account's own message: %v", err)
 	}
-	if _, err := sess.Unreact(ctx, liChat, mine); err != nil {
+	if _, err := sess.Unreact(ctx, liChat, mine, ""); err != nil {
 		t.Fatalf("unreact on the account's own message: %v", err)
 	}
 	want := []string{"react " + liMine, "unreact " + liMine}

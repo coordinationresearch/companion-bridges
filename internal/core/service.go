@@ -1310,8 +1310,11 @@ func decode(params json.RawMessage, into any) error {
 // this build can do before it asks.
 // Features names what this build answers beyond its methods, such as a
 // parameter added to one, so a caller can tell an older program.
-// "chats.list.left" is chats.list's left parameter.
-var Features = []string{"chats.list.left"}
+// "chats.list.left" is chats.list's left parameter, "react.custom" react's
+// custom emoji keys, and "unreact.emoji" unreact's emoji parameter: an
+// older program ignores the parameter and takes back any one of the
+// account's reactions.
+var Features = []string{"chats.list.left", "react.custom", "unreact.emoji"}
 
 var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "chats.leave", "file.get", "events.since", "shutdown"}
 
@@ -1381,11 +1384,14 @@ func (s *Service) hello() (any, error) {
 		// Leave says whether chats.leave can leave any of the Network's
 		// Chats; each Chat's can_leave says whether it can leave that one.
 		Leave bool `json:"leave"`
+		// CustomEmoji says whether react takes a custom emoji's key on the
+		// Network (Slack).
+		CustomEmoji bool `json:"custom_emoji"`
 	}
 	var nets []networkOut
 	for _, name := range s.order {
 		n := s.networks[name]
-		nets = append(nets, networkOut{ID: name, Flows: n.Flows(), Writes: WritesOf(n), Leave: LeavesOf(n)})
+		nets = append(nets, networkOut{ID: name, Flows: n.Flows(), Writes: WritesOf(n), Leave: LeavesOf(n), CustomEmoji: CustomEmojiOf(n)})
 	}
 	latest, err := s.journal.Latest()
 	if err != nil {
@@ -2594,11 +2600,12 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 		return nil, err
 	}
 	// One emoji and nothing else: some Networks send it end to end, where
-	// any longer string would go out as text.
-	if p.Message == "" || !IsReactionEmoji(p.Emoji) {
+	// any longer string would go out as text. A custom emoji's key passes
+	// here by its shape, and its Network's say comes after the gate.
+	if p.Message == "" || !isReactionKey(p.Emoji) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	return s.writeGated("react", p.Chat, p.Key, s.guardReaction(ctx, p.Message, p.Part), nil, func(sl *slot, chat string) (any, error) {
+	return s.writeGated("react", p.Chat, p.Key, s.guardReaction(ctx, p.Message, p.Part), s.customEmojiCheck(ctx, p.Key, p.Emoji, true), func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))
@@ -2616,6 +2623,49 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 	})
 }
 
+// isReactionKey reports whether s may name a reaction: one Unicode emoji,
+// or a key in the shape of a custom emoji's.
+func isReactionKey(s string) bool {
+	return IsReactionEmoji(s) || IsCustomEmojiKey(s)
+}
+
+// customEmojiCheck is react's and unreact's check after the gate and before
+// the key is used, for a custom emoji's key: the Session's Network must
+// take custom emoji (CustomEmoji), or the answer is unsupported. The key
+// must name an emoji of the account's own workspace, and with known, as for
+// react, its connector must also know it, or the answer is bad_request: a
+// reaction with an emoji the workspace no longer has may still be taken
+// back. A Unicode emoji, or none, passes, and so does a key already used:
+// writeGated answers it from its record, as it was, though the emoji may
+// have gone since.
+func (s *Service) customEmojiCheck(ctx context.Context, key, emoji string, known bool) func(sl *slot, chat string) error {
+	if emoji == "" || IsReactionEmoji(emoji) {
+		return nil
+	}
+	return func(sl *slot, chat string) error {
+		if w, err := s.writes.Get(sl.network, sl.accountName(), key); err == nil && w != nil {
+			return nil
+		}
+		ce, ok := takesCustomEmoji(sl.sess)
+		if !ok {
+			return protocol.Err(protocol.CodeUnsupported)
+		}
+		if !ce.OwnsCustomEmoji(emoji) {
+			return protocol.Err(protocol.CodeBadRequest)
+		}
+		if known {
+			ok, err := ce.KnowsCustomEmoji(ctx, emoji)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return protocol.Err(protocol.CodeBadRequest)
+			}
+		}
+		return nil
+	}
+}
+
 // part returns one part of a message: the part named, or the first part
 // when part is nil.
 func (sl *slot) part(chat, id string, part *string) (*store.Message, error) {
@@ -2627,26 +2677,34 @@ func (sl *slot) part(chat, id string, part *string) (*store.Message, error) {
 
 // unreact takes back the account's own reaction on a message, under the
 // rules of every write. account, when given, must be the Chat's account.
+// emoji, when given, names which of the account's reactions, as react takes
+// it; with none (left out or null), any one of them goes. An empty emoji is
+// bad_request, so a caller that meant to name one never takes back another.
 func (s *Service) unreact(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		Account, Chat, Key, Message string
+		Emoji                       *string
 		Part                        *string
 	}
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
-	if p.Message == "" {
+	if p.Message == "" || (p.Emoji != nil && !isReactionKey(*p.Emoji)) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	emoji := ""
+	if p.Emoji != nil {
+		emoji = *p.Emoji
 	}
 	if network, account, _, ok := parseChatID(p.Chat); ok && p.Account != "" && p.Account != accountID(network, account) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	return s.writeGated("unreact", p.Chat, p.Key, s.guardReaction(ctx, p.Message, p.Part), nil, func(sl *slot, chat string) (any, error) {
+	return s.writeGated("unreact", p.Chat, p.Key, s.guardReaction(ctx, p.Message, p.Part), s.customEmojiCheck(ctx, p.Key, emoji, false), func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))
 		}
-		ref, err := sl.sess.Unreact(context.WithoutCancel(ctx), chat, *target)
+		ref, err := sl.sess.Unreact(context.WithoutCancel(ctx), chat, *target, emoji)
 		if err != nil {
 			return nil, err
 		}

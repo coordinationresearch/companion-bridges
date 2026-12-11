@@ -327,7 +327,7 @@ func (k *KeptSession) Send(context.Context, string, Outgoing) (*Sent, error) {
 func (k *KeptSession) React(context.Context, string, store.Message, string) (string, error) {
 	return "", NotSent(ErrSignedOut)
 }
-func (k *KeptSession) Unreact(context.Context, string, store.Message) (string, error) {
+func (k *KeptSession) Unreact(context.Context, string, store.Message, string) (string, error) {
 	return "", NotSent(ErrSignedOut)
 }
 func (k *KeptSession) MarkRead(context.Context, string, *store.Message, bool) error {
@@ -519,6 +519,43 @@ type ReactionPictures interface {
 	ReactionPicture(ctx context.Context, chat, key string) (name, uri string)
 }
 
+// CustomEmoji is a Session whose Network reacts with a workspace's custom
+// emoji, named by its key (IsCustomEmojiKey): Slack, whose connector maps
+// the picture's content URI back to the emoji's shortcode. A Session that
+// is not one, or whose TakesCustomEmoji is false, answers a custom key in
+// react or unreact with unsupported before the key is used.
+type CustomEmoji interface {
+	TakesCustomEmoji() bool
+	// KnowsCustomEmoji reports whether the Network's connector knows key as
+	// one of this account's custom emoji, so a reaction with it goes out as
+	// that emoji. react answers a key it doesn't know with bad_request
+	// before the key is used, and a lookup that failed with its error
+	// (internal), since the key may be good.
+	KnowsCustomEmoji(ctx context.Context, key string) (bool, error)
+	// OwnsCustomEmoji reports whether key names an emoji of this account's
+	// own workspace, whether or not the connector still knows it. unreact
+	// answers any other key with bad_request before the key is used, since
+	// another workspace's emoji can share a name with one of this one's.
+	OwnsCustomEmoji(key string) bool
+}
+
+// CustomEmojiScope is a Network whose Sessions take custom emoji
+// (CustomEmoji), so hello can say so before any account signs in.
+type CustomEmojiScope interface {
+	ReactsWithCustomEmoji() bool
+}
+
+// CustomEmojiOf is what hello says about n's custom emoji.
+func CustomEmojiOf(n Network) bool {
+	cs, ok := n.(CustomEmojiScope)
+	return ok && cs.ReactsWithCustomEmoji()
+}
+
+func takesCustomEmoji(sess Session) (CustomEmoji, bool) {
+	ce, ok := sess.(CustomEmoji)
+	return ce, ok && ce.TakesCustomEmoji()
+}
+
 // MentionMarker is a Network whose messages say whether they mention the
 // account (Slack). Its Chat rows then carry unread_mentions, and its
 // messages mentions_me. On any other Network both are absent.
@@ -560,7 +597,10 @@ type Session interface {
 	React(ctx context.Context, chat string, target store.Message, emoji string) (string, error)
 	// Unreact takes back the account's own reaction on one part of a message
 	// and returns the bridge handle of the reaction it took back, or "".
-	Unreact(ctx context.Context, chat string, target store.Message) (string, error)
+	// emoji, when not "", names which of the account's reactions: a Unicode
+	// emoji or a custom emoji's key, as react takes them. With "" it takes
+	// back any one of them.
+	Unreact(ctx context.Context, chat string, target store.Message, emoji string) (string, error)
 	// MarkRead marks the Chat read through upTo. cutoff says upTo is the
 	// caller's own limit (markRead's up_to), past which nothing may be
 	// marked; without it upTo is the newest stored message, and the mark
