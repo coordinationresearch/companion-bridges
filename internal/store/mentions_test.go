@@ -31,7 +31,7 @@ func TestChannelsAndMentionsAreKept(t *testing.T) {
 	if c, _ := st.GetChat("T0INVENTED-C0NOTHERE"); c != nil {
 		t.Errorf("MarkChannel made a Chat: %+v", c)
 	}
-	chats, err := st.ListChats(nil, 10)
+	chats, err := st.ListChats(nil, 10, false)
 	if err != nil || len(chats) != 2 {
 		t.Fatalf("ListChats: %v %v", chats, err)
 	}

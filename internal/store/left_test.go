@@ -32,7 +32,7 @@ func markLeft(t *testing.T, s *Store, chat string, ts int64) {
 
 func listedIDs(t *testing.T, s *Store) map[string]bool {
 	t.Helper()
-	chats, err := s.ListChats(nil, 100)
+	chats, err := s.ListChats(nil, 100, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestPagingSkipsALeftChat(t *testing.T) {
 	var seen []string
 	var after *ChatCursor
 	for {
-		page, err := s.ListChats(after, 1)
+		page, err := s.ListChats(after, 1, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -244,5 +244,51 @@ func TestALeaveMarkThatCannotBeReadCountsAsLeft(t *testing.T) {
 	}
 	if !s.MayHaveLeft(leftGroup) || s.LeaveState(leftGroup) != LeaveNone {
 		t.Errorf("an unreadable mark: MayHaveLeft %v, LeaveState %q", s.MayHaveLeft(leftGroup), s.LeaveState(leftGroup))
+	}
+	// Neither list gives a Chat as one the account is in when the marks
+	// can't be read.
+	for _, withLeft := range []bool{false, true} {
+		if _, err := s.ListChats(nil, 100, withLeft); err == nil {
+			t.Errorf("a list with left %v read unreadable marks without an error", withLeft)
+		}
+	}
+}
+
+// withLeft lists a left Chat too, in its place by time, and pages over it.
+func TestListChatsWithLeft(t *testing.T) {
+	s := openTemp(t)
+	leftFixture(t, s)
+	markLeft(t, s, leftGroup, 5)
+	all, err := s.ListChats(nil, 100, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, c := range all {
+		found = found || c.ID == leftGroup
+		if c.Left != (c.ID == leftGroup) {
+			t.Errorf("%s read as left %v", c.ID, c.Left)
+		}
+	}
+	if !found || len(all) != len(listedIDs(t, s))+1 {
+		t.Fatalf("with left: %d Chats, the left one %v", len(all), found)
+	}
+	var paged []string
+	var after *ChatCursor
+	for {
+		page, err := s.ListChats(after, 1, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		paged = append(paged, page[0].ID)
+		after = &ChatCursor{TS: page[0].LastTS, ID: page[0].ID}
+	}
+	for i, c := range all {
+		if i >= len(paged) || paged[i] != c.ID {
+			t.Fatalf("paged %v, listed %v", paged, all)
+		}
 	}
 }
