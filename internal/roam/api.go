@@ -528,3 +528,30 @@ func (a API) RequestItems(ctx context.Context, ids []string) ([]Item, error) {
 	err := a.Call(ctx, RequestItemsRequest{ItemIDs: ids}, &out)
 	return out.Items, err
 }
+
+// ---------- custom emoji ----------
+
+type ListCustomEmojiRequest struct{}
+
+func (ListCustomEmojiRequest) Kind() string { return "crpc_customEmoji_ListCustomEmoji" }
+
+// CustomEmoji is one of the account's custom emoji: its code, such as
+// ":invented:", and the asset that holds its picture.
+type CustomEmoji struct {
+	Code   string `json:"code"`
+	FileID string `json:"fileId"`
+}
+
+// ListCustomEmoji lists the custom emoji of every workspace the account is
+// in, as Roam's app reads them for its picker.
+func (a API) ListCustomEmoji(ctx context.Context) ([]CustomEmoji, error) {
+	var out struct {
+		Emoji []CustomEmoji `json:"emoji"`
+	}
+	err := a.Call(ctx, ListCustomEmojiRequest{}, &out)
+	return out.Emoji, err
+}
+
+// CustomEmojiFile is the name of a custom emoji's picture in its asset, as
+// Roam's app asks for it.
+const CustomEmojiFile = "emoji.webp"

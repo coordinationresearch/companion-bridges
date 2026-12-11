@@ -467,6 +467,18 @@ type MemberPictures interface {
 	MemberAvatar(ctx context.Context, user string) string
 }
 
+// ReactionPictures is a Session that knows a custom emoji behind a stored
+// reaction key: a Slack workspace's emoji, kept as its picture's content
+// URI, or a Roam emoji, kept as its ":code:". The key itself stays as
+// stored; this only names and draws it.
+type ReactionPictures interface {
+	// ReactionPicture is the emoji's shortcode with no colons and the
+	// content URI of its picture, which File fetches, or "" for both when
+	// the key is no custom emoji the Session knows. The URI never leaves
+	// the program: messages give only its opaque name.
+	ReactionPicture(ctx context.Context, key string) (name, uri string)
+}
+
 // MentionMarker is a Network whose messages say whether they mention the
 // account (Slack). Its Chat rows then carry unread_mentions, and its
 // messages mentions_me. On any other Network both are absent.

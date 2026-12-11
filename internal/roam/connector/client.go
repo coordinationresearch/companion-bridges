@@ -54,6 +54,8 @@ type RoamClient struct {
 	connCtx   context.Context
 	connStop  context.CancelFunc
 	synced    bool
+	// emojiAsked is when Roam's list of custom emoji was last asked for.
+	emojiAsked time.Time
 	// mailbox is the pushes received, which a read asks after; handled
 	// is those whose work has run, which is saved.
 	mailbox *mailbox
@@ -253,6 +255,7 @@ func (c *RoamClient) Connected(ctx context.Context, data *roam.ConnectData) {
 	if out {
 		return
 	}
+	go c.loadEmoji(connCtx)
 	go func() {
 		c.syncChats(connCtx, first || fresh)
 		c.resubscribe(connCtx)

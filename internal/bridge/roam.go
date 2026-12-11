@@ -124,3 +124,10 @@ func (Roam) CodeLifetime(int) time.Duration { return 0 }
 
 // Watch does nothing: Roam gives no figure for how far history has come.
 func (Roam) Watch(*bridgev2.UserLogin, func(int)) {}
+
+// ReactionPicture implements ReactionPicturer: a Roam custom emoji is kept
+// under its code, ":invented:", and the connector knows which asset holds
+// its picture once Roam's list or a reaction has named it.
+func (Roam) ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, key string) (name, uri string) {
+	return roam.ReactionPicture(ctx, login, key)
+}

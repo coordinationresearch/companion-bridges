@@ -1300,3 +1300,11 @@ func (s *Store) IsSender(chat, user string) (bool, error) {
 	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE chat = ? AND sender = ?)`, chat, user).Scan(&ok)
 	return ok, err
 }
+
+// HasReactionKey reports whether a reaction with this emoji key is stored on
+// any message in the Chat.
+func (s *Store) HasReactionKey(chat, emoji string) (bool, error) {
+	var ok bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM reactions WHERE chat = ? AND emoji = ?)`, chat, emoji).Scan(&ok)
+	return ok, err
+}

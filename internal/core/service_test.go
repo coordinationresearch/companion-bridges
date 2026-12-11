@@ -53,6 +53,8 @@ type fakeNet struct {
 	profile Profile
 	// pictures is each user's picture as the Network gives it, by user ID.
 	pictures map[string]string
+	// emoji is each custom emoji's name and picture URI, by reaction key.
+	emoji map[string][2]string
 	// replyRoot, when set, is the message the Network says it put a reply
 	// under, as Slack puts one under its thread's first message.
 	replyRoot string
@@ -284,6 +286,14 @@ func (s *fakeSess) MemberAvatar(ctx context.Context, user string) string {
 	s.net.mu.Lock()
 	defer s.net.mu.Unlock()
 	return s.net.pictures[user]
+}
+
+// ReactionPicture gives the fake Network's custom emoji for a key.
+func (s *fakeSess) ReactionPicture(ctx context.Context, key string) (string, string) {
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	e := s.net.emoji[key]
+	return e[0], e[1]
 }
 
 // The fake Network holds a file for every URI that starts "fixture:".

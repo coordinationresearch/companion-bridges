@@ -1957,3 +1957,111 @@ func TestRoamFileFromSignedLink(t *testing.T) {
 		t.Errorf("a file with no signed link wasn't tried at its own path:\n%s", paths)
 	}
 }
+
+// A custom emoji reaction keeps its emojiText, ":invented:", as its key,
+// and draws as a picture: messages name it and its image, and file.get
+// downloads the asset its code or Roam's list of custom emoji names. A
+// code known only from a reaction draws too, and the account's own custom
+// reaction is taken back by its emojiText with its code, as Roam's app
+// sends it. The codes are kept on the login, so after a restart a picture
+// still draws while Roam's list doesn't answer.
+func TestRoamCustomEmojiReactions(t *testing.T) {
+	const (
+		listed = "00000000-0000-4000-8000-0000000e0001"
+		seen   = "00000000-0000-4000-8000-0000000e0002"
+	)
+	webp := []byte("RIFF\x10\x00\x00\x00WEBPVP8 invented")
+	r := newRoRun(t)
+	fake := r.world.fake
+	fake.Asset(listed, webp)
+	fake.Asset(seen, webp)
+	var mu sync.Mutex
+	listFails := false
+	fake.Handle("crpc_customEmoji_ListCustomEmoji", func(json.RawMessage) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if listFails {
+			return nil, errors.New("invented refusal")
+		}
+		return map[string]any{"emoji": []any{
+			// Roam lists codes with no colons (live, 2026-12-10).
+			map[string]any{"code": "invented", "fileId": listed},
+			map[string]any{"code": "invented", "fileId": seen},
+			map[string]any{"code": ":bad/name:", "fileId": seen},
+			map[string]any{"code": ":badid:", "fileId": "../escape"},
+		}}, nil
+	})
+	m3ts := r.world.history[roDM][2]["timestamp"].(int64)
+	send := make(chan func(any), 4)
+	fake.HandleStream("crpc_msg_GetChatMessagesAndSubscribe", func(id string, req json.RawMessage, s func(any)) {
+		var b struct {
+			ChatID string `json:"chatId"`
+		}
+		json.Unmarshal(req, &b)
+		if b.ChatID == roDM {
+			send <- s
+		}
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake.WaitKind("crpc_customEmoji_ListCustomEmoji", 1, 5*time.Second)
+	var stream func(any)
+	select {
+	case stream = <-send:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no stream opened for the DM")
+	}
+	stream(map[string]any{"kind": "cresp_msg_GetChatMessagesAndSubscribe", "update": map[string]any{
+		"kind": "ReactionUpdate",
+		"reactions": []any{map[string]any{"chatId": roDM, "messageTimestamp": m3ts, "reactions": []any{
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":invented::" + listed + ":", "emojiText": ":invented:"},
+				"reactors": []any{map[string]any{"addressId": roFriend}}},
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":seen::" + seen + ":", "emojiText": ":seen:"},
+				"reactors": []any{map[string]any{"addressId": roSelf}}},
+		}}},
+	}})
+	byKey := func() map[string]map[string]any {
+		out := map[string]map[string]any{}
+		rs, _ := r.message(roDM, "m-3")["reactions"].([]any)
+		for _, x := range rs {
+			m := x.(map[string]any)
+			out[m["emoji"].(string)] = m
+		}
+		return out
+	}
+	r.waitFor("both reactions with pictures", func() bool {
+		got := byKey()
+		return len(got) == 2 && got[":invented:"]["image"] != nil && got[":seen:"]["image"] != nil
+	})
+	got := byKey()
+	if got[":invented:"]["name"] != "invented" || got[":seen:"]["name"] != "seen" {
+		t.Errorf("names: %v", got)
+	}
+	for key, rx := range got {
+		f := r.ok("file.get", map[string]any{"chat": roChatID(roDM), "emoji": key, "image": rx["image"]})
+		if f["mime"] != "image/webp" || f["size"] != float64(len(webp)) {
+			t.Errorf("file.get of %s: %v", key, f)
+		}
+	}
+	// The stored key is the emojiText, as Roam keys the reaction.
+	var stored int
+	r.accountDB("messages.db").QueryRow(`SELECT COUNT(*) FROM reactions WHERE emoji IN (':invented:', ':seen:')`).Scan(&stored)
+	if stored != 2 {
+		t.Errorf("%d reactions stored under their emojiText, want 2", stored)
+	}
+
+	r.ok("unreact", map[string]any{"chat": roChatID(roDM), "key": "k-1", "message": "m-3"})
+	rm := body(t, fake.WaitKind("crpc_react_RemoveReaction", 1, 2*time.Second))
+	if rm["emojiText"] != ":seen:" || rm["code"] != ":seen::"+seen+":" || rm["messageTimestamp"] != float64(m3ts) {
+		t.Errorf("the removal: %v", rm)
+	}
+
+	mu.Lock()
+	listFails = true
+	mu.Unlock()
+	r.restart()
+	r.waitFor("the picture after a restart", func() bool {
+		rx := byKey()[":invented:"]
+		return rx != nil && rx["image"] == got[":invented:"]["image"]
+	})
+}
