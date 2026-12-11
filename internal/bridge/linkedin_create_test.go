@@ -307,10 +307,13 @@ func TestLinkedInWritesToTheChatsItSent(t *testing.T) {
 		t.Fatalf("portal: %v %v", portal, err)
 	}
 	portal.MessageRequest = true
-	if writable() != false {
-		t.Errorf("a message request reads writable %v", writable())
+	readable := func() any {
+		return h.ok("chats.get", map[string]any{"chat": liDMChat})["chat"].(map[string]any)["readable"]
 	}
-	for method, params := range map[string]map[string]any{"send": {"text": "fixture"}, "markRead": {"up_to": "li-dm-2"}} {
+	if writable() != false || readable() != true {
+		t.Errorf("a message request reads writable %v, readable %v", writable(), readable())
+	}
+	for method, params := range map[string]map[string]any{"send": {"text": "fixture"}, "react": {"message": "li-dm-1", "emoji": "👍"}, "edit": {"message": "li-dm-2", "text": "fixture changed"}, "delete": {"message": "li-dm-2"}} {
 		params["chat"], params["key"] = liDMChat, "request-"+method
 		if _, code := h.call(method, params); code != protocol.CodeNotOwnChat {
 			t.Errorf("%s in a message request answered %q", method, code)
@@ -318,6 +321,17 @@ func TestLinkedInWritesToTheChatsItSent(t *testing.T) {
 	}
 	if got := h.conn.written(); len(got) != before {
 		t.Errorf("refused writes reached LinkedIn: %v", got[before:])
+	}
+	// A read mark reaches it, the Owner's opening of a request in Companion,
+	// and leaves it a request.
+	if res := h.ok("markRead", map[string]any{"chat": liDMChat, "key": "request-markRead", "up_to": "li-dm-2"}); res["status"] != core.StatusDone {
+		t.Fatalf("mark read in a message request: %v", res)
+	}
+	if got := h.conn.written(); len(got) != before+1 || got[before] != "read "+string(xDMKey.ID) {
+		t.Errorf("LinkedIn got %v after the read mark, want one read", got[before:])
+	}
+	if !portal.MessageRequest {
+		t.Error("the read mark took the Chat out of the request")
 	}
 }
 

@@ -956,6 +956,10 @@ type chatOut struct {
 	// false for a message request, which no write may reach. Absent on a
 	// Network whose writes reach only the own Chat or created Chats.
 	Writable *bool `json:"writable,omitempty"`
+	// Readable is whether guardRead lets markRead through to this Chat now:
+	// Writable's answer, and true for a message request the Network sent
+	// too, since a read mark never accepts one. Absent where Writable is.
+	Readable *bool `json:"readable,omitempty"`
 	// CanLeave is true when chats.leave may take the account out of this
 	// Chat now (guardLeave): a group or a channel of a kind its Network
 	// lets the account leave. Absent when false.
@@ -1102,6 +1106,8 @@ func (sl *slot) chatOut(c store.Chat) (chatOut, error) {
 	if reachesSentChats(WritesOf(sl.svc.networks[sl.network])) {
 		writable := sl.sess != nil && sl.svc.guardChat(sl, c.ID) == nil
 		out.Writable = &writable
+		readable := sl.sess != nil && sl.svc.guardRead(sl, c.ID) == nil
+		out.Readable = &readable
 	}
 	out.Left = sl.st.LeaveState(c.ID) == store.Left
 	out.CanLeave = !out.Left && sl.svc.guardLeave(sl, c.ID) == nil
@@ -2237,6 +2243,26 @@ func (s *Service) guardChat(sl *slot, chat string) error {
 	return protocol.Err(protocol.CodeNotOwnChat)
 }
 
+// guardRead is guardChat for markRead. Where guardChat refuses, it lets a
+// read mark through to a Chat the Session's CanRead allows: a message
+// request the Network sent, which no other write may reach, since a read
+// mark never accepts the request.
+func (s *Service) guardRead(sl *slot, chat string) error {
+	if s.guardChat(sl, chat) == nil {
+		return nil
+	}
+	if chat == "" || sl.st.LeaveState(chat) == store.Left {
+		return protocol.Err(protocol.CodeNotOwnChat)
+	}
+	writes := WritesOf(s.networks[sl.network])
+	if reachesSentChats(writes) || reachesCreatedChats(writes) {
+		if cr, ok := sl.sess.(ChatReader); ok && cr.CanRead(chat) {
+			return nil
+		}
+	}
+	return protocol.Err(protocol.CodeNotOwnChat)
+}
+
 // guardChange is guardChat for edit and delete. On a Network that keeps the
 // messages of the Chats it sent as they are (SentKeeper: LinkedIn, X), they
 // reach only the own Chat and a Chat a chats.create gave.
@@ -2747,7 +2773,7 @@ func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, er
 		}
 		return nil
 	}
-	return s.write("markRead", p.Chat, p.Key, check, func(sl *slot, chat string) (any, error) {
+	return s.writeGated("markRead", p.Chat, p.Key, s.guardRead, check, func(sl *slot, chat string) (any, error) {
 		latest, err := sl.st.LatestMessage(chat)
 		if p.UpTo != "" {
 			latest, err = sl.st.FirstPart(chat, p.UpTo)
