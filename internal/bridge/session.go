@@ -1891,7 +1891,7 @@ func fetchLink(ctx context.Context, hc *http.Client, raw string, allowed func(*u
 	out := *hc
 	out.Jar = nil
 	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme != "https" || req.URL.Host != u.Host || len(via) >= 5 {
+		if req.URL.Scheme != "https" || req.URL.Host != u.Host || req.URL.User != nil || len(via) >= 5 {
 			return errLinkRefused
 		}
 		return nil

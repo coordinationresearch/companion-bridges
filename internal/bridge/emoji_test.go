@@ -84,6 +84,8 @@ func TestFetchLinkKeepsToTheAllowedHost(t *testing.T) {
 			http.Redirect(w, r, other.URL+"/x.png", http.StatusFound)
 		case "/here.png":
 			http.Redirect(w, r, "/ok.png", http.StatusFound)
+		case "/user.png":
+			http.Redirect(w, r, "https://someone@"+r.Host+"/ok.png", http.StatusFound)
 		default:
 			http.NotFound(w, r)
 		}
@@ -106,13 +108,14 @@ func TestFetchLinkKeepsToTheAllowedHost(t *testing.T) {
 		t.Errorf("a redirect on the same host: %q %v", buf.String(), err)
 	}
 	for what, raw := range map[string]string{
-		"another host":     other.URL + "/x.png",
-		"plain http":       "http://" + host + "/ok.png",
-		"a redirect away":  srv.URL + "/away.png",
-		"a missing file":   srv.URL + "/gone.png",
-		"a file too big":   srv.URL + "/big.png",
-		"a link with user": "https://someone@" + host + "/ok.png",
-		"no link at all":   "://",
+		"another host":         other.URL + "/x.png",
+		"plain http":           "http://" + host + "/ok.png",
+		"a redirect away":      srv.URL + "/away.png",
+		"a redirect with user": srv.URL + "/user.png",
+		"a missing file":       srv.URL + "/gone.png",
+		"a file too big":       srv.URL + "/big.png",
+		"a link with user":     "https://someone@" + host + "/ok.png",
+		"no link at all":       "://",
 	} {
 		buf.Reset()
 		if err := fetchLink(context.Background(), hc, raw, allowed, 100, &buf); err == nil {
