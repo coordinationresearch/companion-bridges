@@ -180,15 +180,16 @@ func TestLeaveRefusals(t *testing.T) {
 	}
 }
 
-// X leaves a group, and a one-to-one Chat (the Owner's decision of
-// 2026-12-10), by the connector's chat delete for the account alone, past
-// deliver's gate. bridgev2's portal and room stay, so the Chat's history is
-// not deleted by the program's own call. A message request stays shut.
+// X leaves a group of its older direct messages, and a one-to-one Chat (the
+// Owner's decision of 2026-12-10), by the connector's chat delete for the
+// account alone, past deliver's gate. bridgev2's portal and room stay, so
+// the Chat's history is not deleted by the program's own call. A message
+// request stays shut.
 func TestXLeavesAGroupAndAOneToOneChatByDeletingThemForTheAccount(t *testing.T) {
 	ctx := context.Background()
 	sess, conn, st := openLinkedIn(t)
 	sess.ad = xLeaveFixture{liFixture{conn: conn}}
-	const group = "g5550000099"
+	const group = "5550000099"
 	key := networkid.PortalKey{ID: group, Receiver: liAccount}
 	addGroup(t, sess, key, database.RoomTypeGroupDM)
 	dmKey := networkid.PortalKey{ID: liChat, Receiver: liAccount}
@@ -230,6 +231,11 @@ func TestXLeavesAGroupAndAOneToOneChatByDeletingThemForTheAccount(t *testing.T) 
 	}
 	if !(X{}).LeavesOneToOne() {
 		t.Error("X leaves no one-to-one Chat")
+	}
+	for id, want := range map[networkid.PortalID]bool{"g2009030976899289452": true, "g1": true, "g": false, "gx1": false, "2009030976899289452": false, liChat: false} {
+		if xChatGroup(id) != want {
+			t.Errorf("xChatGroup(%q): want %v", id, want)
+		}
 	}
 	for _, ad := range []Adapter{WhatsApp{}, NewInstagram(), LinkedIn{}, Slack{}} {
 		if leavesOneToOne(ad) {
@@ -730,7 +736,7 @@ func TestAJoinAheadOfTheLeavesTurnTakesNothingFromIt(t *testing.T) {
 	sess, conn, st := openLinkedIn(t)
 	sess.ad = xLeaveFixture{liFixture{conn: conn}}
 	sink := sess.mx.sink.(*recSink)
-	const group = "g5550000092"
+	const group = "5550000092"
 	key := networkid.PortalKey{ID: group, Receiver: liAccount}
 	portal := addGroup(t, sess, key, database.RoomTypeGroupDM)
 	if _, err := st.InsertMessages([]store.Message{{Chat: group, ID: "x1", Sender: "5550000003", TS: 1000, Kind: "text", Text: "fixture"}}, false); err != nil {
@@ -763,6 +769,33 @@ func TestAJoinAheadOfTheLeavesTurnTakesNothingFromIt(t *testing.T) {
 	}
 	if msg, _ := st.GetMessage(group, "x1", ""); msg == nil {
 		t.Error("X's delete after the leave took the history")
+	}
+}
+
+// An X Chat group can't be left: the connector's delete only takes it out
+// of the account's inbox, and the account stays a member (the User's first
+// live leave, 2026-12-11). CanLeave says no, so chats.leave answers
+// unsupported before it reads the key, and Leave refuses it before the
+// connector. A group of X's older direct messages still can be left.
+func TestAnXChatGroupCannotBeLeft(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, st := openLinkedIn(t)
+	sess.ad = xLeaveFixture{liFixture{conn: conn}}
+	const xchat, rest = "g2009030976899289452", "2009030976899289453"
+	for _, id := range []string{xchat, rest} {
+		addGroup(t, sess, networkid.PortalKey{ID: networkid.PortalID(id), Receiver: liAccount}, database.RoomTypeGroupDM)
+	}
+	if sess.CanLeave(xchat) || !sess.CanLeave(rest) {
+		t.Fatalf("CanLeave: X Chat group %v, older group %v", sess.CanLeave(xchat), sess.CanLeave(rest))
+	}
+	if err := leaveChat(ctx, sess, xchat); !core.IsNotSent(err) {
+		t.Errorf("leaving an X Chat group: %v", err)
+	}
+	conn.mu.Lock()
+	n := len(conn.chatDeletes)
+	conn.mu.Unlock()
+	if n != 0 || st.LeaveState(xchat) != store.LeaveNone {
+		t.Errorf("after the refusal: %d deletes, mark %q", n, st.LeaveState(xchat))
 	}
 }
 

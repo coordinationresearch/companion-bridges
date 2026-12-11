@@ -2,6 +2,8 @@ package bridge
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"time"
 
 	twitter "go.mau.fi/mautrix-twitter/pkg/connector"
@@ -17,8 +19,9 @@ import (
 // input step, which Companion asks the Owner for once and keeps nowhere.
 //
 // A Chat's ID is the connector's portal ID: a one-to-one Chat's two user IDs
-// joined by "-" in the order X gives them, and a group's ID with a leading
-// "g". Companion's chat-match.ts sorts the first and drops the "g" itself.
+// joined by "-" in the order X gives them, an X Chat group's ID with a
+// leading "g", and an older direct-message group's bare number. Companion's
+// chat-match.ts sorts the first and drops the "g" itself.
 //
 // X has no Chat of the account with itself that the program writes to, so
 // no Chat is own. The gate lets writes into any Chat X has sent that is not
@@ -96,10 +99,19 @@ func (X) LeavesOneToOne() bool {
 }
 
 // xLeavable is X's whole rule for which Chats the account may leave: a
-// group, and a one-to-one Chat, whose leave deletes the conversation for
-// the account alone (the Owner's decision of 2026-12-10). The Session
-// refuses a message request before this rule.
+// group of X's older direct messages, and a one-to-one Chat, whose leave
+// deletes the conversation for the account alone (the Owner's decision of
+// 2026-12-10). The Session refuses a message request before this rule.
+//
+// An X Chat group, the encrypted kind whose ID is "g" and digits, can't be
+// left: the connector's only call for it (DeleteXChatConversation) takes
+// the group out of the account's inbox and leaves the account a member,
+// so others' messages keep coming (the User's first live leave, 2026-12-11).
+// Leaving one needs a membership change the connector doesn't send.
 func xLeavable(portal *bridgev2.Portal) bool {
+	if xChatGroup(portal.ID) {
+		return false
+	}
 	switch portal.RoomType {
 	case database.RoomTypeDM, database.RoomTypeGroupDM, database.RoomTypeDefault:
 		return true
@@ -107,9 +119,21 @@ func xLeavable(portal *bridgev2.Portal) bool {
 	return false
 }
 
+// xChatGroup reports whether id is an X Chat group's: "g" and digits, the
+// connector's own rule (restGroupPortalAliasKey).
+func xChatGroup(id networkid.PortalID) bool {
+	rest, ok := strings.CutPrefix(string(id), "g")
+	if !ok || rest == "" {
+		return false
+	}
+	_, err := strconv.ParseUint(rest, 10, 64)
+	return err == nil
+}
+
 // Leave implements ChatLeaver through the connector's chat delete for the
-// account alone, which is how X leaves a group and deletes a one-to-one
-// conversation for the account. X may then report the Chat deleted; its
+// account alone, which is how X leaves a group of its older direct
+// messages (the REST delete) and deletes a one-to-one conversation for the
+// account. X may then report the Chat deleted; its
 // history stays (DeleteRoom). Someone writing in the one-to-one Chat again
 // brings it back (the stand-in's insert).
 func (X) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) error {
