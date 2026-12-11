@@ -94,6 +94,8 @@ func TestFetchLinkKeepsToTheAllowedHost(t *testing.T) {
 			http.Redirect(w, r, other.URL+"/x.png", http.StatusFound)
 		case "/here.png":
 			http.Redirect(w, r, "/ok.png", http.StatusFound)
+		case "/page.png":
+			w.Write([]byte("<!doctype html><title>invented</title>"))
 		case "/user.png":
 			http.Redirect(w, r, "https://someone@"+r.Host+"/ok.png", http.StatusFound)
 		default:
@@ -183,6 +185,10 @@ func (a linkFixture) LinkClient() *http.Client { return a.hc }
 // link into the files folder, from the allowed host only.
 func TestSessionFileFollowsAnAllowedLink(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".html") {
+			w.Write([]byte("<!doctype html><title>invented</title>"))
+			return
+		}
 		w.Write([]byte("GIF89a-invented"))
 	}))
 	defer srv.Close()
@@ -222,6 +228,12 @@ func TestSessionFileFollowsAnAllowedLink(t *testing.T) {
 	other := slackKey((&slackid.DirectMediaEmoji{TeamID: "T0INVENTED", EmojiID: "invented-other", FileName: "0123abce.gif"}).MediaID())
 	if _, err := sess.File(ctx, store.Message{File: &store.File{URI: other}}, files); err == nil {
 		t.Error("a link to another host was fetched")
+	}
+	// A page in place of a picture is refused and not kept.
+	conn.link = srv.URL + "/T0INVENTED/invented-page/0123abcf.html"
+	page := slackKey((&slackid.DirectMediaEmoji{TeamID: "T0INVENTED", EmojiID: "invented-page", FileName: "0123abcf.html"}).MediaID())
+	if _, err := sess.File(ctx, store.Message{File: &store.File{URI: page}}, files); err == nil {
+		t.Error("a page was kept as a picture")
 	}
 	// A file's link is refused even on the allowed host: only an emoji's
 	// link is followed.

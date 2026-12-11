@@ -28,6 +28,7 @@ import (
 	"maunium.net/go/mautrix/mediaproxy"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/picture"
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 	"github.com/coordinationresearch/companion-bridges/internal/safe"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
@@ -1866,9 +1867,10 @@ const maxLinkBytes = 4 << 20
 
 var errLinkRefused = errors.New("the Network answered with a link the program does not fetch")
 
-// fetchLink writes the file at a link the connector gave to w: over https
-// only, from a host the Adapter allows, with no token or cookie, following
-// no redirect to another host, and no bigger than maxLinkBytes.
+// fetchLink writes the picture at a link the connector gave to w: over
+// https only, from a host the Adapter allows, with no token or cookie,
+// following no redirect to another host, an image by its first bytes, and
+// no bigger than maxLinkBytes.
 func (s *Session) fetchLink(ctx context.Context, media networkid.MediaID, raw string, w io.Writer) error {
 	lf, ok := s.ad.(LinkFetcher)
 	if !ok {
@@ -1914,14 +1916,13 @@ func fetchLink(ctx context.Context, hc *http.Client, raw string, allowed func(*u
 	if resp.ContentLength > limit {
 		return errors.New("the file at the link is too big")
 	}
-	n, err := io.Copy(w, io.LimitReader(resp.Body, limit+1))
+	// Only a picture is kept: Session.File removes what a failed copy left.
+	body, err := picture.Reader(resp.Body, limit)
 	if err != nil {
 		return err
 	}
-	if n > limit {
-		return errors.New("the file at the link is too big")
-	}
-	return nil
+	_, err = io.Copy(w, body)
+	return err
 }
 
 // ---------- new Chats ----------
