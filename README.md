@@ -694,9 +694,15 @@ These fields are optional additions to protocol 3, on `messages.page`,
   emoji's picture no longer has that `image`, and `bad_request` when
   `emoji` or `image` comes without the other or without `chat`. A reaction
   whose emoji is a character has neither field, and nor does a custom emoji
-  whose picture the program doesn't know. The reaction's `emoji` stays the
-  key `react` and `unreact` work by: on Slack the picture's
+  whose picture the program doesn't know. A custom emoji's `emoji` is a key
+  for display and `file.get` only: on Slack the picture's
   `mxc://companion.local/...` URI, on Roam its code, such as `:invented:`.
+  `react` takes one Unicode emoji, so it cannot add a custom one, and
+  `unreact` takes no emoji: it takes back the account's own reaction,
+  custom or not. A signed-out Slack account that kept its history still
+  gives `name` and `image`, and `file.get` serves only a picture fetched
+  before the sign-out, answering `not_signed_in` for any other. A Roam
+  account Roam signed out serves only fetched pictures too.
 
 On Slack a custom emoji's picture comes from `emoji.slack-edge.com` over
 https with no token or cookie: the connector answers its fetch with a link,
