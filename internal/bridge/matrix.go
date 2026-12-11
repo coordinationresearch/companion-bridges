@@ -106,6 +106,45 @@ type matrix struct {
 	// made holds when CreateRoom made each portal's room, by portal key,
 	// until a write check sees bridgev2 record the room's ID (madeRoom).
 	made sync.Map
+	// requests holds each room's last known message request flag, by portal
+	// key, as a bool (requestFlag).
+	requests sync.Map
+	// unseeded is set when seedRequests couldn't read bridgev2's portals:
+	// a flag first seen then is told too, since it may be a change.
+	unseeded atomic.Bool
+}
+
+// seedRequests keeps the message request flag of every portal bridgev2
+// holds with a room, so the first change after the Session opens is told
+// (requestFlag). A flag the stand-in already saw since bridgev2 started is
+// newer, and stays.
+func (m *matrix) seedRequests(ctx context.Context) {
+	if m.br == nil {
+		return
+	}
+	portals, err := m.br.DB.Portal.GetAllWithMXID(ctx)
+	if err != nil {
+		m.calls.hit("request seed failed")
+		m.unseeded.Store(true)
+		return
+	}
+	for _, p := range portals {
+		m.requests.LoadOrStore(p.PortalKey, p.MessageRequest)
+	}
+}
+
+// requestFlag records key's message request flag as bridgev2's bridge info
+// gives it, and tells Companion when it changed, as when the Owner accepts a
+// request on the Network's own site or a LinkedIn send accepted it: the
+// Chat's writable, readable and sendable then read anew. A room whose flag
+// was not known (no room made since) is recorded and not told, unless the
+// seed failed: then it is told, since a reread costs Companion one chats.get
+// and a missed change leaves a Chat shut.
+func (m *matrix) requestFlag(key networkid.PortalKey, request bool) {
+	old, known := m.requests.Swap(key, request)
+	if (known && old.(bool) != request) || (!known && m.unseeded.Load()) {
+		m.sink.ChatChanged(string(key.ID), "request")
+	}
 }
 
 // madeRoomWindow is how long after CreateRoom a portal with no room ID yet
@@ -1003,15 +1042,21 @@ func (a *api) SendState(ctx context.Context, roomID id.RoomID, eventType event.T
 				a.m.calls.hit("avatar dropped: Chat not stored")
 			}
 		}
-	case eventType == event.StateBridge && a.m.channels:
-		// bridgev2 sends the room's bridge info again when its type changes.
+	case eventType == event.StateBridge:
+		// bridgev2 sends the room's bridge info again when its type or its
+		// message request flag changes.
 		parse(eventType, content)
-		if info, ok := content.Parsed.(*event.BridgeEventContent); ok {
+		info, ok := content.Parsed.(*event.BridgeEventContent)
+		if !ok {
+			break
+		}
+		if a.m.channels {
 			if c, err := a.m.st.GetChat(string(key.ID)); err == nil && c != nil && c.Channel != isChannel(info.BeeperRoomTypeV2) {
 				a.m.st.MarkChannel(string(key.ID), isChannel(info.BeeperRoomTypeV2))
 				a.m.sink.ChatChanged(string(key.ID), "kind")
 			}
 		}
+		a.m.requestFlag(key, info.Channel.MessageRequest)
 	case eventType == event.StateMember:
 		// bridgev2 reports each member of a Chat it already made this way:
 		// the state key is the member, and the membership says whether they
@@ -1052,6 +1097,7 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 	}
 	a.m.calls.hit("CreateRoom " + kind)
 	name, avatar, roomType := req.Name, "", ""
+	request, bridged := false, false
 	for _, st := range req.InitialState {
 		if st == nil {
 			continue
@@ -1060,6 +1106,7 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 		case *event.BridgeEventContent:
 			if st.Type == event.StateBridge {
 				roomType = parsed.BeeperRoomTypeV2
+				request, bridged = parsed.Channel.MessageRequest, true
 			}
 		case *event.RoomNameEventContent:
 			if st.Type == event.StateRoomName && parsed.Name != "" {
@@ -1109,6 +1156,10 @@ func (a *api) CreateRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (id.Ro
 	// bridgev2 records the room's ID once this returns; until then the
 	// write check reads the room from here.
 	a.m.made.Store(key, time.Now())
+	if bridged {
+		// The new room's first bridge info seeds its request flag.
+		a.m.requests.Store(key, request)
+	}
 	a.m.sink.ChatChanged(chat, "created")
 	a.m.progress()
 	return room, nil
@@ -1127,6 +1178,10 @@ func isChannel(roomType string) bool {
 // announced gone once.
 func (a *api) DeleteRoom(ctx context.Context, roomID id.RoomID, puppetsOnly bool) error {
 	a.m.calls.hit("DeleteRoom")
+	if key, ok := portalKeyFor(roomID); ok {
+		// The room is gone, so is the request flag kept for it.
+		a.m.requests.Delete(key)
+	}
 	if key, ok := portalKeyFor(roomID); ok && !puppetsOnly {
 		chat := string(key.ID)
 		if c, err := a.m.st.GetChat(chat); a.m.channels && err == nil && c == nil {

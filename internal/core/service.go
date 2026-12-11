@@ -121,6 +121,10 @@ type slot struct {
 	// it is known, or dropped when the sign-in is not kept.
 	holding bool
 	held    []func()
+	// untilSess holds the Chat changes the Network reports while the
+	// Session opens, before the slot has it: a row read then would say no
+	// write reaches any Chat (chatOut). They go once the Session is in place.
+	untilSess []func()
 	// typing limits typing lines, and is used under its own lock only.
 	typing typingGate
 }
@@ -652,7 +656,12 @@ func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, err
 	if account != "" {
 		sl.account = account
 	}
+	waiting := sl.untilSess
+	sl.untilSess = nil
 	sl.mu.Unlock()
+	for _, fn := range waiting {
+		fn()
+	}
 	if account != "" && !validAccount(account) {
 		sl.close()
 		return nil, errors.New("the Network gave an account name the program refuses")
@@ -953,9 +962,14 @@ type chatOut struct {
 	// which writes reach on a Network whose writes say created_chats.
 	CreatedChat bool `json:"created_chat,omitempty"`
 	// Writable is whether guardChat lets a write through to this Chat now:
-	// false for a message request, which no write may reach. Absent on a
-	// Network whose writes reach only the own Chat or created Chats.
+	// false for a message request, which no write but markRead, and on
+	// LinkedIn a text send, may reach. Absent on a Network whose writes
+	// reach only the own Chat or created Chats.
 	Writable *bool `json:"writable,omitempty"`
+	// Sendable is whether guardSend lets a text send through to this Chat
+	// now: Writable's answer, and true for a LinkedIn message request too,
+	// which the send accepts. Absent where Writable is.
+	Sendable *bool `json:"sendable,omitempty"`
 	// Readable is whether guardRead lets markRead through to this Chat now:
 	// Writable's answer, and true for a message request the Network sent
 	// too, since a read mark never accepts one. Absent where Writable is.
@@ -1106,6 +1120,8 @@ func (sl *slot) chatOut(c store.Chat) (chatOut, error) {
 	if reachesSentChats(WritesOf(sl.svc.networks[sl.network])) {
 		writable := sl.sess != nil && sl.svc.guardChat(sl, c.ID) == nil
 		out.Writable = &writable
+		sendable := sl.sess != nil && sl.svc.guardSend(sl, c.ID) == nil
+		out.Sendable = &sendable
 		readable := sl.sess != nil && sl.svc.guardRead(sl, c.ID) == nil
 		out.Readable = &readable
 	}
@@ -1204,6 +1220,16 @@ func (sl *slot) State(state, code string) {
 // left (chatEvents).
 func (sl *slot) ChatChanged(chat, reason string) {
 	defer safe.Catch("an event from the Network")
+	sl.mu.Lock()
+	if sl.sess == nil {
+		// The Session is still opening: the row waits for it (untilSess).
+		if !sl.closed && len(sl.untilSess) < maxHeld {
+			sl.untilSess = append(sl.untilSess, func() { sl.ChatChanged(chat, reason) })
+		}
+		sl.mu.Unlock()
+		return
+	}
+	sl.mu.Unlock()
 	sl.sink(func() {
 		sl.chatEvents.Lock()
 		defer sl.chatEvents.Unlock()
@@ -2215,8 +2241,8 @@ func (s *Service) messagesGet(params json.RawMessage) (any, error) {
 // WritesCreatedChats it may also go to a Chat a chats.create on the account
 // gave, as the Session's IsCreatedChat says, and one whose code says
 // WritesExistingAndCreatedChats (LinkedIn) takes both. Every other Chat
-// keeps the own Chat rule, with one exception that guardReaction holds. No
-// flag, setting or parameter opens it.
+// keeps the own Chat rule, with the exceptions guardReaction, guardRead and
+// guardSend hold. No flag, setting or parameter opens it.
 func (s *Service) guardChat(sl *slot, chat string) error {
 	if chat == "" || sl.st.LeaveState(chat) == store.Left {
 		// A Chat the account left takes no write: the Network would refuse
@@ -2257,6 +2283,27 @@ func (s *Service) guardRead(sl *slot, chat string) error {
 	writes := WritesOf(s.networks[sl.network])
 	if reachesSentChats(writes) || reachesCreatedChats(writes) {
 		if cr, ok := sl.sess.(ChatReader); ok && cr.CanRead(chat) {
+			return nil
+		}
+	}
+	return protocol.Err(protocol.CodeNotOwnChat)
+}
+
+// guardSend is guardChat for a send with no file. Where guardChat refuses,
+// it lets the send through to a Chat the Session's CanSendToRequest allows:
+// a message request on a Network whose connector accepts it with the
+// message (LinkedIn), which the send then accepts. A Chat the account left
+// stays shut, and so does every Network whose writes don't reach the Chats
+// it sent.
+func (s *Service) guardSend(sl *slot, chat string) error {
+	if s.guardChat(sl, chat) == nil {
+		return nil
+	}
+	if chat == "" || sl.st.LeaveState(chat) == store.Left {
+		return protocol.Err(protocol.CodeNotOwnChat)
+	}
+	if reachesSentChats(WritesOf(s.networks[sl.network])) {
+		if rs, ok := sl.sess.(RequestSender); ok && rs.CanSendToRequest(chat) {
 			return nil
 		}
 	}
@@ -2422,7 +2469,13 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 	if p.Text == "" && p.File == nil {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	return s.write("send", p.Chat, p.Key, nil, func(sl *slot, chat string) (any, error) {
+	// A text send may reach a LinkedIn message request, which it accepts. A
+	// send with a file keeps every write's gate.
+	gate := s.guardSend
+	if p.File != nil {
+		gate = s.guardChat
+	}
+	return s.writeGated("send", p.Chat, p.Key, gate, nil, func(sl *slot, chat string) (any, error) {
 		out := Outgoing{Text: p.Text}
 		kind := "text"
 		var file *store.File

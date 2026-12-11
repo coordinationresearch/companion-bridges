@@ -145,6 +145,20 @@ func writesExistingChats(ad Adapter) bool {
 	return ok && w.WritesExistingChats() && !writesAnyChat(ad)
 }
 
+// RequestTextSender is an Adapter whose connector accepts a message request
+// with a text message, in the one call that sends it, and whose Network may
+// take such a send (the Owner's decision of 2026-12-11). LinkedIn is the
+// one. Instagram and X accept a request with a separate call before the
+// message, which nothing here makes, so their requests stay shut.
+type RequestTextSender interface {
+	SendsIntoRequests() bool
+}
+
+func sendsIntoRequests(ad Adapter) bool {
+	r, ok := ad.(RequestTextSender)
+	return ok && r.SendsIntoRequests()
+}
+
 // CreatedChatWriter is an Adapter whose Network lets writes reach, besides
 // the own Chat, a one-to-one Chat chats.create gave (decision 39 of
 // 2026-11-24). LinkedIn is one.
@@ -373,10 +387,20 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 		// Files stay with the Network until file.get asks for one.
 		dm.SetUseDirectMedia()
 	}
-	if err := s.br.Start(context.WithoutCancel(ctx)); err != nil {
+	// bridgev2's Start, split so the request flags bridgev2 stored are kept
+	// before any login connects: a change the Network reports while the
+	// logins start is then told (requestFlag), not taken as the first look.
+	startCtx := s.br.Log.WithContext(context.WithoutCancel(ctx))
+	if err := s.br.StartConnectors(startCtx); err != nil {
 		raw.Close()
 		return nil, err
 	}
+	s.mx.seedRequests(startCtx)
+	if err := s.br.StartLogins(startCtx); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	go s.br.PostStart(startCtx)
 	if login := s.login(); login != nil {
 		s.watch(login)
 	}
@@ -576,7 +600,8 @@ func (s *Session) OwnChats() []string {
 }
 
 // IsOwnChat implements core.Session. A Chat the Network holds as a message
-// request is never own: a write there would accept the request first.
+// request is never own: a write there would accept the request first. Only
+// CanSendToRequest lets a write, a text send, into a request.
 func (s *Session) IsOwnChat(chat string) bool {
 	login := s.login()
 	if login == nil || chat == "" || !s.ad.IsOwnChat(login, networkid.PortalID(chat)) {
@@ -591,11 +616,12 @@ func (s *Session) IsOwnChat(chat string) bool {
 
 // CanWrite implements core.ChatWriter. On a Network whose Adapter writes to
 // any Chat, a write may go to a Chat the store holds, which only the Network
-// can have sent, unless bridgev2 holds it as a message request. On a Network
-// that writes to the Chats it sent (Instagram), bridgev2 must also hold a
-// portal: a Chat with none, such as one a kept history joined into this
-// sign-in that the Network hasn't sent again, is shut, since nothing says
-// whether it is a request.
+// can have sent, unless bridgev2 holds it as a message request, which only
+// markRead (CanRead) and, on LinkedIn, a text send (CanSendToRequest) may
+// reach. On a Network that writes to the Chats it sent (Instagram), bridgev2
+// must also hold a portal: a Chat with none, such as one a kept history
+// joined into this sign-in that the Network hasn't sent again, is shut,
+// since nothing says whether it is a request.
 func (s *Session) CanWrite(chat string) bool {
 	login := s.login()
 	if login == nil || chat == "" {
@@ -672,7 +698,7 @@ func (s *Session) keyedPortal(ctx context.Context, key networkid.PortalKey) *bri
 // IsCreatedChat implements core.CreatedChats. On a Network whose Adapter
 // writes to the Chats chats.create gave, a write may go to a Chat the store
 // holds and records as one a chats.create gave (Store.MarkCreated), unless
-// bridgev2 holds it as a message request.
+// bridgev2 holds it as a message request (see CanSendToRequest).
 func (s *Session) IsCreatedChat(chat string) bool {
 	login := s.login()
 	if login == nil || chat == "" {
@@ -721,16 +747,64 @@ func (s *Session) anyChat(login *bridgev2.UserLogin, key networkid.PortalKey) bo
 }
 
 // messageRequest reports whether bridgev2 holds the portal keyed key as a
-// message request. bridgev2 accepts such a request before it hands the
-// connector a message or a reaction there (autoAcceptMessageRequest), so no
-// write but a read mark (CanRead) may go to one. A portal it cannot read
-// counts as one.
+// message request. Sending a message or a reaction there accepts it: bridgev2
+// accepts first (autoAcceptMessageRequest), or the connector accepts with the
+// message itself. So no write but a read mark (CanRead) and, on LinkedIn, a
+// text send (requestTakesText) may go to one. A portal it cannot read counts
+// as one. requestTakesText never uses this fallback: it needs a portal it
+// read and found flagged.
 func (s *Session) messageRequest(ctx context.Context, key networkid.PortalKey) bool {
 	if s.br == nil {
 		return true
 	}
 	portal, err := s.br.GetExistingPortalByKey(ctx, key)
 	return err != nil || (portal != nil && portal.MessageRequest)
+}
+
+// CanSendToRequest implements core.RequestSender: requestTakesText for a
+// Chat the store holds.
+func (s *Session) CanSendToRequest(chat string) bool {
+	login := s.login()
+	if login == nil || chat == "" {
+		return false
+	}
+	key, ok := s.storedKey(chat)
+	return ok && s.requestTakesText(context.Background(), login, key)
+}
+
+// requestTakesText reports whether a text message may go to the portal keyed
+// key, a message request, and accept it: the Adapter opts in
+// (RequestTextSender), the store holds the Chat under the same key (anyChat),
+// bridgev2 holds the portal under exactly that key with a room, or one the
+// stand-in is making (heldPortal), and flags it
+// as a request, and the connector says it accepts a request with the message
+// itself (AcceptWithMessage fully supported). bridgev2 then calls no accept of
+// its own, and the connector sends the message as the accept (LinkedIn's
+// conversationState ACCEPTED). A connector that stops saying so would have
+// bridgev2 accept by a separate call first, a path nobody reviewed, so the
+// send is refused.
+func (s *Session) requestTakesText(ctx context.Context, login *bridgev2.UserLogin, key networkid.PortalKey) bool {
+	if !sendsIntoRequests(s.ad) || login == nil || login.Client == nil || !s.anyChat(login, key) {
+		return false
+	}
+	// A room the stand-in is making counts, as for writable (heldPortal), so
+	// the new Chat's announcement already reads sendable.
+	portal := s.keyedPortal(ctx, key)
+	if portal == nil || !portal.MessageRequest || !s.heldPortal(ctx, key) {
+		return false
+	}
+	caps := login.Client.GetCapabilities(ctx, portal)
+	return caps != nil && caps.MessageRequest != nil && caps.MessageRequest.AcceptWithMessage == event.CapLevelFullySupported
+}
+
+// plainText reports whether evt is a text message: no file, no edit, and
+// nothing but MsgText. A reply is one.
+func plainText(evt *event.Event) bool {
+	if evt.Type != event.EventMessage {
+		return false
+	}
+	content, ok := evt.Content.Parsed.(*event.MessageEventContent)
+	return ok && content.MsgType == event.MsgText && content.URL == "" && content.File == nil && content.NewContent == nil && content.RelatesTo.GetReplaceID() == ""
 }
 
 // ---------- sign-in ----------
@@ -1025,7 +1099,8 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 // a Chat the store holds is let through too, and on one whose Adapter writes to the Chats chats.create
 // gave (LinkedIn), a room for such a Chat. The other exception is
 // reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that is
-// a message request is refused whatever else holds, but for a read receipt.
+// a message request is refused whatever else holds, but for a read receipt
+// and, on LinkedIn, a text message the connector sends as the accept.
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
 	key, ok := portalKeyFor(evt.RoomID)
 	if !ok {
@@ -1080,10 +1155,12 @@ func (s *Session) chatLock(chat string) *sync.RWMutex {
 
 // allows is deliver's gate, which MarkRead's direct call to the connector
 // passes too. A message request takes no event but a read receipt, which
-// never accepts it (CanRead).
+// never accepts it (CanRead), and a text message where requestTakesText
+// says the connector accepts the request with it. A file, an edit, a
+// reaction and a removal stay shut there.
 func (s *Session) allows(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) bool {
 	key, ok := portalKeyFor(evt.RoomID)
-	return ok && (evt.Type == event.EphemeralEventReceipt || !s.messageRequest(ctx, key)) && (s.ad.IsOwnChat(login, key.ID) || (s.anyChat(login, key) && s.fitsSentChat(ctx, login, key, evt)) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt))
+	return ok && (evt.Type == event.EphemeralEventReceipt || !s.messageRequest(ctx, key) || (plainText(evt) && s.requestTakesText(ctx, login, key))) && (s.ad.IsOwnChat(login, key.ID) || (s.anyChat(login, key) && s.fitsSentChat(ctx, login, key, evt)) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt))
 }
 
 // networkError is a write's failure as the connector gave it: a sure

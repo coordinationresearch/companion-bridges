@@ -259,7 +259,8 @@ func TestLinkedInCreatedChatGoesWithItsHistory(t *testing.T) {
 
 // Any Chat LinkedIn sent takes a mark read, a send, a reply and a reaction,
 // and says so (writable), until it is a message request (the Owner's
-// decision of 2026-12-06).
+// decision of 2026-12-06). A request then takes a read mark, and a text send
+// only where the connector accepts it with the message.
 func TestLinkedInWritesToTheChatsItSent(t *testing.T) {
 	h := liSignedIn(t)
 	writable := func() any {
@@ -312,6 +313,12 @@ func TestLinkedInWritesToTheChatsItSent(t *testing.T) {
 	}
 	if writable() != false || readable() != true {
 		t.Errorf("a message request reads writable %v, readable %v", writable(), readable())
+	}
+	// The fake connector does not say a message accepts a request, as
+	// mautrix-linkedin does, so a send stays shut here too
+	// (TestLinkedInSendAcceptsAMessageRequest has the connector's word).
+	if s := h.ok("chats.get", map[string]any{"chat": liDMChat})["chat"].(map[string]any)["sendable"]; s != false {
+		t.Errorf("a message request with no word from the connector reads sendable %v", s)
 	}
 	for method, params := range map[string]map[string]any{"send": {"text": "fixture"}, "react": {"message": "li-dm-1", "emoji": "👍"}, "edit": {"message": "li-dm-2", "text": "fixture changed"}, "delete": {"message": "li-dm-2"}} {
 		params["chat"], params["key"] = liDMChat, "request-"+method

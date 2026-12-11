@@ -110,6 +110,10 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   any Chat the Network sent that isn't a message request, and edits and
   deletes nothing there, apart from LinkedIn's Chats above. This is the
   Owner's decision of 2026-12-06.
+- On LinkedIn, sends a text message or a reply to a message request, which
+  accepts it as a reply on linkedin.com does. Files, reactions, edits and
+  deletes stay off there, and Instagram and X requests stay shut. This is
+  the Owner's decision of 2026-12-11.
 - Leaves a group or a channel through `chats.leave` on WhatsApp (groups and
   Channels), Instagram and LinkedIn (groups), Slack (channels) and X (groups
   and one-to-one Chats, the Owner's decision of 2026-12-10), and keeps the
@@ -247,11 +251,16 @@ A caller that doesn't know a value treats it as `own_chat_only`. A Chat `chats.l
 give carries `created_chat: true` when writes reach it as one a
 `chats.create` gave, and, on a Network whose writes say `any_chat`,
 `existing_chats` or `existing_and_created_chats`, `writable`: whether a write may go there now, false for a
-message request, and `readable`: whether `markRead` may go there now, the
-same as `writable` but true for a message request the Network sent. A new
-Chat's `chat.changed` with the reason `created` already says
-`writable: true` when it is. A caller that gets no `readable` reads
-`writable` in its place.
+message request, `readable`: whether `markRead` may go there now, the
+same as `writable` but true for a message request the Network sent, and
+`sendable`: whether a `send` with text and no file may go there now, the
+same as `writable` but true for a LinkedIn message request, which the send
+accepts. A new Chat's `chat.changed` with the reason `created` already says
+`writable: true` when it is. A caller that gets no `readable` or no
+`sendable` reads `writable` in its place. When a Chat becomes a message
+request or stops being one, as when the Owner accepts it on the Network's
+own site or a LinkedIn send accepted it, `chat.changed` goes out with the
+reason `request` and the row's new `writable`, `readable` and `sendable`.
 
 Each Network in `hello` also carries `leave`: true when `chats.leave` can
 leave some of its Chats (`whatsapp`, `instagram`, `linkedin`, `slack` and
@@ -633,6 +642,12 @@ These fields are all optional additions to protocol 2.
   channel's `kind` is `group`. A group DM is `kind: "group"` without it, and
   a DM is `kind: "dm"`. A channel that becomes a group DM, or back, sends
   `chat.changed` with the reason `kind`.
+- A Chat that becomes a message request, or stops being one, sends
+  `chat.changed` with the reason `request`, on every Network that marks
+  requests. The program keeps each room's last flag from bridgev2's bridge
+  info, read from bridgev2's own record when the Session opens, so a change
+  that comes while it was off is told too. A sync that only renames a Chat
+  sends none.
 - `can_leave: true`, on both, marks a Chat `chats.leave` may leave now: a
   group or a channel of a kind its Network leaves, or on X a one-to-one
   Chat, that is not a message request. Absent when false, and on every
@@ -769,12 +784,29 @@ write names a part as such a string, not as a number.
   the same again. Every other rule holds there as everywhere: one emoji per
   reaction, no write to a message request, `edit` and `delete` only on the
   account's own message, and a key on every write.
-- No write but `markRead` goes to a Chat the Network holds as a message
-  request, since bridgev2 accepts the request before it sends a message or
-  a reaction there. Such a Chat is not own, a message in it is not the
-  account's for `react` and `unreact`, which answer `not_own_chat`, and
-  `deliver` refuses any event for it but a read receipt. LinkedIn,
-  Instagram and X all mark message requests.
+- No write but `markRead`, and on LinkedIn a `send` with text and no file,
+  goes to a Chat the Network holds as a message request, since a message or
+  a reaction there accepts the request. Such a Chat is not own, a message in
+  it is not the account's for `react` and `unreact`, which answer
+  `not_own_chat`, and `deliver` refuses any event for it but a read receipt
+  and that text message. LinkedIn, Instagram and X all mark message
+  requests.
+- A LinkedIn `send` with text, with or without `reply_to`, reaches a
+  message request (`guardSend`, `CanSendToRequest`) and accepts it, the
+  Owner's decision of 2026-12-11. It needs all of these: bridgev2 holds the
+  Chat's portal under exactly the stored key with a room, flags it as a
+  request, and the connector says it accepts a request with the message
+  itself (`AcceptWithMessage` fully supported). bridgev2 then calls no
+  separate accept, and the connector sends the message with the
+  conversation's state set to accepted. A portal the program can't read, or
+  a connector that stops saying so, keeps the send refused. The program
+  does not clear the flag itself: the connector does when the message comes
+  back from LinkedIn, or at the next sync, and `chat.changed` with the
+  reason `request` says so. Until then the row reads `writable: false,
+  sendable: true`, a second send goes the same way, and reactions wait. It
+  uses the same key as every write, and one key sends once. Instagram's and
+  X's connectors accept with a separate call before the message, so their
+  requests stay shut to `send`.
 - `markRead` reaches a message request the Network sent (`guardRead`,
   `CanRead`), so opening a request marks it read on the Network as it does
   any other Chat. It never accepts the request: the program hands the
@@ -782,8 +814,8 @@ write names a part as such a string, not as a number.
   message or a reaction (`autoAcceptMessageRequest`), and the read receipt
   handlers of LinkedIn, Instagram, X, WhatsApp and Slack (checked against
   the versions in `go.mod` on 2026-12-10) mark the conversation read and
-  accept nothing. Sends, replies, reactions, edits, deletes and leaves stay
-  refused there.
+  accept nothing. Reactions, edits, deletes and leaves stay refused there,
+  and so do sends and replies but LinkedIn's text above.
 - `send` takes an optional `reply_to` and `reply_to_part`, with the same rule.
   A reply goes out only when bridgev2 holds its target in the same Chat;
   otherwise, as for a message kept history brought back that this sign-in's
@@ -1179,7 +1211,11 @@ the Owner's decision of 2026-11-24.
 
 No LinkedIn Chat is own. `send`, `react`, `unreact` and `markRead` reach any
 Chat LinkedIn has sent that is not a message request, the Owner's decision of
-2026-12-06, and `markRead` a message request too. The connector marks the whole conversation read, whatever `up_to`
+2026-12-06, and `markRead` a message request too. A `send` with text and no
+file, a reply among them, reaches a message request as well and accepts it,
+the Owner's decision of 2026-12-11 (see "Writes" above). Its row reads
+`sendable: true` and `writable: false` until LinkedIn says the request is
+accepted. The connector marks the whole conversation read, whatever `up_to`
 names. `edit` and `delete` reach only a Chat a `chats.create` gave. `deliver`
 holds the same rules (`fitsSentChat`), and lets a reaction through only with
 one emoji, on a message bridgev2 holds in that Chat. Edits and removals
