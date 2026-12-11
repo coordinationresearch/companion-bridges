@@ -150,6 +150,17 @@ func (Slack) WritesExistingChats() bool { return true }
 // for bridgev2 to enforce.
 func (Slack) KeepsSeveralReactions() bool { return true }
 
+// OwnsCustomEmoji implements CustomEmojiReactor: the key is a custom
+// emoji's of login's own workspace, by the team it holds.
+func (Slack) OwnsCustomEmoji(login *bridgev2.UserLogin, key string) bool {
+	emoji := slackCustomEmoji(key)
+	if emoji == nil || login == nil {
+		return false
+	}
+	team, _ := slackid.ParseUserLoginID(login.ID)
+	return team != "" && strings.EqualFold(team, emoji.TeamID)
+}
+
 // SameReaction implements reactionMatcher: bridgev2 keeps a Slack
 // reaction under Slack's shortcode for the emoji, such as "+1" for 👍, and
 // a custom emoji's under its name, which its key holds. One the account
@@ -334,15 +345,11 @@ const slackEmojiKnown = `SELECT COUNT(*) FROM emoji WHERE team_id=$1 AND image_m
 // workspace's custom emoji, by what the key holds and by the connector's
 // record of the workspace's emoji. A key of another workspace, or of an
 // emoji the connector never saw or has since dropped, is not.
-func (Slack) KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) bool {
+func (s Slack) KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) bool {
+	if !s.OwnsCustomEmoji(login, key) || login.Bridge == nil || login.Bridge.DB == nil {
+		return false
+	}
 	emoji := slackCustomEmoji(key)
-	if emoji == nil || login == nil || login.Bridge == nil || login.Bridge.DB == nil {
-		return false
-	}
-	team, _ := slackid.ParseUserLoginID(login.ID)
-	if team == "" || !strings.EqualFold(team, emoji.TeamID) {
-		return false
-	}
 	var n int
 	if err := login.Bridge.DB.QueryRow(ctx, slackEmojiKnown, emoji.TeamID, key).Scan(&n); err != nil {
 		return false

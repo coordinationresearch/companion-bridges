@@ -531,6 +531,11 @@ type CustomEmoji interface {
 	// that emoji. react answers a key it doesn't know with bad_request
 	// before the key is used.
 	KnowsCustomEmoji(ctx context.Context, key string) bool
+	// OwnsCustomEmoji reports whether key names an emoji of this account's
+	// own workspace, whether or not the connector still knows it. unreact
+	// answers any other key with bad_request before the key is used, since
+	// another workspace's emoji can share a name with one of this one's.
+	OwnsCustomEmoji(key string) bool
 }
 
 // CustomEmojiScope is a Network whose Sessions take custom emoji

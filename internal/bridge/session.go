@@ -1453,8 +1453,11 @@ func withoutVariation(s string) string {
 // CustomEmojiReactor is an Adapter whose Network reacts with a custom emoji
 // named by its key (Slack). KnowsCustomEmoji reports whether the
 // connector, signed in as login, knows key as one of the account's emoji.
+// OwnsCustomEmoji reports whether key names an emoji of login's own
+// workspace, known to the connector or not.
 type CustomEmojiReactor interface {
 	KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) bool
+	OwnsCustomEmoji(login *bridgev2.UserLogin, key string) bool
 }
 
 // ReactsWithCustomEmoji implements core.CustomEmojiScope.
@@ -1476,6 +1479,14 @@ func (s *Session) KnowsCustomEmoji(ctx context.Context, key string) bool {
 	ce, ok := s.ad.(CustomEmojiReactor)
 	login := s.login()
 	return ok && login != nil && ce.KnowsCustomEmoji(ctx, login, key)
+}
+
+// OwnsCustomEmoji implements core.CustomEmoji through the Adapter, for the
+// signed-in account.
+func (s *Session) OwnsCustomEmoji(key string) bool {
+	ce, ok := s.ad.(CustomEmojiReactor)
+	login := s.login()
+	return ok && login != nil && ce.OwnsCustomEmoji(login, key)
 }
 
 // TakesEdits implements core.Editor: the Network's connector handles edits,

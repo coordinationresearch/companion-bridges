@@ -2,6 +2,7 @@ package core
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
@@ -27,6 +28,7 @@ func TestReactTakesAKnownCustomEmojiKey(t *testing.T) {
 	}{
 		{false, ownChatID, fixtureEmojiKey, protocol.CodeUnsupported},
 		{true, ownChatID, unknown, protocol.CodeBadRequest},
+		{true, ownChatID, "mxc://companion.local/elsewhere0b54", protocol.CodeBadRequest},
 		{true, otherChatID, fixtureEmojiKey, protocol.CodeNotOwnChat},
 		{true, ownChatID, "mxc://companion.local/has spaces", protocol.CodeBadRequest},
 		{true, ownChatID, "mxc://companion.local/", protocol.CodeBadRequest},
@@ -97,6 +99,15 @@ func TestUnreactNamesWhichReaction(t *testing.T) {
 			t.Errorf("unreact %q named %q to the Session", c.emoji, got)
 		}
 	}
+	// A null emoji is one left out.
+	if res := h.ok("unreact", map[string]any{"chat": ownChatID, "key": "U4", "message": "m2", "emoji": nil}); res["status"] != StatusDone {
+		t.Fatalf("unreact with a null emoji: %v", res)
+	}
+	h.fake.mu.Lock()
+	if h.fake.unreactEmoji != "" {
+		t.Errorf("a null emoji named %q", h.fake.unreactEmoji)
+	}
+	h.fake.mu.Unlock()
 	calls := h.fake.called("unreact")
 	for i, c := range []struct {
 		emoji  string
@@ -106,6 +117,8 @@ func TestUnreactNamesWhichReaction(t *testing.T) {
 		{fixtureEmojiKey, false, protocol.CodeUnsupported},
 		{"ok", true, protocol.CodeBadRequest},
 		{"👍👍", true, protocol.CodeBadRequest},
+		{"", true, protocol.CodeBadRequest},
+		{"mxc://companion.local/elsewhere0b54", true, protocol.CodeBadRequest},
 	} {
 		h.fake.custom = c.custom
 		key := "V" + string(rune('a'+i))
@@ -138,5 +151,19 @@ func TestHelloSaysReactionsTakeCustomEmoji(t *testing.T) {
 		if custom, ok := n.(map[string]any)["custom_emoji"].(bool); !ok || custom {
 			t.Errorf("a Network with no custom emoji: %v", n)
 		}
+	}
+}
+
+// A custom emoji's key as long as Slack's longest media ID makes it, a
+// 16-byte team, a 100-byte name and a 32-byte file name, hex-encoded, has
+// the key's shape.
+func TestLongestSlackEmojiKeyHasTheShape(t *testing.T) {
+	id := "05" + strings.Repeat("10"+strings.Repeat("54", 16), 1)
+	id += "64" + strings.Repeat("61", 100) + "20" + strings.Repeat("62", 32)
+	if len(id) != 304 || !IsCustomEmojiKey("mxc://companion.local/"+id) {
+		t.Errorf("the longest Slack key (%d hex digits) has no key's shape", len(id))
+	}
+	if IsCustomEmojiKey("mxc://companion.local/" + id + "0") {
+		t.Error("a key past the longest Slack media ID has a key's shape")
 	}
 }

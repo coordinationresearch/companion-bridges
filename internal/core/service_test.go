@@ -254,6 +254,9 @@ func (s *fakeSess) TakesCustomEmoji() bool {
 	defer s.net.mu.Unlock()
 	return s.net.custom
 }
+func (s *fakeSess) OwnsCustomEmoji(key string) bool {
+	return !strings.Contains(key, "elsewhere")
+}
 func (s *fakeSess) KnowsCustomEmoji(_ context.Context, key string) bool {
 	s.net.mu.Lock()
 	defer s.net.mu.Unlock()

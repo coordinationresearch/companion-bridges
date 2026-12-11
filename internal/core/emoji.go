@@ -8,7 +8,10 @@ import (
 
 // customEmojiKey is the shape of a custom emoji's key as Companion keeps it:
 // its picture's content URI, such as Slack's mxc://companion.local/<hex>.
-var customEmojiKey = regexp.MustCompile(`^mxc://[A-Za-z0-9.-]{1,64}/[A-Za-z0-9_-]{1,220}$`)
+// The ID's bound fits the longest Slack emoji media ID hex-encoded: a type
+// byte and three length-prefixed strings of at most 16, 100 and 32 bytes,
+// 152 bytes or 304 hex digits.
+var customEmojiKey = regexp.MustCompile(`^mxc://[A-Za-z0-9.-]{1,64}/[A-Za-z0-9_-]{1,304}$`)
 
 // IsCustomEmojiKey reports whether s has the shape of a custom emoji's key.
 // Whether the Network knows the emoji is the Session's to say

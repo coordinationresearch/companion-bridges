@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,6 +77,15 @@ func TestSlackKnowsACustomEmojiByTheConnectorsRecord(t *testing.T) {
 	}
 	if !(&Network{Adapter: Slack{}}).ReactsWithCustomEmoji() {
 		t.Error("hello says Slack takes no custom emoji")
+	}
+	if !sess.OwnsCustomEmoji(unseen) || sess.OwnsCustomEmoji(elsewhere) || sess.OwnsCustomEmoji(file) {
+		t.Error("OwnsCustomEmoji reads the workspace wrong")
+	}
+	// The longest key Slack's media IDs make keeps its shape and its name.
+	long := strings.Repeat("n", 100)
+	longKey := slackKey((&slackid.DirectMediaEmoji{TeamID: "T0123456789ABCDE", EmojiID: long, FileName: strings.Repeat("f", 32)}).MediaID())
+	if name, _ := (Slack{}).ReactionPicture(ctx, nil, "", longKey); !core.IsCustomEmojiKey(longKey) || name != long {
+		t.Errorf("the longest key (%d characters) reads %q", len(longKey), name)
 	}
 	for _, ad := range []Adapter{WhatsApp{}, NewInstagram(), LinkedIn{}, X{}, Roam{}} {
 		if (&Session{ad: ad}).TakesCustomEmoji() || (&Network{Adapter: ad}).ReactsWithCustomEmoji() {

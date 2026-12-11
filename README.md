@@ -791,15 +791,16 @@ write names a part as such a string, not as a number.
   is one emoji and nothing else, at most 40 bytes: one emoji with its skin
   tone, a flag, a keycap, or emoji joined by ZWJ. Or it is a custom emoji's
   key, a content URI of the shape `mxc://<server>/<id>` (server at most 64
-  letters, digits, dots and dashes; id at most 220 letters, digits, `_` and
-  `-`). Anything else, a letter, a word or two emoji among them, answers
+  letters, digits, dots and dashes; id at most 304 letters, digits, `_` and
+  `-`, which fits the longest Slack emoji media ID hex-encoded). Anything else, a letter, a word or two emoji among them, answers
   `bad_request` before the gate and the key, on every Network, because X
   sends the string end to end. `deliver` checks the reaction's key again on
   LinkedIn and X, and lets no custom key through there.
 - A custom emoji's key passes the gate as any reaction does. Then, before
   the key is used, a Network that takes no custom emoji (every one but
   Slack, `hello`'s `custom_emoji`) answers `unsupported`, and on Slack a key
-  the connector doesn't know answers `bad_request`. The connector knows a
+  of another workspace, or one the connector doesn't know, answers
+  `bad_request`. The connector knows a
   key when its record of the workspace's emoji (its `emoji` table in
   `bridge.db`) holds it as a picture of this sign-in's workspace; it sends
   such a reaction as the emoji's shortcode. A key of another workspace, an
@@ -864,11 +865,13 @@ write names a part as such a string, not as a number.
   custom emoji's key as `react` takes them, it takes back only the
   account's reaction with that emoji, matched as bridgev2 keeps it (on
   Slack by shortcode, or by the name a custom key holds), with or without
-  a variation selector. Without `emoji` it takes back any one of them, as
-  before. `emoji` of any other shape answers `bad_request` before the gate,
-  and a custom key on a Network with no custom emoji `unsupported` before
-  the key is used; a custom key need not be one the connector still knows,
-  since the workspace may have removed the emoji since. It answers like
+  a variation selector. Without `emoji`, or with `null`, it takes back any
+  one of them, as before. `emoji` of any other shape, `""` among them,
+  answers `bad_request` before the gate. A custom key on a Network with no
+  custom emoji answers `unsupported`, and one of another workspace
+  `bad_request`, both before the key is used. A custom key need not be one
+  the connector still knows, since the workspace may have removed the emoji
+  since. It answers like
   `react`, and `not_done` when the account has no reaction there, or none
   with that emoji, that the bridge knows of. A reaction replaces the account's
   last one on the message on every Network but Slack, which keeps each
