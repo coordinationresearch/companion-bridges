@@ -40,9 +40,6 @@ var (
 	// ErrStreamOverflow: a stream's reader fell too far behind and the
 	// stream was ended.
 	ErrStreamOverflow = errors.New("roam: a stream's reader fell behind")
-	// ErrNotSent: a call's frame could not be written, so the server never
-	// read it.
-	ErrNotSent = errors.New("roam: the call did not go out")
 )
 
 // Fatal reports whether err is one after which Roam's own app stops
@@ -86,6 +83,10 @@ type RPCError struct {
 	Reason  string
 	Origin  string
 	Message string
+	// Refused holds when the answer was Roam's own refusal: status "error"
+	// with an error object. An answer with no status, another status, or
+	// no error object is not known to be one.
+	Refused bool
 }
 
 func (e *RPCError) Error() string {

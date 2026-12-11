@@ -397,7 +397,7 @@ func (c *Conn) answer(payload json.RawMessage) {
 		return
 	}
 	if a.Response.Status != "success" {
-		e := &RPCError{Kind: p.kind}
+		e := &RPCError{Kind: p.kind, Refused: a.Response.Status == "error" && a.Response.Error != nil}
 		if a.Response.Error != nil {
 			e.Message, e.Origin, e.Reason = a.Response.Error.Message, a.Response.Error.Origin, a.Response.Error.Metadata.Reason
 		}
@@ -538,7 +538,7 @@ func (c *Conn) Call(ctx context.Context, req Request, resp any) error {
 	c.mu.Unlock()
 	if err := c.write(ctx, msg); err != nil {
 		c.drop(id)
-		return fmt.Errorf("%w: %s: %w", ErrNotSent, kind, err)
+		return fmt.Errorf("roam: %s did not go out: %w", kind, err)
 	}
 	select {
 	case r := <-p.ch:

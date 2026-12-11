@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/roam/roamtest"
 )
 
 // roLeaveRun is a signed-in Roam account whose channel holds a message,
@@ -102,16 +103,20 @@ func TestRoamLeaveRefused(t *testing.T) {
 }
 
 // An answer that doesn't say the account is out of the group, one that
-// says it is still in, and a socket that closes before the answer, are all
-// unsure: the channel stays listed, marked leaving, and can be left again.
+// says it is still in, an error answer not shaped as Roam's refusal, and a
+// socket that closes before the answer, are all unsure: the channel stays listed, marked leaving, and can be left again.
 func TestRoamLeaveWithNoClearAnswerIsUnsure(t *testing.T) {
 	still := map[string]any{"memberOfGroupIds": []string{roGroup}}
 	silent := map[string]any{"memberAddresses": []any{}}
 	split := map[string]any{"memberOfGroupIds": []string{}, "permissions": map[string]any{"isExistingMember": true}}
-	for name, answer := range map[string]any{"still in": still, "silent": silent, "at odds": split, "lost": nil} {
+	unshaped := roamtest.Raw{"status": "error"}
+	for name, answer := range map[string]any{"still in": still, "silent": silent, "at odds": split, "unshaped error": unshaped, "lost": nil} {
 		t.Run(name, func(t *testing.T) {
 			var r *roRun
 			r = roLeaveRun(t, func(string) (any, error) {
+				if raw, ok := answer.(roamtest.Raw); ok {
+					return nil, raw
+				}
 				if answer == nil {
 					go r.world.fake.CloseAll(1011)
 					time.Sleep(300 * time.Millisecond)

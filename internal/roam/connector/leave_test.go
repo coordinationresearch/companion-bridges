@@ -17,10 +17,11 @@ func TestLeaveNotTaken(t *testing.T) {
 		err  error
 		sure bool
 	}{
-		{&roam.RPCError{Kind: "crpc_grp_LeaveGroup", Reason: "forbidden"}, true},
+		{&roam.RPCError{Kind: "crpc_grp_LeaveGroup", Reason: "forbidden", Refused: true}, true},
+		{&roam.RPCError{Kind: "crpc_grp_LeaveGroup"}, false},
 		{&roam.ThrottledError{Kind: "crpc_grp_LeaveGroup", Until: time.Now().Add(time.Minute)}, true},
 		{roam.ErrNotConnected, true},
-		{fmt.Errorf("%w: crpc_grp_LeaveGroup: %w", roam.ErrNotSent, context.Canceled), true},
+		{fmt.Errorf("roam: crpc_grp_LeaveGroup did not go out: %w", context.Canceled), false},
 		{fmt.Errorf("%w (code 1011)", roam.ErrClosed), false},
 		{fmt.Errorf("roam: crpc_grp_LeaveGroup: %w", context.DeadlineExceeded), false},
 		{roam.ErrPongTimeout, false},
