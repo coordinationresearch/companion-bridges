@@ -151,8 +151,13 @@ func (Slack) WritesExistingChats() bool { return true }
 func (Slack) KeepsSeveralReactions() bool { return true }
 
 // SameReaction implements reactionMatcher: bridgev2 keeps a Slack
-// reaction under Slack's shortcode for the emoji, such as "+1" for 👍.
+// reaction under Slack's shortcode for the emoji, such as "+1" for 👍, and
+// a custom emoji's under its name, which its key holds. One the account
+// added through the bridge has no picture URI beside the name.
 func (Slack) SameReaction(emoji string, r *database.Reaction) bool {
+	if custom := slackCustomEmoji(emoji); custom != nil {
+		return string(r.EmojiID) == custom.EmojiID
+	}
 	code := slackemoji.GetShortcode(emoji)
 	return code != "" && string(r.EmojiID) == code
 }
@@ -288,23 +293,61 @@ const slackEmojiHost = "emoji.slack-edge.com"
 // key alone answers, signed in or not. Any other key, a file's URI among
 // them, is no custom emoji.
 func (Slack) ReactionPicture(_ context.Context, _ *bridgev2.UserLogin, _, key string) (name, uri string) {
-	rest, ok := strings.CutPrefix(key, "mxc://"+serverName+"/")
-	if !ok || rest == "" {
-		return "", ""
-	}
-	raw, err := hex.DecodeString(rest)
-	if err != nil {
-		return "", ""
-	}
-	parsed, err := slackid.ParseMediaID(networkid.MediaID(raw))
-	if err != nil {
-		return "", ""
-	}
-	emoji, ok := parsed.(*slackid.DirectMediaEmoji)
-	if !ok || emoji.EmojiID == "" || emoji.TeamID == "" || emoji.FileName == "" {
+	emoji := slackCustomEmoji(key)
+	if emoji == nil {
 		return "", ""
 	}
 	return emoji.EmojiID, key
+}
+
+// slackCustomEmoji reads a workspace's custom emoji out of its key, the
+// picture's content URI, or gives nil when the key is no custom emoji.
+func slackCustomEmoji(key string) *slackid.DirectMediaEmoji {
+	rest, ok := strings.CutPrefix(key, "mxc://"+serverName+"/")
+	if !ok || rest == "" {
+		return nil
+	}
+	raw, err := hex.DecodeString(rest)
+	if err != nil {
+		return nil
+	}
+	parsed, err := slackid.ParseMediaID(networkid.MediaID(raw))
+	if err != nil {
+		return nil
+	}
+	emoji, ok := parsed.(*slackid.DirectMediaEmoji)
+	if !ok || emoji.EmojiID == "" || emoji.TeamID == "" || emoji.FileName == "" {
+		return nil
+	}
+	return emoji
+}
+
+// slackEmojiKnown asks the connector's own record of the workspace's
+// custom emoji, its emoji table in bridge.db, whether it holds a picture
+// under key for team. The connector's reaction handler maps a key it holds
+// back to the emoji's shortcode (PreHandleMatrixReaction, by image_mxc)
+// and refuses any other. The team is the sign-in's own, since the
+// connector's lookup reads every team's emoji.
+const slackEmojiKnown = `SELECT COUNT(*) FROM emoji WHERE team_id=$1 AND image_mxc=$2`
+
+// KnowsCustomEmoji implements CustomEmojiReactor: key is one of this
+// workspace's custom emoji, by what the key holds and by the connector's
+// record of the workspace's emoji. A key of another workspace, or of an
+// emoji the connector never saw or has since dropped, is not.
+func (Slack) KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) bool {
+	emoji := slackCustomEmoji(key)
+	if emoji == nil || login == nil || login.Bridge == nil || login.Bridge.DB == nil {
+		return false
+	}
+	team, _ := slackid.ParseUserLoginID(login.ID)
+	if team == "" || !strings.EqualFold(team, emoji.TeamID) {
+		return false
+	}
+	var n int
+	if err := login.Bridge.DB.QueryRow(ctx, slackEmojiKnown, emoji.TeamID, key).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
 }
 
 // FetchesLink implements LinkFetcher: only a workspace's custom emoji, from

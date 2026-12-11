@@ -65,6 +65,11 @@ type fakeNet struct {
 	// reaction an unreact says it took back.
 	several   bool
 	unreacted string
+	// unreactEmoji is the emoji the last unreact named, "" for none.
+	unreactEmoji string
+	// custom makes the Network take custom emoji in reactions, as Slack
+	// does; it knows the keys in emoji.
+	custom bool
 	// onEdit, when set, runs as the Network takes an edit, before it answers.
 	onEdit func()
 }
@@ -232,12 +237,28 @@ func (s *fakeSess) React(ctx context.Context, chat string, target store.Message,
 	s.net.target("react", &target)
 	return "$react-" + emoji, nil
 }
-func (s *fakeSess) Unreact(ctx context.Context, chat string, target store.Message) (string, error) {
+func (s *fakeSess) Unreact(ctx context.Context, chat string, target store.Message, emoji string) (string, error) {
 	s.net.note("unreact " + chat)
 	s.net.target("unreact", &target)
 	s.net.mu.Lock()
 	defer s.net.mu.Unlock()
+	s.net.unreactEmoji = emoji
 	return s.net.unreacted, nil
+}
+
+// TakesCustomEmoji and KnowsCustomEmoji implement CustomEmoji as the fake
+// Network is set: it takes custom emoji with custom, and knows the keys in
+// emoji.
+func (s *fakeSess) TakesCustomEmoji() bool {
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	return s.net.custom
+}
+func (s *fakeSess) KnowsCustomEmoji(_ context.Context, key string) bool {
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	_, ok := s.net.emoji[key]
+	return s.net.custom && ok
 }
 
 // KeepsSeveralReactions implements SeveralReactions as the fake Network is set.

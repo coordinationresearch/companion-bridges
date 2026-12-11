@@ -267,10 +267,12 @@ leave some of its Chats (`whatsapp`, `instagram`, `linkedin`, `slack` and
 `x`), false otherwise (`roam`). A Chat row's `can_leave` then says whether it
 can leave that Chat now, so a caller tells a Network that leaves nothing from
 a Chat it may not leave. A caller that sees no `leave` treats it as false.
+It carries `custom_emoji` too: true when `react` takes a custom emoji's key
+there (`slack`), false otherwise.
 `contacts.check`, `chats.create`, `chats.leave`, `network.read` and `delete` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
-no difference but the `writes` and `leave` values, the `methods` and
+no difference but the `writes`, `leave` and `custom_emoji` values, the `methods` and
 `features` lists, and Chats that leave `chats.list` after a `chats.leave`.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
@@ -282,7 +284,11 @@ whether this build answers `contacts.check`, `network.read`, `chats.create`, `ch
 `hello` also lists `features`, what this build answers beyond its methods:
 `chats.list.left`, `chats.list`'s `left` parameter (see "Chats" below). A
 build with no `features`, or without the name, ignores the parameter and
-never lists a left Chat.
+never lists a left Chat. `react.custom` is `react`'s custom emoji keys, and
+`unreact.emoji` is `unreact`'s `emoji` (see "Writes" below). A build
+without `unreact.emoji` ignores `emoji` and takes back any one of the
+account's reactions on the message, so a caller sends it only to a build
+that lists it.
 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
@@ -724,11 +730,10 @@ These fields are optional additions to protocol 3, on `messages.page`,
   `emoji` or `image` comes without the other or without `chat`. A reaction
   whose emoji is a character has neither field, and nor does a custom emoji
   whose picture the program doesn't know. A custom emoji's `emoji` is a key
-  for display and `file.get` only: on Slack the picture's
-  `mxc://companion.local/...` URI, on Roam its code, such as `:invented:`.
-  `react` takes one Unicode emoji, so it cannot add a custom one, and
-  `unreact` takes no emoji: it takes back the account's own reaction,
-  custom or not. A signed-out Slack account that kept its history still
+  for display and `file.get`, and on Slack for `react` and `unreact` too:
+  on Slack the picture's `mxc://companion.local/...` URI, on Roam its code,
+  such as `:invented:`. Roam's codes are display-only: `react` takes no
+  Roam emoji but a Unicode one. A signed-out Slack account that kept its history still
   gives `name` and `image`, and `file.get` serves only a picture fetched
   before the sign-out, answering `not_signed_in` for any other. A Roam
   account Roam signed out serves only fetched pictures too.
@@ -784,10 +789,23 @@ write names a part as such a string, not as a number.
   part at the Network. With no `part` it reacts to the message's first part.
   A part that is not stored answers `not_done` and reaches nothing. `emoji`
   is one emoji and nothing else, at most 40 bytes: one emoji with its skin
-  tone, a flag, a keycap, or emoji joined by ZWJ. Anything else, a letter,
-  a word or two emoji among them, answers `bad_request` before the gate and
-  the key, on every Network, because X sends the string end to end.
-  `deliver` checks the reaction's key again on LinkedIn and X.
+  tone, a flag, a keycap, or emoji joined by ZWJ. Or it is a custom emoji's
+  key, a content URI of the shape `mxc://<server>/<id>` (server at most 64
+  letters, digits, dots and dashes; id at most 220 letters, digits, `_` and
+  `-`). Anything else, a letter, a word or two emoji among them, answers
+  `bad_request` before the gate and the key, on every Network, because X
+  sends the string end to end. `deliver` checks the reaction's key again on
+  LinkedIn and X, and lets no custom key through there.
+- A custom emoji's key passes the gate as any reaction does. Then, before
+  the key is used, a Network that takes no custom emoji (every one but
+  Slack, `hello`'s `custom_emoji`) answers `unsupported`, and on Slack a key
+  the connector doesn't know answers `bad_request`. The connector knows a
+  key when its record of the workspace's emoji (its `emoji` table in
+  `bridge.db`) holds it as a picture of this sign-in's workspace; it sends
+  such a reaction as the emoji's shortcode. A key of another workspace, an
+  emoji the connector never saw, and one the workspace removed are not
+  known. The reaction is stored under the key, as one that came from Slack
+  is.
 - On WhatsApp the gate lets a write through to any Chat the store holds,
   which only the Network can have sent: a one-to-one Chat or a group. A Chat
   the store does not hold answers `not_own_chat`, so `chats.create` comes
@@ -838,12 +856,21 @@ write names a part as such a string, not as a number.
   When the Network deletes the target after the check and before the send,
   the message goes out as a plain one, into the channel on Slack, and it is
   stored and answered with no `reply_to`.
-- `unreact` takes `message`, an optional `part` and an optional `account`,
-  which must be the Chat's account or the answer is `bad_request`. It takes
-  back the account's own reaction on the message: bridgev2 finds it in its
-  record of reactions, the one on that part first, and the program hands it
-  a removal. It answers like `react`, and `not_done` when the account has no
-  reaction there that the bridge knows of. A reaction replaces the account's
+- `unreact` takes `message`, an optional `part`, an optional `emoji` and an
+  optional `account`, which must be the Chat's account or the answer is
+  `bad_request`. It takes back the account's own reaction on the message:
+  bridgev2 finds it in its record of reactions, the one on that part first,
+  and the program hands it a removal. With `emoji`, a Unicode emoji or a
+  custom emoji's key as `react` takes them, it takes back only the
+  account's reaction with that emoji, matched as bridgev2 keeps it (on
+  Slack by shortcode, or by the name a custom key holds), with or without
+  a variation selector. Without `emoji` it takes back any one of them, as
+  before. `emoji` of any other shape answers `bad_request` before the gate,
+  and a custom key on a Network with no custom emoji `unsupported` before
+  the key is used; a custom key need not be one the connector still knows,
+  since the workspace may have removed the emoji since. It answers like
+  `react`, and `not_done` when the account has no reaction there, or none
+  with that emoji, that the bridge knows of. A reaction replaces the account's
   last one on the message on every Network but Slack, which keeps each
   emoji the account adds; there `unreact` takes back one of them, and only
   that one leaves the stored message, a reaction stored by an older binary

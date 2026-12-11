@@ -1,0 +1,184 @@
+package bridge
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"go.mau.fi/mautrix-slack/pkg/slackid"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/id"
+
+	"github.com/coordinationresearch/companion-bridges/internal/core"
+)
+
+// slEmojiKey is the key of an invented custom emoji of team, as the
+// connector keys its picture.
+func slEmojiKey(team, name string) string {
+	return slackKey((&slackid.DirectMediaEmoji{TeamID: team, EmojiID: name, FileName: "0123abcd.png"}).MediaID())
+}
+
+// slEmojiTable gives the fixture's bridge.db the connector's emoji table,
+// as mautrix-slack's schema makes it, with a row for each key by team.
+func slEmojiTable(t *testing.T, sess *Session, rows map[string][2]string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := sess.br.DB.Exec(ctx, `CREATE TABLE emoji (
+		team_id TEXT NOT NULL, emoji_id TEXT NOT NULL, value TEXT NOT NULL, alias TEXT, image_mxc TEXT,
+		PRIMARY KEY (team_id, emoji_id))`); err != nil {
+		t.Fatal(err)
+	}
+	for key, row := range rows {
+		team, name := row[0], row[1]
+		if _, err := sess.br.DB.Exec(ctx, `INSERT INTO emoji (team_id, emoji_id, value, alias, image_mxc) VALUES ($1, $2, $3, NULL, $4)`,
+			team, name, "https://emoji.slack-edge.com/"+team+"/"+name+"/0123abcd.png", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Slack takes a custom emoji in a reaction when the connector's own record
+// of the workspace's emoji holds its key: that record is how the connector
+// maps the key back to the shortcode it sends. A key the record lacks,
+// another workspace's, and one that is no emoji's picture are refused, and
+// no other Network takes custom emoji at all.
+func TestSlackKnowsACustomEmojiByTheConnectorsRecord(t *testing.T) {
+	ctx := context.Background()
+	sess, _, _ := openSlack(t)
+	party := slEmojiKey(slTeam, "invented-party")
+	unseen := slEmojiKey(slTeam, "invented-unseen")
+	elsewhere := slEmojiKey("T0ELSEWHERE", "invented-party")
+	if sess.KnowsCustomEmoji(ctx, party) {
+		t.Error("a key is known with no emoji table")
+	}
+	slEmojiTable(t, sess, map[string][2]string{
+		party:     {slTeam, "invented-party"},
+		elsewhere: {"T0ELSEWHERE", "invented-party"},
+	})
+	if !sess.TakesCustomEmoji() {
+		t.Error("Slack takes no custom emoji")
+	}
+	if !sess.KnowsCustomEmoji(ctx, party) {
+		t.Error("the workspace's own emoji is unknown")
+	}
+	file := slackKey((&slackid.DirectMediaFile{UserLoginID: slAccount, FileID: "F0INVENTED"}).MediaID())
+	for name, key := range map[string]string{
+		"an emoji the connector never saw": unseen,
+		"another workspace's emoji":        elsewhere,
+		"a file's picture":                 file,
+		"a key of another server":          "mxc://example.invalid/0123abcd",
+		"a Unicode emoji":                  "👍",
+	} {
+		if sess.KnowsCustomEmoji(ctx, key) {
+			t.Errorf("%s is known", name)
+		}
+	}
+	if !(&Network{Adapter: Slack{}}).ReactsWithCustomEmoji() {
+		t.Error("hello says Slack takes no custom emoji")
+	}
+	for _, ad := range []Adapter{WhatsApp{}, NewInstagram(), LinkedIn{}, X{}, Roam{}} {
+		if (&Session{ad: ad}).TakesCustomEmoji() || (&Network{Adapter: ad}).ReactsWithCustomEmoji() {
+			t.Errorf("%s takes custom emoji", ad.Name())
+		}
+	}
+}
+
+// A reaction with a custom emoji's key goes to the connector with the key
+// as it is, which the connector turns into the emoji's shortcode, and its
+// bridge handle comes back as any reaction's.
+func TestSlackReactsWithACustomEmojiKey(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, st := openSlack(t)
+	root := slMessages(t, sess, st)[slRoot]
+	party := slEmojiKey(slTeam, "invented-party")
+	ref, err := sess.React(ctx, slChannel, root, party)
+	if err != nil || ref == "" {
+		t.Fatalf("react with a custom emoji: %q %v", ref, err)
+	}
+	if got := conn.seen(); len(got) != 1 || got[0] != "react "+slRoot {
+		t.Errorf("the Network saw %v", got)
+	}
+	rows, err := sess.br.DB.Reaction.GetAllToMessage(ctx, "", slRoot)
+	if err != nil || len(rows) != 1 || string(rows[0].EmojiID) != party || string(rows[0].MXID) != ref {
+		t.Errorf("bridgev2 keeps %+v, %v", rows, err)
+	}
+}
+
+// unreact with an emoji takes back that one of the account's reactions and
+// no other: a custom emoji by the name its key holds, as bridgev2 keeps
+// one the account added (no picture URI beside it) or by the key itself,
+// as the connector keeps one Slack sent, and a Unicode emoji by Slack's
+// shortcode. An emoji the account has no reaction with is refused for
+// sure, and with none, any one of them goes, as before.
+func TestSlackUnreactTakesBackTheNamedReaction(t *testing.T) {
+	ctx := context.Background()
+	sess, conn, st := openSlack(t)
+	slMessages(t, sess, st)
+	root, err := st.FirstPart(slChannel, slRoot)
+	if err != nil || root == nil {
+		t.Fatal(root, err)
+	}
+	party := slEmojiKey(slTeam, "invented-party")
+	other := slEmojiKey(slTeam, "invented-other")
+	unused := slEmojiKey(slTeam, "invented-unused")
+	room := networkid.PortalKey{ID: slChannel}
+	rows := []*database.Reaction{
+		{EmojiID: "+1", Emoji: "👍", MXID: "$fixture-thumbs"},
+		{EmojiID: "invented-party", MXID: "$fixture-party"},
+		{EmojiID: "invented-other", Emoji: other, MXID: "$fixture-other"},
+		{EmojiID: "invented-party", MXID: "$fixture-their-party", SenderID: slOther},
+	}
+	for i, r := range rows {
+		r.Room, r.MessageID, r.Timestamp = room, slRoot, time.UnixMilli(int64(5000+i))
+		if r.SenderID == "" {
+			r.SenderID = liAccount
+		}
+		if err := sess.br.DB.Reaction.Upsert(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := sess.Unreact(ctx, slChannel, *root, unused); !core.IsNotSent(err) {
+		t.Errorf("unreact with an emoji the account has no reaction with: %v", err)
+	}
+	if got := conn.seen(); len(got) != 0 {
+		t.Fatalf("a refused unreact reached the Network: %v", got)
+	}
+	for _, c := range []struct{ emoji, want string }{
+		{party, "$fixture-party"},
+		{other, "$fixture-other"},
+		{"👍", "$fixture-thumbs"},
+	} {
+		took, err := sess.Unreact(ctx, slChannel, *root, c.emoji)
+		if err != nil || took != c.want {
+			t.Errorf("unreact %s took back %q, %v; want %s", c.emoji, took, err, c.want)
+		}
+		if r, err := sess.br.DB.Reaction.GetByMXID(ctx, id.EventID(c.want)); err != nil || r != nil {
+			t.Errorf("bridgev2 still keeps %s: %+v %v", c.want, r, err)
+		}
+	}
+	if r, err := sess.br.DB.Reaction.GetByMXID(ctx, "$fixture-their-party"); err != nil || r == nil {
+		t.Errorf("someone else's reaction went: %v", err)
+	}
+
+	// With no emoji, the account's one reaction goes, whichever it is.
+	ref, err := sess.React(ctx, slChannel, *root, "+")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took, err := sess.Unreact(ctx, slChannel, *root, ""); err != nil || took != ref {
+		t.Errorf("unreact with no emoji took back %q, %v; want %s", took, err, ref)
+	}
+}
+
+// A variation selector doesn't keep an unreact from finding its reaction:
+// a Network may keep ❤️ with one and the store without, or the other way.
+func TestSameReactionIgnoresVariationSelectors(t *testing.T) {
+	sess := &Session{ad: WhatsApp{}}
+	if !sess.sameReaction("❤", &database.Reaction{Emoji: "❤️"}) || !sess.sameReaction("❤️", &database.Reaction{Emoji: "❤"}) {
+		t.Error("❤ and ❤️ name different reactions")
+	}
+	if sess.sameReaction("❤️", &database.Reaction{Emoji: "👍"}) {
+		t.Error("❤️ names 👍")
+	}
+}

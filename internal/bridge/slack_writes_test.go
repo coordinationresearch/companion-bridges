@@ -219,7 +219,7 @@ func TestSlackKeepsSeveralReactions(t *testing.T) {
 	if refs[0] == refs[1] {
 		t.Fatalf("two reactions share a handle: %v", refs)
 	}
-	took, err := sess.Unreact(ctx, slChannel, root)
+	took, err := sess.Unreact(ctx, slChannel, root, "")
 	if err != nil || (took != refs[0] && took != refs[1]) {
 		t.Fatalf("unreact took back %q, %v; the reactions were %v", took, err, refs)
 	}
@@ -362,7 +362,7 @@ func TestSlackUnreactFindsAReactionStoredWithoutItsHandle(t *testing.T) {
 	must(st.PutReaction(slChannel, slRoot, store.Reaction{Sender: slAccount, Emoji: "+", FromMe: true, TS: 1}, false))
 	must(st.PutReaction(slChannel, slRoot, store.Reaction{Sender: slAccount, Emoji: "!", FromMe: true, TS: 2, Ref: refs["!"]}, false))
 	for range refs {
-		took, err := sess.Unreact(ctx, slChannel, root)
+		took, err := sess.Unreact(ctx, slChannel, root, "")
 		if err != nil {
 			t.Fatalf("unreact: %v", err)
 		}
