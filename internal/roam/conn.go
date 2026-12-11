@@ -538,7 +538,7 @@ func (c *Conn) Call(ctx context.Context, req Request, resp any) error {
 	c.mu.Unlock()
 	if err := c.write(ctx, msg); err != nil {
 		c.drop(id)
-		return fmt.Errorf("roam: %s did not go out: %w", kind, err)
+		return fmt.Errorf("%w: %s: %w", ErrNotSent, kind, err)
 	}
 	select {
 	case r := <-p.ch:
