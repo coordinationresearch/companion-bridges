@@ -1102,7 +1102,7 @@ which it deletes for the account alone.
   store does not hold, one the account already left or whose leave mark
   can't be read, one bridgev2 counts another sign-in in, or when the
   Network's own rule refuses it: Slack and Roam leave channels and no
-  group DM.
+  group DM, and X leaves no X Chat group.
 - Two leaves of one Chat take turns, so one's refusal never clears the
   mark the other counts on, and two under one key answer alike: the second
   waits for the first, then answers what it did.
@@ -1159,10 +1159,18 @@ leave updates it:
   from the conversation's participants.
 - Slack: the connector's membership handling, which leaves the channel
   (`conversations.leave`). Slack refuses a leave of the default channel.
-- X: the connector's chat delete for the account alone, which is how X
-  leaves a group, and deletes a one-to-one conversation for the account
-  without touching the other person's copy. `xLeavable` in `x.go` is X's
-  whole rule.
+- X: the connector's chat delete for the account alone. For a group of
+  X's older direct messages, whose ID is a bare number, that is X's own
+  leave (the REST delete). For a one-to-one Chat it deletes the
+  conversation for the account without touching the other person's copy,
+  which is what X's "Leave conversation" does there. An X Chat group, the
+  encrypted kind whose ID is `g` and digits, has no `can_leave` and
+  answers `unsupported`: the connector's delete for it
+  (`DeleteXChatConversation`) only takes the group out of the account's
+  inbox, the account stays a member, and others' messages keep coming and
+  bring it back. The User's first live leave, on 2026-12-11, showed it.
+  Leaving one needs an MLS membership change the connector doesn't send.
+  `xLeavable` in `x.go` is X's whole rule.
 - Roam: Roam's own Leave Channel call (`crpc_grp_LeaveGroup`) with the
   channel's group address, which takes only the account out. Only a plain
   channel Roam has sent since the program started can be left: Roam has no
