@@ -23,7 +23,8 @@ import (
 // LinkedIn has no Chat of the account with itself, so no Chat is own. The
 // gate lets writes into any Chat LinkedIn has sent (WritesExistingChats) and
 // a one-to-one Chat chats.create gave (decision 39, WritesCreatedChats). A
-// message request stays shut.
+// message request takes a read mark and a text send, which accepts it
+// (SendsIntoRequests). Every other write stays shut there.
 type LinkedIn struct{}
 
 func (LinkedIn) Name() string { return "linkedin" }
@@ -79,6 +80,15 @@ func (LinkedIn) WritesCreatedChats() bool { return true }
 // that is not a message request. The connector marks a whole conversation
 // read, whatever message a mark names.
 func (LinkedIn) WritesExistingChats() bool { return true }
+
+// SendsIntoRequests is the Owner's decision of 2026-12-11: a text message,
+// a reply among them, may go to a message request, and accepts it as a reply
+// on linkedin.com does. The connector declares AcceptWithMessage, so
+// bridgev2 calls no separate accept, and its HandleMatrixMessage sends with
+// conversationState ACCEPTED while the portal is flagged. It clears the flag
+// when the account's own message comes back, or at the next sync. Files,
+// reactions, edits and removals stay shut in a request.
+func (LinkedIn) SendsIntoRequests() bool { return true }
 
 // QuotesReplies implements ReplyQuoter: without the message a reply answers,
 // the connector sends the reply with no quote.

@@ -437,7 +437,8 @@ type MemberChecker interface {
 // WritesExistingChats.
 type ChatWriter interface {
 	// CanWrite reports whether a write may go to chat: a Chat the Network
-	// has sent to this sign-in that is not a message request. It doesn't
+	// has sent to this sign-in that is not a message request (a text send
+	// may still reach one, as RequestSender says). It doesn't
 	// check that the account is still a member; the Network refuses a write
 	// to a group the account left.
 	CanWrite(chat string) bool
@@ -446,12 +447,28 @@ type ChatWriter interface {
 // ChatReader is a Session that says which Chats a read mark may reach. A
 // read mark never accepts a message request (no connector's read receipt
 // handler does, and bridgev2 accepts one only before a message or a
-// reaction), so it reaches the Chats CanWrite and IsCreatedChat allow and
-// the message requests among the Chats the Network sent too.
+// reaction, or the connector with the message itself), so it reaches the
+// Chats CanWrite and IsCreatedChat allow and the message requests among the
+// Chats the Network sent too.
 type ChatReader interface {
 	// CanRead reports whether markRead may go to chat: CanWrite's or
 	// IsCreatedChat's rule, with a message request let through.
 	CanRead(chat string) bool
+}
+
+// RequestSender is a Session that says which message requests a text send
+// may go to. Sending into a request accepts it, so only a Network whose
+// connector accepts a request with the message itself, in one call to the
+// Network, takes one (LinkedIn, the Owner's decision of 2026-12-11). Every
+// other write, a send with a file among them, stays shut there. The gate
+// asks it only where guardChat refuses, on a Network whose writes reach the
+// Chats it sent.
+type RequestSender interface {
+	// CanSendToRequest reports whether a text message, with or without a
+	// reply target, may go to chat: a Chat the Network sent that bridgev2
+	// holds with a room and flags as a message request, on a Network whose
+	// connector says it accepts the request with the message.
+	CanSendToRequest(chat string) bool
 }
 
 // OwnMessages is a Session on a Network where the account owns no Chat but
