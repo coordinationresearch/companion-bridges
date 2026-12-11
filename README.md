@@ -684,6 +684,33 @@ These fields are optional additions to protocol 3, on `messages.page`,
   fetches it. A sender need not be among the Chat's `members`: Slack's
   connector stores only the first 5 members of a channel, and a bot posts
   in a channel without being one of them.
+- `name` and `image` on a reaction mark a custom emoji. `name` is its
+  shortcode with no colons, such as `invented-party`, and `image` names its
+  picture, opaque, starting with `e`, and changing when the picture does.
+  `file.get` with `chat`, `emoji` (the reaction's `emoji`, exactly as given)
+  and `image` fetches the picture into the account's `files` folder and
+  answers `path`, `mime` read from its first bytes, and `size`. It answers
+  `no_file` when no reaction stored in the Chat has that `emoji`, or the
+  emoji's picture no longer has that `image`, and `bad_request` when
+  `emoji` or `image` comes without the other or without `chat`. A reaction
+  whose emoji is a character has neither field, and nor does a custom emoji
+  whose picture the program doesn't know. A custom emoji's `emoji` is a key
+  for display and `file.get` only: on Slack the picture's
+  `mxc://companion.local/...` URI, on Roam its code, such as `:invented:`.
+  `react` takes one Unicode emoji, so it cannot add a custom one, and
+  `unreact` takes no emoji: it takes back the account's own reaction,
+  custom or not. A signed-out Slack account that kept its history still
+  gives `name` and `image`, and `file.get` serves only a picture fetched
+  before the sign-out, answering `not_signed_in` for any other. A Roam
+  account Roam signed out serves only fetched pictures too.
+
+On Slack a custom emoji's picture comes from `emoji.slack-edge.com` over
+https with no token or cookie: the connector answers its fetch with a link,
+which the program follows only to that host, refusing a redirect to any
+other, and only up to 4 MB. Every other link Slack's connector gives, such as
+a file shared from another service, stays refused. A workspace's emoji
+reads its name from the key alone, signed in or not; an alias reads as the
+emoji it names.
 
 On Slack an emoji shortcode such as `:bell:` in `text` and `html` is the emoji
 itself, as Slack's app shows it, header blocks included, which the connector
@@ -1249,6 +1276,22 @@ Roam sends reactions and typing only to a client watching the Chat, so the
 connector watches each Chat with a message in the last day, at most 20, the
 most recent first. A reaction elsewhere comes in with its message's
 history.
+
+A custom emoji reaction is stored under its `emojiText`, such as
+`:invented:`, the key Roam takes it back by. Its `code`,
+`:invented::<fileId>:`, names the asset that holds its picture, and the
+connector also reads Roam's list of the account's custom emoji
+(`crpc_customEmoji_ListCustomEmoji`) on each connect, and again at most
+every 10 minutes when a reaction names a code it doesn't know. Each code's
+asset is kept on the login in `bridge.db`, so pictures draw after a restart
+before the list answers. One code may name a different picture in each
+workspace, so a Chat's own reactions decide its picture there, and the
+list, where its first wins, answers only for a Chat whose reactions never
+named the code. A fresh list replaces the kept one, and the login keeps at
+most 5000 codes from the list and 5000 from reactions, the newest first. The picture downloads as other assets do, from the signed link Roam
+gives or from `/assets/<fileId>/content/emoji.webp` with the token. Taking
+back the account's own custom reaction sends its `code` with its
+`emojiText`, as Roam's app does.
 
 Writes reach any Chat Roam has sent (`existing_chats`, as on Slack). A read
 mark goes out with the account's own addresses in the Chat. A file goes up

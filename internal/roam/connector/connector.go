@@ -180,6 +180,11 @@ func (rc *RoamConnector) Download(ctx context.Context, mediaID networkid.MediaID
 	if !ok {
 		return nil, mautrix.MNotFound.WithMessage("The sign-in is not connected")
 	}
+	// After Roam signs the account out nothing reaches it, a file's fetch
+	// included: only what was fetched before is served.
+	if c.signedOut() {
+		return nil, bridgev2.ErrNotLoggedIn
+	}
 	// Roam's sign-out clears the token under the client's lock.
 	var target, token string
 	switch ref.Kind {
@@ -208,6 +213,9 @@ func (rc *RoamConnector) Download(ctx context.Context, mediaID networkid.MediaID
 	resp, err := roam.Download(ctx, rc.Config.HTTPClient, target, token)
 	if err != nil {
 		return nil, err
+	}
+	if ref.Kind == mediaAsset && ref.Name == roam.CustomEmojiFile {
+		return emojiResponse(resp)
 	}
 	return &mediaproxy.GetMediaResponseData{
 		Reader: resp.Body, ContentType: resp.Header.Get("Content-Type"), ContentLength: max(resp.ContentLength, 0),

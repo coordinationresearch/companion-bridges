@@ -295,6 +295,18 @@ type KeptSession struct {
 	// StoredFile returns the path of a message's file when it was fetched
 	// before the account signed out, and "" otherwise. May be nil.
 	StoredFile func(m store.Message, dir string) string
+	// Pictures names a custom emoji by a stored reaction key with no
+	// sign-in, as Slack's keys hold the emoji, or gives "" for both. Its
+	// picture comes only from StoredFile. May be nil.
+	Pictures func(chat, key string) (name, uri string)
+}
+
+// ReactionPicture implements ReactionPictures through Pictures.
+func (k *KeptSession) ReactionPicture(_ context.Context, chat, key string) (name, uri string) {
+	if k.Pictures == nil {
+		return "", ""
+	}
+	return k.Pictures(chat, key)
 }
 
 func (k *KeptSession) Account() string              { return k.Name }
@@ -465,6 +477,18 @@ type MemberPictures interface {
 	// fetches, or "" when the Network gave none. It never leaves the
 	// program: chats.get gives only its opaque name.
 	MemberAvatar(ctx context.Context, user string) string
+}
+
+// ReactionPictures is a Session that knows a custom emoji behind a stored
+// reaction key in a Chat: a Slack workspace's emoji, kept as its picture's content
+// URI, or a Roam emoji, kept as its ":code:". The key itself stays as
+// stored; this only names and draws it.
+type ReactionPictures interface {
+	// ReactionPicture is the emoji's shortcode with no colons and the
+	// content URI of its picture, which File fetches, or "" for both when
+	// the key is no custom emoji the Session knows. The URI never leaves
+	// the program: messages give only its opaque name.
+	ReactionPicture(ctx context.Context, chat, key string) (name, uri string)
 }
 
 // MentionMarker is a Network whose messages say whether they mention the

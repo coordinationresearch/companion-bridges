@@ -1957,3 +1957,243 @@ func TestRoamFileFromSignedLink(t *testing.T) {
 		t.Errorf("a file with no signed link wasn't tried at its own path:\n%s", paths)
 	}
 }
+
+// A custom emoji reaction keeps its emojiText, ":invented:", as its key,
+// and draws as a picture: messages name it and its image, and file.get
+// downloads the asset its code or Roam's list of custom emoji names. A
+// code known only from a reaction draws too, and the account's own custom
+// reaction is taken back by its emojiText with its code, as Roam's app
+// sends it. The codes are kept on the login, so after a restart a picture
+// still draws while Roam's list doesn't answer.
+func TestRoamCustomEmojiReactions(t *testing.T) {
+	const (
+		listed = "00000000-0000-4000-8000-0000000e0001"
+		seen   = "00000000-0000-4000-8000-0000000e0002"
+	)
+	webp := []byte("RIFF\x10\x00\x00\x00WEBPVP8 invented")
+	// Two more emoji whose assets are no picture to keep: a page, and a
+	// picture past 4 MB.
+	const (
+		page = "00000000-0000-4000-8000-0000000e0003"
+		huge = "00000000-0000-4000-8000-0000000e0004"
+		// later's picture is first asked for after Roam signs out.
+		later = "00000000-0000-4000-8000-0000000e0005"
+	)
+	r := newRoRun(t)
+	fake := r.world.fake
+	fake.Asset(listed, webp)
+	fake.Asset(seen, webp)
+	fake.Asset(page, []byte("<!doctype html><title>invented</title>"))
+	fake.Asset(huge, append(append([]byte{}, webp...), make([]byte, 4<<20)...))
+	fake.Asset(later, webp)
+	var mu sync.Mutex
+	listFails := false
+	fake.Handle("crpc_customEmoji_ListCustomEmoji", func(json.RawMessage) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if listFails {
+			return nil, errors.New("invented refusal")
+		}
+		return map[string]any{"emoji": []any{
+			// Roam lists codes with no colons (live, 2026-12-10).
+			map[string]any{"code": "invented", "fileId": listed},
+			map[string]any{"code": "invented", "fileId": seen},
+			map[string]any{"code": ":bad/name:", "fileId": seen},
+			map[string]any{"code": ":badid:", "fileId": "../escape"},
+		}}, nil
+	})
+	m3ts := r.world.history[roDM][2]["timestamp"].(int64)
+	send := make(chan func(any), 4)
+	fake.HandleStream("crpc_msg_GetChatMessagesAndSubscribe", func(id string, req json.RawMessage, s func(any)) {
+		var b struct {
+			ChatID string `json:"chatId"`
+		}
+		json.Unmarshal(req, &b)
+		if b.ChatID == roDM {
+			send <- s
+		}
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake.WaitKind("crpc_customEmoji_ListCustomEmoji", 1, 5*time.Second)
+	var stream func(any)
+	select {
+	case stream = <-send:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no stream opened for the DM")
+	}
+	stream(map[string]any{"kind": "cresp_msg_GetChatMessagesAndSubscribe", "update": map[string]any{
+		"kind": "ReactionUpdate",
+		"reactions": []any{map[string]any{"chatId": roDM, "messageTimestamp": m3ts, "reactions": []any{
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":invented::" + listed + ":", "emojiText": ":invented:"},
+				"reactors": []any{map[string]any{"addressId": roFriend}}},
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":seen::" + seen + ":", "emojiText": ":seen:"},
+				"reactors": []any{map[string]any{"addressId": roSelf}}},
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":page::" + page + ":", "emojiText": ":page:"},
+				"reactors": []any{map[string]any{"addressId": roFriend}}},
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":huge::" + huge + ":", "emojiText": ":huge:"},
+				"reactors": []any{map[string]any{"addressId": roFriend}}},
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":later::" + later + ":", "emojiText": ":later:"},
+				"reactors": []any{map[string]any{"addressId": roFriend}}},
+		}}},
+	}})
+	byKey := func() map[string]map[string]any {
+		out := map[string]map[string]any{}
+		rs, _ := r.message(roDM, "m-3")["reactions"].([]any)
+		for _, x := range rs {
+			m := x.(map[string]any)
+			out[m["emoji"].(string)] = m
+		}
+		return out
+	}
+	r.waitFor("the reactions with pictures", func() bool {
+		got := byKey()
+		return len(got) == 5 && got[":later:"]["image"] != nil && got[":invented:"]["image"] != nil && got[":seen:"]["image"] != nil && got[":page:"]["image"] != nil && got[":huge:"]["image"] != nil
+	})
+	got := byKey()
+	if got[":invented:"]["name"] != "invented" || got[":seen:"]["name"] != "seen" {
+		t.Errorf("names: %v", got)
+	}
+	// A page and a picture past 4 MB are refused, and nothing of them is kept.
+	kept := func() int {
+		n := 0
+		filepath.WalkDir(r.dir, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && filepath.Base(filepath.Dir(p)) == "files" {
+				n++
+			}
+			return nil
+		})
+		return n
+	}
+	files := kept()
+	for _, key := range []string{":page:", ":huge:"} {
+		if f, code := r.call("file.get", map[string]any{"chat": roChatID(roDM), "emoji": key, "image": got[key]["image"]}); code == "" {
+			t.Errorf("file.get of %s answered %v", key, f)
+		}
+	}
+	if after := kept(); after != files {
+		t.Errorf("the files folder went from %d to %d files", files, after)
+	}
+	delete(got, ":page:")
+	delete(got, ":huge:")
+	laterImage := got[":later:"]["image"]
+	delete(got, ":later:")
+	for key, rx := range got {
+		f := r.ok("file.get", map[string]any{"chat": roChatID(roDM), "emoji": key, "image": rx["image"]})
+		if f["mime"] != "image/webp" || f["size"] != float64(len(webp)) {
+			t.Errorf("file.get of %s: %v", key, f)
+		}
+	}
+	// The stored key is the emojiText, as Roam keys the reaction.
+	var stored int
+	r.accountDB("messages.db").QueryRow(`SELECT COUNT(*) FROM reactions WHERE emoji IN (':invented:', ':seen:')`).Scan(&stored)
+	if stored != 2 {
+		t.Errorf("%d reactions stored under their emojiText, want 2", stored)
+	}
+
+	r.ok("unreact", map[string]any{"chat": roChatID(roDM), "key": "k-1", "message": "m-3"})
+	rm := body(t, fake.WaitKind("crpc_react_RemoveReaction", 1, 2*time.Second))
+	if rm["emojiText"] != ":seen:" || rm["code"] != ":seen::"+seen+":" || rm["messageTimestamp"] != float64(m3ts) {
+		t.Errorf("the removal: %v", rm)
+	}
+
+	mu.Lock()
+	listFails = true
+	mu.Unlock()
+	reads := len(fake.Of("crpc_push_CheckMailbox"))
+	r.restart()
+	r.waitFor("the picture after a restart", func() bool {
+		rx := byKey()[":invented:"]
+		return rx != nil && rx["image"] == got[":invented:"]["image"]
+	})
+	// The sign-out below is pushed to the restart's own socket, once it
+	// is open.
+	fake.WaitKind("crpc_push_CheckMailbox", reads+1, 10*time.Second)
+
+	// Once Roam signs the account out, a picture fetched before is still
+	// served, and one never fetched answers not_signed_in with nothing
+	// asked of Roam.
+	fake.Push(map[string]any{"kind": "srv_auth_LogoutAllEmails"})
+	r.waitFor("the account's state", func() bool {
+		for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+			if a.(map[string]any)["state"] == core.StateSignedOutByNetwork {
+				return true
+			}
+		}
+		return false
+	})
+	asked := len(fake.Paths())
+	r.ok("file.get", map[string]any{"chat": roChatID(roDM), "emoji": ":invented:", "image": got[":invented:"]["image"]})
+	if _, code := r.call("file.get", map[string]any{"chat": roChatID(roDM), "emoji": ":later:", "image": laterImage}); code != protocol.CodeNotSignedIn {
+		t.Errorf("file.get of a picture never fetched, signed out: %q", code)
+	}
+	if n := len(fake.Paths()); n != asked {
+		t.Errorf("%d file requests reached Roam after it signed the account out", n-asked)
+	}
+}
+
+// Roam takes the socket but not the token: the account reads as signed
+// out by the Network with its token kept, and a custom emoji's picture
+// never fetched answers not_signed_in with nothing asked of Roam.
+func TestRoamCustomEmojiAfterRoamRefusesTheToken(t *testing.T) {
+	const asset = "00000000-0000-4000-8000-0000000e0011"
+	r := newRoRun(t)
+	fake := r.world.fake
+	fake.Asset(asset, []byte("RIFF\x10\x00\x00\x00WEBPVP8 invented"))
+	m3ts := r.world.history[roDM][2]["timestamp"].(int64)
+	send := make(chan func(any), 4)
+	fake.HandleStream("crpc_msg_GetChatMessagesAndSubscribe", func(id string, req json.RawMessage, s func(any)) {
+		var b struct {
+			ChatID string `json:"chatId"`
+		}
+		json.Unmarshal(req, &b)
+		if b.ChatID == roDM {
+			send <- s
+		}
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	var stream func(any)
+	select {
+	case stream = <-send:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no stream opened for the DM")
+	}
+	stream(map[string]any{"kind": "cresp_msg_GetChatMessagesAndSubscribe", "update": map[string]any{
+		"kind": "ReactionUpdate",
+		"reactions": []any{map[string]any{"chatId": roDM, "messageTimestamp": m3ts, "reactions": []any{
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":invented::" + asset + ":", "emojiText": ":invented:"},
+				"reactors": []any{map[string]any{"addressId": roFriend}}},
+		}}},
+	}})
+	var image any
+	r.waitFor("the reaction with its picture", func() bool {
+		rs, _ := r.message(roDM, "m-3")["reactions"].([]any)
+		for _, x := range rs {
+			if m := x.(map[string]any); m["emoji"] == ":invented:" {
+				image = m["image"]
+			}
+		}
+		return image != nil
+	})
+
+	fake.ConnectData = func(string) map[string]any {
+		return map[string]any{"addressIds": []string{}, "confirmedEmails": []string{}}
+	}
+	fake.CloseAll(1001)
+	r.waitFor("the account's state", func() bool {
+		for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+			if a.(map[string]any)["state"] == core.StateSignedOutByNetwork {
+				return true
+			}
+		}
+		return false
+	})
+	asked := len(fake.Paths())
+	if _, code := r.call("file.get", map[string]any{"chat": roChatID(roDM), "emoji": ":invented:", "image": image}); code != protocol.CodeNotSignedIn {
+		t.Errorf("file.get of a picture never fetched, after Roam refused the token: %q", code)
+	}
+	if n := len(fake.Paths()); n != asked {
+		t.Errorf("%d file requests reached Roam after it refused the token", n-asked)
+	}
+}

@@ -2,7 +2,10 @@ package bridge
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -273,4 +276,46 @@ func (Slack) Leavable(portal *bridgev2.Portal) bool {
 // the workspace's default channel.
 func (Slack) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) error {
 	return leaveByMembership(ctx, login, portal)
+}
+
+// slackEmojiHost is where Slack serves a workspace's custom emoji, which
+// need no token.
+const slackEmojiHost = "emoji.slack-edge.com"
+
+// ReactionPicture implements ReactionPicturer. The connector keeps a
+// reaction with a workspace's custom emoji under its picture's content URI,
+// whose media ID holds the emoji's name and where its picture is, so the
+// key alone answers, signed in or not. Any other key, a file's URI among
+// them, is no custom emoji.
+func (Slack) ReactionPicture(_ context.Context, _ *bridgev2.UserLogin, _, key string) (name, uri string) {
+	rest, ok := strings.CutPrefix(key, "mxc://"+serverName+"/")
+	if !ok || rest == "" {
+		return "", ""
+	}
+	raw, err := hex.DecodeString(rest)
+	if err != nil {
+		return "", ""
+	}
+	parsed, err := slackid.ParseMediaID(networkid.MediaID(raw))
+	if err != nil {
+		return "", ""
+	}
+	emoji, ok := parsed.(*slackid.DirectMediaEmoji)
+	if !ok || emoji.EmojiID == "" || emoji.TeamID == "" || emoji.FileName == "" {
+		return "", ""
+	}
+	return emoji.EmojiID, key
+}
+
+// FetchesLink implements LinkFetcher: only a workspace's custom emoji, from
+// Slack's emoji host. A file's link stays refused even on that host.
+func (Slack) FetchesLink(media networkid.MediaID, u *url.URL) bool {
+	parsed, err := slackid.ParseMediaID(media)
+	if err != nil {
+		return false
+	}
+	if _, ok := parsed.(*slackid.DirectMediaEmoji); !ok {
+		return false
+	}
+	return u.Scheme == "https" && u.Host == slackEmojiHost
 }

@@ -51,6 +51,10 @@ type UserLoginMetadata struct {
 	// The push mailbox this client reads, and how far it has read.
 	MailboxID string `json:"mailbox_id,omitempty"`
 	Sequence  int64  `json:"sequence,omitempty"`
+	// CustomEmoji is each custom emoji's asset by its key, ":invented:",
+	// which draws its picture (emoji.go). It locks itself, Save's
+	// serialization included.
+	CustomEmoji emojiBook `json:"custom_emoji"`
 }
 
 // MessageMetadata keeps how Roam addresses a message: its timestamp and

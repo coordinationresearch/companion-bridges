@@ -54,6 +54,11 @@ type RoamClient struct {
 	connCtx   context.Context
 	connStop  context.CancelFunc
 	synced    bool
+	// refused is set while Roam took the last socket but not the token
+	// (Connected): the token is kept, and nothing is fetched with it.
+	refused bool
+	// emojiAsked is when Roam's list of custom emoji was last asked for.
+	emojiAsked time.Time
 	// mailbox is the pushes received, which a read asks after; handled
 	// is those whose work has run, which is saved.
 	mailbox *mailbox
@@ -209,6 +214,7 @@ func (c *RoamClient) Connected(ctx context.Context, data *roam.ConnectData) {
 		// client out. A guess from the protocol's shape; see the README.
 		c.login.BridgeState.Send(status.BridgeState{StateEvent: status.StateBadCredentials, Error: ErrCodeRefused})
 		c.mu.Lock()
+		c.refused = true
 		cancel := c.cancel
 		c.mu.Unlock()
 		if cancel != nil {
@@ -225,6 +231,7 @@ func (c *RoamClient) Connected(ctx context.Context, data *roam.ConnectData) {
 		c.connStop()
 	}
 	c.connCtx, c.connStop = connCtx, stop
+	c.refused = false
 	// The last socket's streams ended with it.
 	c.subs = map[string]*subscription{}
 	first := !c.synced
@@ -253,6 +260,7 @@ func (c *RoamClient) Connected(ctx context.Context, data *roam.ConnectData) {
 	if out {
 		return
 	}
+	go c.loadEmoji(connCtx)
 	go func() {
 		c.syncChats(connCtx, first || fresh)
 		c.resubscribe(connCtx)
@@ -344,6 +352,14 @@ func (c *RoamClient) ownAddress(chatID string) (roam.Address, bool) {
 }
 
 func (c *RoamClient) IsLoggedIn() bool { return c.token() != "" }
+
+// signedOut holds while the login's state is signed out by Roam: its
+// token is gone, or Roam took the last socket without it.
+func (c *RoamClient) signedOut() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.meta.Token == "" || c.refused
+}
 
 // token is the account's token, read under the lock Roam's sign-out
 // clears it under.

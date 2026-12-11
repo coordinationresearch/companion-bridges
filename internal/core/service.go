@@ -1024,6 +1024,27 @@ type reactionOut struct {
 	store.Reaction
 	SenderName string  `json:"sender_name,omitempty"`
 	Handle     *Handle `json:"handle,omitempty"`
+	// Name is a custom emoji's shortcode with no colons, and Image names
+	// its picture for file.get with the Chat and the reaction's emoji. Both
+	// are absent for an emoji that is a character.
+	Name  string `json:"name,omitempty"`
+	Image string `json:"image,omitempty"`
+}
+
+// emojiImageName is the opaque name messages give a custom emoji's picture
+// URI.
+func emojiImageName(uri string) string {
+	sum := sha256.Sum256([]byte(uri))
+	return "e" + hex.EncodeToString(sum[:16])
+}
+
+// reactionPicture is a reaction key's custom emoji as the Session knows it,
+// or "" for both.
+func (sl *slot) reactionPicture(ctx context.Context, chat, key string) (name, uri string) {
+	if rp, ok := sl.sess.(ReactionPictures); ok && key != "" {
+		return rp.ReactionPicture(ctx, chat, key)
+	}
+	return "", ""
 }
 
 type messageOut struct {
@@ -1147,7 +1168,11 @@ func (sl *slot) messageOut(m store.Message) messageOut {
 		out.SenderAvatar = avatarName(uri)
 	}
 	for _, r := range m.Reactions {
-		out.Reactions = append(out.Reactions, reactionOut{Reaction: r, SenderName: sl.st.ContactName(r.Sender), Handle: sl.handle(r.Sender)})
+		ro := reactionOut{Reaction: r, SenderName: sl.st.ContactName(r.Sender), Handle: sl.handle(r.Sender)}
+		if name, uri := sl.reactionPicture(context.Background(), m.Chat, r.Emoji); uri != "" {
+			ro.Name, ro.Image = name, emojiImageName(uri)
+		}
+		out.Reactions = append(out.Reactions, ro)
 	}
 	return out
 }
@@ -2757,9 +2782,21 @@ func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, er
 }
 
 func (s *Service) fileGet(ctx context.Context, params json.RawMessage) (any, error) {
-	var p struct{ Chat, ID, Part, Avatar, Account, Member string }
+	var p struct{ Chat, ID, Part, Avatar, Account, Member, Emoji, Image string }
 	if err := decode(params, &p); err != nil {
 		return nil, err
+	}
+	// A custom emoji's picture: by the Chat, the reaction's emoji and the
+	// picture's name.
+	if p.Emoji != "" || p.Image != "" {
+		if p.Emoji == "" || p.Image == "" || p.Chat == "" {
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+		sl, chat, err := s.slotForChat(p.Chat)
+		if err != nil {
+			return nil, err
+		}
+		return s.emojiGet(ctx, sl, chat, p.Emoji, p.Image)
 	}
 	// The account's own picture: by the account, with no Chat.
 	if p.Account != "" && p.Chat == "" {
@@ -2853,6 +2890,25 @@ func (s *Service) memberAvatarGet(ctx context.Context, sl *slot, chat, member, n
 	}
 	uri := sl.memberAvatar(ctx, member)
 	if uri == "" || avatarName(uri) != name {
+		return nil, protocol.Err(protocol.CodeNoFile)
+	}
+	return fetchAvatar(ctx, sl, chat, uri)
+}
+
+// emojiGet fetches a custom emoji's picture to a local file. key is a
+// reaction's emoji as messages gave it, and name the image they gave with
+// it. A key no reaction stored in the Chat has, or a name the emoji no
+// longer has, answers no_file, as a member's picture does.
+func (s *Service) emojiGet(ctx context.Context, sl *slot, chat, key, name string) (any, error) {
+	in, err := sl.st.HasReactionKey(chat, key)
+	if err != nil {
+		return nil, err
+	}
+	if !in {
+		return nil, protocol.Err(protocol.CodeNoFile)
+	}
+	_, uri := sl.reactionPicture(ctx, chat, key)
+	if uri == "" || emojiImageName(uri) != name {
 		return nil, protocol.Err(protocol.CodeNoFile)
 	}
 	return fetchAvatar(ctx, sl, chat, uri)

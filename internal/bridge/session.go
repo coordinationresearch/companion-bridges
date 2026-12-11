@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +28,7 @@ import (
 	"maunium.net/go/mautrix/mediaproxy"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/picture"
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 	"github.com/coordinationresearch/companion-bridges/internal/safe"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
@@ -79,10 +82,19 @@ func (n *Network) Name() string { return n.Adapter.Name() }
 
 // OpenKept implements core.Network. A folder with kept history has no
 // bridge.db, so no bridge runs: the Session reads Handles by the Adapter's
-// rule and files from what was fetched before the sign-out.
+// rule, custom emoji by what their keys hold (Slack's), and files from
+// what was fetched before the sign-out.
 func (n *Network) OpenKept(ctx context.Context, dir string, st *store.Store, account string) (core.Session, error) {
 	files := &matrix{dir: dir}
+	var pictures func(chat, key string) (string, string)
+	if rp, ok := n.Adapter.(ReactionPicturer); ok {
+		// With no login, only an Adapter whose keys hold the emoji answers.
+		pictures = func(chat, key string) (string, string) {
+			return rp.ReactionPicture(context.Background(), nil, chat, key)
+		}
+	}
 	return &core.KeptSession{
+		Pictures: pictures,
 		Name:     account,
 		HandleOf: func(user string) core.Handle { return n.Adapter.Handle(networkid.UserID(user)) },
 		StoredFile: func(m store.Message, fetched string) string {
@@ -494,6 +506,22 @@ func (s *Session) MemberAvatar(ctx context.Context, user string) string {
 		return ""
 	}
 	return string(ghost.AvatarMXC)
+}
+
+// ReactionPicturer is an Adapter that knows the custom emoji behind a stored
+// reaction key in a Chat (Slack, Roam). login may be nil, for an account
+// that signed out and kept its history.
+type ReactionPicturer interface {
+	ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, chat, key string) (name, uri string)
+}
+
+// ReactionPicture implements core.ReactionPictures through the Adapter.
+func (s *Session) ReactionPicture(ctx context.Context, chat, key string) (name, uri string) {
+	rp, ok := s.ad.(ReactionPicturer)
+	if !ok {
+		return "", ""
+	}
+	return rp.ReactionPicture(ctx, s.login(), chat, key)
 }
 
 // Profile implements core.Profiler: the account's own profile as the
@@ -1790,6 +1818,11 @@ func (s *Session) File(ctx context.Context, m store.Message, dir string) (string
 		return "", err
 	}
 	resp, err := dm.Download(ctx, mediaID, nil)
+	if errors.Is(err, bridgev2.ErrNotLoggedIn) {
+		// The Network signed the account out: file.get answers
+		// not_signed_in.
+		return "", core.ErrSignedOut
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1811,8 +1844,10 @@ func (s *Session) File(ctx context.Context, m store.Message, dir string) (string
 			os.Remove(tmp.Name())
 			source = meta.ReplacementFile
 		}
+	case *mediaproxy.GetMediaResponseURL:
+		err = s.fetchLink(ctx, mediaID, r.URL, tmp)
 	default:
-		err = errors.New("the Network answered with a link, not the file")
+		err = errors.New("the Network answered with something other than the file")
 	}
 	tmp.Close()
 	if err != nil {
@@ -1825,6 +1860,84 @@ func (s *Session) File(ctx context.Context, m store.Message, dir string) (string
 	}
 	os.Chmod(dest, 0o600)
 	return dest, nil
+}
+
+// LinkFetcher is an Adapter whose connector answers some files with a link
+// to fetch, as Slack's does for a workspace's custom emoji. It names the
+// links the program fetches, by the media they stand for and where they
+// point; any other link is refused, so a Slack file shared from another
+// service stays unfetched.
+type LinkFetcher interface {
+	FetchesLink(media networkid.MediaID, u *url.URL) bool
+}
+
+// linkClienter is a LinkFetcher with its own HTTP client, for tests.
+type linkClienter interface {
+	LinkClient() *http.Client
+}
+
+// maxLinkBytes is the most a file fetched by link may hold. A Slack custom
+// emoji is at most 128 KB.
+const maxLinkBytes = 4 << 20
+
+var errLinkRefused = errors.New("the Network answered with a link the program does not fetch")
+
+// fetchLink writes the picture at a link the connector gave to w: over
+// https only, from a host the Adapter allows, with no token or cookie,
+// following no redirect to another host, an image by its first bytes, and
+// no bigger than maxLinkBytes.
+func (s *Session) fetchLink(ctx context.Context, media networkid.MediaID, raw string, w io.Writer) error {
+	lf, ok := s.ad.(LinkFetcher)
+	if !ok {
+		return errLinkRefused
+	}
+	var hc *http.Client
+	if c, ok := s.ad.(linkClienter); ok {
+		hc = c.LinkClient()
+	}
+	allowed := func(u *url.URL) bool { return lf.FetchesLink(media, u) }
+	return fetchLink(ctx, hc, raw, allowed, maxLinkBytes, w)
+}
+
+func fetchLink(ctx context.Context, hc *http.Client, raw string, allowed func(*url.URL) bool, limit int64, w io.Writer) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || !allowed(u) {
+		return errLinkRefused
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	out := *hc
+	out.Jar = nil
+	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" || req.URL.Host != u.Host || req.URL.User != nil || len(via) >= 5 {
+			return errLinkRefused
+		}
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := out.Do(req)
+	if err != nil {
+		// The error names the link; the caller logs none of it.
+		return errors.New("the link did not answer")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("the link answered with status %d", resp.StatusCode)
+	}
+	if resp.ContentLength > limit {
+		return errors.New("the file at the link is too big")
+	}
+	// Only a picture is kept: Session.File removes what a failed copy left.
+	body, err := picture.Reader(resp.Body, limit)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(w, body)
+	return err
 }
 
 // ---------- new Chats ----------
