@@ -2605,7 +2605,7 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 	if p.Message == "" || !isReactionKey(p.Emoji) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	return s.writeGated("react", p.Chat, p.Key, s.guardReaction(ctx, p.Message, p.Part), customEmojiCheck(ctx, p.Emoji, true), func(sl *slot, chat string) (any, error) {
+	return s.writeGated("react", p.Chat, p.Key, s.guardReaction(ctx, p.Message, p.Part), s.customEmojiCheck(ctx, p.Key, p.Emoji, true), func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))
@@ -2635,12 +2635,17 @@ func isReactionKey(s string) bool {
 // must name an emoji of the account's own workspace, and with known, as for
 // react, its connector must also know it, or the answer is bad_request: a
 // reaction with an emoji the workspace no longer has may still be taken
-// back. A Unicode emoji, or none, passes.
-func customEmojiCheck(ctx context.Context, emoji string, known bool) func(sl *slot, chat string) error {
+// back. A Unicode emoji, or none, passes, and so does a key already used:
+// writeGated answers it from its record, as it was, though the emoji may
+// have gone since.
+func (s *Service) customEmojiCheck(ctx context.Context, key, emoji string, known bool) func(sl *slot, chat string) error {
 	if emoji == "" || IsReactionEmoji(emoji) {
 		return nil
 	}
 	return func(sl *slot, chat string) error {
+		if w, err := s.writes.Get(sl.network, sl.accountName(), key); err == nil && w != nil {
+			return nil
+		}
 		ce, ok := takesCustomEmoji(sl.sess)
 		if !ok {
 			return protocol.Err(protocol.CodeUnsupported)
@@ -2694,7 +2699,7 @@ func (s *Service) unreact(ctx context.Context, params json.RawMessage) (any, err
 	if network, account, _, ok := parseChatID(p.Chat); ok && p.Account != "" && p.Account != accountID(network, account) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	return s.writeGated("unreact", p.Chat, p.Key, s.guardReaction(ctx, p.Message, p.Part), customEmojiCheck(ctx, emoji, false), func(sl *slot, chat string) (any, error) {
+	return s.writeGated("unreact", p.Chat, p.Key, s.guardReaction(ctx, p.Message, p.Part), s.customEmojiCheck(ctx, p.Key, emoji, false), func(sl *slot, chat string) (any, error) {
 		target, err := sl.part(chat, p.Message, p.Part)
 		if err != nil || target == nil {
 			return nil, NotSent(errors.New("message unknown"))

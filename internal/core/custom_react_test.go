@@ -68,7 +68,9 @@ func TestReactTakesAKnownCustomEmojiKey(t *testing.T) {
 	if len(m.Reactions) != 1 || m.Reactions[0].Emoji != fixtureEmojiKey || m.Reactions[0].Ref != "$react-"+fixtureEmojiKey || !m.Reactions[0].FromMe {
 		t.Errorf("stored reactions: %+v", m.Reactions)
 	}
-	// The same key again answers as before and sends nothing.
+	// The same key again answers as before and sends nothing, though the
+	// workspace has since dropped the emoji.
+	h.fake.emoji = nil
 	if res := h.ok("react", map[string]any{"chat": ownChatID, "key": "Cok", "message": "m2", "emoji": fixtureEmojiKey}); res["status"] != StatusDone || h.fake.called("react") != 1 {
 		t.Errorf("the same key again: %v, %d calls", res, h.fake.called("react"))
 	}

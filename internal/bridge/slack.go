@@ -172,7 +172,9 @@ func (Slack) SameReaction(emoji string, r *database.Reaction) bool {
 		if kept := slackCustomEmoji(r.Emoji); kept != nil {
 			return strings.EqualFold(kept.TeamID, custom.TeamID) && kept.EmojiID == custom.EmojiID
 		}
-		return r.Emoji == "" && string(r.EmojiID) == custom.EmojiID
+		// Slack lets no custom emoji take a standard emoji's name, so a key
+		// naming one matches no reaction kept by name alone.
+		return r.Emoji == "" && string(r.EmojiID) == custom.EmojiID && slackemoji.GetUnicode(custom.EmojiID) == ""
 	}
 	code := slackemoji.GetShortcode(emoji)
 	return code != "" && string(r.EmojiID) == code

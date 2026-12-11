@@ -202,6 +202,10 @@ func TestSlackSameReactionReadsACustomKeysWorkspace(t *testing.T) {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
+	// A key naming a standard emoji, which no custom emoji may, is not 👍.
+	if (Slack{}).SameReaction(slEmojiKey(slTeam, "+1"), &database.Reaction{EmojiID: "+1"}) {
+		t.Error("a custom key named +1 matches the 👍 reaction")
+	}
 }
 
 // A variation selector doesn't keep an unreact from finding its reaction:
