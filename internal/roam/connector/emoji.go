@@ -121,12 +121,30 @@ func validFileID(id string) bool {
 type emojiBook struct {
 	mu     sync.Mutex
 	listed map[string]string
-	chats  map[string]map[string]string
+	chats  map[string]map[string]learnedEmoji
+}
+
+// learnedEmoji is the asset a Chat's reaction named for a key, and the
+// time of the newest message whose reaction named it, in Roam's
+// microseconds. Roam gives a reaction no time of its own.
+type learnedEmoji struct {
+	ID string `json:"id"`
+	At int64  `json:"at,omitempty"`
+}
+
+// UnmarshalJSON also reads an asset ID alone, with no time.
+func (e *learnedEmoji) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		e.At = 0
+		return json.Unmarshal(data, &e.ID)
+	}
+	type plain learnedEmoji
+	return json.Unmarshal(data, (*plain)(e))
 }
 
 type emojiBookJSON struct {
-	Listed map[string]string            `json:"listed,omitempty"`
-	Chats  map[string]map[string]string `json:"chats,omitempty"`
+	Listed map[string]string                  `json:"listed,omitempty"`
+	Chats  map[string]map[string]learnedEmoji `json:"chats,omitempty"`
 }
 
 func (b *emojiBook) MarshalJSON() ([]byte, error) {
@@ -172,11 +190,13 @@ func (b *emojiBook) setList(list []roam.CustomEmoji) bool {
 	return true
 }
 
-// learn keeps the codes one Chat's reactions named. The newest wins: a
-// code already kept for the Chat is replaced, and past maxCustomEmoji
-// across every Chat, an older code from another Chat makes room. It
-// reports whether anything changed.
-func (b *emojiBook) learn(chat string, pairs map[string]string) bool {
+// learn keeps the codes the reactions on one of a Chat's messages named;
+// at is that message's time. The newest message wins: a code already kept
+// for the Chat is replaced only by a message as new as the one it came
+// from, so older history read later changes nothing. Past maxCustomEmoji
+// across every Chat, the code with the oldest time makes room, unless the
+// new one is older still. It reports whether anything changed.
+func (b *emojiBook) learn(chat string, at int64, pairs map[string]string) bool {
 	if chat == "" || len(pairs) == 0 {
 		return false
 	}
@@ -185,56 +205,56 @@ func (b *emojiBook) learn(chat string, pairs map[string]string) bool {
 	changed := false
 	for key, id := range pairs {
 		have, known := b.chats[chat][key]
-		if have == id {
+		if known && (at < have.At || have == (learnedEmoji{id, at})) {
 			continue
 		}
-		if !known {
-			b.makeRoom(chat)
+		if !known && !b.makeRoom(at) {
+			continue
 		}
 		if b.chats == nil {
-			b.chats = map[string]map[string]string{}
+			b.chats = map[string]map[string]learnedEmoji{}
 		}
 		in := maps.Clone(b.chats[chat])
 		if in == nil {
-			in = map[string]string{}
+			in = map[string]learnedEmoji{}
 		}
-		in[key] = id
+		in[key] = learnedEmoji{id, at}
 		b.chats[chat] = in
 		changed = true
 	}
 	return changed
 }
 
-// makeRoom drops one code from another Chat when the Chats hold
-// maxCustomEmoji, or from this Chat when no other has any. It runs under mu.
-func (b *emojiBook) makeRoom(chat string) {
+// makeRoom reports whether a new code from a message at the given time
+// may go in. When the Chats hold maxCustomEmoji it drops the code with
+// the oldest time across every Chat, or reports false when the new one is
+// older than that. It runs under mu.
+func (b *emojiBook) makeRoom(at int64) bool {
 	n := 0
-	for _, in := range b.chats {
-		n += len(in)
-	}
-	if n < maxCustomEmoji {
-		return
-	}
-	victim := ""
+	var chat, key string
+	oldest, found := int64(0), false
 	for c, in := range b.chats {
-		if c != chat && len(in) > 0 {
-			victim = c
-			break
+		n += len(in)
+		for k, e := range in {
+			if !found || e.At < oldest {
+				chat, key, oldest, found = c, k, e.At, true
+			}
 		}
 	}
-	if victim == "" {
-		victim = chat
+	if n < maxCustomEmoji {
+		return true
 	}
-	in := maps.Clone(b.chats[victim])
-	for k := range in {
-		delete(in, k)
-		break
+	if at < oldest {
+		return false
 	}
+	in := maps.Clone(b.chats[chat])
+	delete(in, key)
 	if len(in) == 0 {
-		delete(b.chats, victim)
+		delete(b.chats, chat)
 	} else {
-		b.chats[victim] = in
+		b.chats[chat] = in
 	}
+	return true
 }
 
 // file is the asset of a key's picture in a Chat: the Chat's own reaction
@@ -242,17 +262,17 @@ func (b *emojiBook) makeRoom(chat string) {
 func (b *emojiBook) file(chat, key string) (string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if id, ok := b.chats[chat][key]; ok {
-		return id, true
+	if e, ok := b.chats[chat][key]; ok {
+		return e.ID, true
 	}
 	id, ok := b.listed[key]
 	return id, ok
 }
 
-// learnEmoji keeps the codes one Chat's reactions named, and saves the
-// login when anything changed.
-func (c *RoamClient) learnEmoji(ctx context.Context, chat string, pairs map[string]string) {
-	if c.meta.CustomEmoji.learn(chat, pairs) {
+// learnEmoji keeps the codes the reactions on one of a Chat's messages
+// named, and saves the login when anything changed.
+func (c *RoamClient) learnEmoji(ctx context.Context, chat string, at int64, pairs map[string]string) {
+	if c.meta.CustomEmoji.learn(chat, at, pairs) {
 		c.login.Save(ctx)
 	}
 }

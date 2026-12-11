@@ -297,7 +297,7 @@ func (c *RoamClient) reactionData(mr roam.MessageReactions) *bridgev2.ReactionSy
 func (c *RoamClient) backfillReactions(mr roam.MessageReactions) []*bridgev2.BackfillReaction {
 	var out []*bridgev2.BackfillReaction
 	var learned map[string]string
-	defer func() { c.learnEmoji(context.Background(), mr.ChatID, learned) }()
+	defer func() { c.learnEmoji(context.Background(), mr.ChatID, mr.MessageTimestamp, learned) }()
 	for _, r := range mr.Reactions {
 		emoji := r.ReactionData.EmojiText
 		if emoji == "" {

@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"sort"
 	"strconv"
@@ -185,12 +186,23 @@ func live(msgs []roam.Message) []roam.Message {
 	return out
 }
 
+// pageReactions is a history page's reactions by their message's time.
+// The page names its Chat, and a reaction in it may not: that one gets the
+// page's.
+func pageReactions(chat string, list []roam.MessageReactions) map[int64]roam.MessageReactions {
+	out := map[int64]roam.MessageReactions{}
+	for _, r := range list {
+		if r.ChatID == "" {
+			r.ChatID = chat
+		}
+		out[r.MessageTimestamp] = r
+	}
+	return out
+}
+
 func (c *RoamClient) backfillMessages(ctx context.Context, p bridgev2.FetchMessagesParams, resp *roam.GetChatMessagesResponse, msgs []roam.Message) []*bridgev2.BackfillMessage {
 	c.prefetchItems(ctx, itemIDs(msgs))
-	reactions := map[int64]roam.MessageReactions{}
-	for _, r := range resp.Reactions {
-		reactions[r.MessageTimestamp] = r
-	}
+	reactions := pageReactions(cmp.Or(resp.ChatID, string(p.Portal.ID)), resp.Reactions)
 	// A page's own messages are found by timestamp before bridgev2 has
 	// saved them, so a thread reply in the same page finds its root.
 	for _, m := range msgs {

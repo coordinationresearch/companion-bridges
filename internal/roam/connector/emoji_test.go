@@ -20,7 +20,7 @@ const (
 func TestEmojiBookPrefersTheChatsOwnCode(t *testing.T) {
 	var b emojiBook
 	b.setList([]roam.CustomEmoji{{Code: "invented", FileID: fileA}, {Code: "invented", FileID: fileB}})
-	b.learn("chat-b", map[string]string{":invented:": fileB})
+	b.learn("chat-b", 1, map[string]string{":invented:": fileB})
 	for chat, want := range map[string]string{"chat-a": fileA, "chat-b": fileB, "chat-new": fileA} {
 		if id, _ := b.file(chat, ":invented:"); id != want {
 			t.Errorf("%s: %s, want %s", chat, id, want)
@@ -35,7 +35,7 @@ func TestEmojiBookPrefersTheChatsOwnCode(t *testing.T) {
 		t.Errorf("chat-a after a new list: %s", id)
 	}
 	// A Chat's newer reaction replaces its older code.
-	b.learn("chat-b", map[string]string{":invented:": fileA})
+	b.learn("chat-b", 2, map[string]string{":invented:": fileA})
 	if id, _ := b.file("chat-b", ":invented:"); id != fileA {
 		t.Errorf("chat-b after a newer reaction: %s", id)
 	}
@@ -72,9 +72,9 @@ func TestEmojiBookListReplacesAndCaps(t *testing.T) {
 func TestEmojiBookReactionsKeepTheNewest(t *testing.T) {
 	var b emojiBook
 	for i := range maxCustomEmoji {
-		b.learn("full", map[string]string{fmt.Sprintf(":old-%d:", i): fileA})
+		b.learn("full", int64(i+1), map[string]string{fmt.Sprintf(":old-%d:", i): fileA})
 	}
-	if !b.learn("other", map[string]string{":new:": fileB}) {
+	if !b.learn("other", maxCustomEmoji+1, map[string]string{":new:": fileB}) {
 		t.Fatal("the new code changed nothing")
 	}
 	if id, _ := b.file("other", ":new:"); id != fileB {
@@ -89,11 +89,76 @@ func TestEmojiBookReactionsKeepTheNewest(t *testing.T) {
 	}
 }
 
+// A code given a new picture: an older message's reaction, read later
+// with history, leaves the Chat's newer picture in place.
+func TestEmojiBookOlderHistoryKeepsTheNewerCode(t *testing.T) {
+	var b emojiBook
+	b.learn("chat", 200, map[string]string{":invented:": fileB})
+	if b.learn("chat", 100, map[string]string{":invented:": fileA}) {
+		t.Error("an older message's reaction changed the book")
+	}
+	if id, _ := b.file("chat", ":invented:"); id != fileB {
+		t.Errorf("after older history the code names %s, want the newer %s", id, fileB)
+	}
+	if !b.learn("chat", 300, map[string]string{":invented:": fileC}) {
+		t.Error("a newer message's reaction changed nothing")
+	}
+	if id, _ := b.file("chat", ":invented:"); id != fileC {
+		t.Errorf("after a newer message the code names %s, want %s", id, fileC)
+	}
+}
+
+// At the cap, the code from the oldest message makes room, whichever Chat
+// holds it, and a code from a message older than every one kept stays out.
+func TestEmojiBookEvictsTheOldestAcrossChats(t *testing.T) {
+	var b emojiBook
+	b.learn("newest", maxCustomEmoji+10, map[string]string{":newest:": fileB})
+	b.learn("full", 5, map[string]string{":oldest:": fileA})
+	for i := range maxCustomEmoji - 2 {
+		b.learn("full", int64(i+10), map[string]string{fmt.Sprintf(":old-%d:", i): fileA})
+	}
+	if b.learn("third", 1, map[string]string{":ancient:": fileC}) {
+		t.Error("a code older than every one kept went in at the cap")
+	}
+	if !b.learn("third", maxCustomEmoji+20, map[string]string{":new:": fileC}) {
+		t.Fatal("the new code changed nothing")
+	}
+	if _, ok := b.file("full", ":oldest:"); ok {
+		t.Error("the oldest code was kept")
+	}
+	if id, _ := b.file("newest", ":newest:"); id != fileB {
+		t.Error("the newest code in another Chat was dropped")
+	}
+	n := 0
+	for _, in := range b.chats {
+		n += len(in)
+	}
+	if n != maxCustomEmoji {
+		t.Errorf("%d codes kept, want the cap", n)
+	}
+}
+
+// A history page names its Chat, and a reaction in it may not: its codes
+// are still kept, for the page's Chat.
+func TestPageReactionsTakeThePagesChat(t *testing.T) {
+	var named, bare roam.MessageReactions
+	named.ChatID, named.MessageTimestamp = "chat-other", 1
+	bare.MessageTimestamp = 2
+	got := pageReactions("chat-page", []roam.MessageReactions{named, bare})
+	if got[1].ChatID != "chat-other" || got[2].ChatID != "chat-page" {
+		t.Errorf("the reactions' Chats: %q and %q", got[1].ChatID, got[2].ChatID)
+	}
+	var b emojiBook
+	if !b.learn(got[2].ChatID, got[2].MessageTimestamp, map[string]string{":invented:": fileA}) {
+		t.Error("a reaction with no Chat of its own taught the book nothing")
+	}
+}
+
 // The book survives a save and a load.
 func TestEmojiBookRoundTrips(t *testing.T) {
 	meta := &UserLoginMetadata{Email: "invented@example.invalid"}
 	meta.CustomEmoji.setList([]roam.CustomEmoji{{Code: "invented", FileID: fileA}})
-	meta.CustomEmoji.learn("chat-b", map[string]string{":invented:": fileB})
+	meta.CustomEmoji.learn("chat-b", 1, map[string]string{":invented:": fileB})
 	data, err := json.Marshal(meta)
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +173,14 @@ func TestEmojiBookRoundTrips(t *testing.T) {
 	if id, _ := back.CustomEmoji.file("chat-b", ":invented:"); id != fileB {
 		t.Errorf("the Chat's code after a load: %s", id)
 	}
+	// A code saved as its asset ID alone still loads.
+	var plain emojiBook
+	if err := json.Unmarshal([]byte(`{"chats":{"chat-b":{":invented:":"`+fileB+`"}}}`), &plain); err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := plain.file("chat-b", ":invented:"); id != fileB {
+		t.Errorf("a code saved as its ID alone: %s", id)
+	}
 }
 
 // Save serializes the metadata from any goroutine while reactions and the
@@ -120,7 +193,7 @@ func TestEmojiBookSavesWhileItChanges(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := range 50 {
-				meta.CustomEmoji.learn(fmt.Sprintf("chat-%d", i), map[string]string{fmt.Sprintf(":e-%d:", j): fileA})
+				meta.CustomEmoji.learn(fmt.Sprintf("chat-%d", i), int64(j), map[string]string{fmt.Sprintf(":e-%d:", j): fileA})
 			}
 		}()
 		go func() {
