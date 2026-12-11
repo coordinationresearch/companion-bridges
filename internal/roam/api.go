@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Request is one of Roam's requests or client messages, named by its kind.
@@ -165,6 +166,60 @@ type GetChatsByIDResponse struct {
 func (a API) GetChatsByID(ctx context.Context, ids ...string) (*GetChatsByIDResponse, error) {
 	var out GetChatsByIDResponse
 	return &out, a.Call(ctx, GetChatsByIDRequest{ChatIDs: ids}, &out)
+}
+
+// ---------- channels ----------
+
+// LeaveGroupRequest takes the account out of a channel's group, and no one
+// else: Roam's app calls it for Leave Channel, with the group's address ID,
+// the one address of a channel Chat. Roam has no such call for a group DM.
+type LeaveGroupRequest struct {
+	GroupID string `json:"groupId"`
+}
+
+func (LeaveGroupRequest) Kind() string { return "crpc_grp_LeaveGroup" }
+
+// LeaveGroupResponse says where the account stands after the call.
+type LeaveGroupResponse struct {
+	// MemberOfGroupIDs is every group the account is still in, when Roam
+	// sends it.
+	MemberOfGroupIDs []string `json:"memberOfGroupIds,omitempty"`
+	// Permissions is the account's standing in the group, when Roam sends
+	// it.
+	Permissions *struct {
+		IsExistingMember *bool `json:"isExistingMember,omitempty"`
+	} `json:"permissions,omitempty"`
+}
+
+// Left reports what the answer says of the account's membership of
+// groupID: out when a field says it is out and none says it is in. With
+// neither field, or the two at odds, the answer says nothing sure. A list
+// that names groupID says in; one that doesn't says out only when it has
+// no empty or null entry.
+func (r *LeaveGroupResponse) Left(groupID string) (left, known bool) {
+	in, out := false, false
+	switch {
+	case slices.Contains(r.MemberOfGroupIDs, groupID):
+		in = true
+	case r.MemberOfGroupIDs != nil && !slices.Contains(r.MemberOfGroupIDs, ""):
+		out = true
+	}
+	if r.Permissions != nil && r.Permissions.IsExistingMember != nil {
+		if *r.Permissions.IsExistingMember {
+			in = true
+		} else {
+			out = true
+		}
+	}
+	if in == out {
+		return false, false
+	}
+	return out, true
+}
+
+func (a API) LeaveGroup(ctx context.Context, groupID string) (*LeaveGroupResponse, error) {
+	var out LeaveGroupResponse
+	return &out, a.Call(ctx, LeaveGroupRequest{GroupID: groupID}, &out)
 }
 
 // ---------- history ----------

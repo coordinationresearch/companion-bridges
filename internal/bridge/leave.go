@@ -17,8 +17,8 @@ import (
 )
 
 // ChatLeaver is an Adapter whose Network lets the account leave some of its
-// Chats through chats.leave. WhatsApp, Instagram, LinkedIn, Slack and X are
-// five; Roam is none yet.
+// Chats through chats.leave: WhatsApp, Instagram, LinkedIn, Slack, X and
+// Roam.
 type ChatLeaver interface {
 	// Leavable reports whether the account may leave portal, a Chat the
 	// Network sent, by the Network's own rule. The Session has already

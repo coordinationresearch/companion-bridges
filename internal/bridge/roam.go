@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"maunium.net/go/mautrix/bridgev2"
@@ -130,4 +131,44 @@ func (Roam) Watch(*bridgev2.UserLogin, func(int)) {}
 // its picture in a Chat once a reaction there or Roam's list has named it.
 func (Roam) ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, chat, key string) (name, uri string) {
 	return roam.ReactionPicture(ctx, login, chat, key)
+}
+
+// Leavable implements ChatLeaver: a plain channel, as Roam's app offers
+// Leave Channel, by what Roam has sent this session. A group DM has no
+// leave on Roam, and a meeting or magicast Chat is left out until it is
+// known that Roam's leave takes one.
+func (Roam) Leavable(portal *bridgev2.Portal) bool {
+	if portal.RoomType != database.RoomTypeDefault || portal.Bridge == nil {
+		return false
+	}
+	login := portal.Bridge.GetCachedUserLoginByID(portal.Receiver)
+	if login == nil {
+		return false
+	}
+	rc, ok := login.Client.(*roam.RoamClient)
+	if !ok || rc == nil {
+		return false
+	}
+	_, ok = rc.Channel(string(portal.ID))
+	return ok
+}
+
+// Leave implements ChatLeaver through Roam's Leave Channel call
+// (RoamClient.LeaveChannel), which takes only the account out. Roam's
+// answer says whether the account is out; one that doesn't is unsure.
+func (Roam) Leave(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal) error {
+	rc, ok := login.Client.(*roam.RoamClient)
+	if !ok || rc == nil {
+		return core.NotSent(errors.New("not signed in"))
+	}
+	return roamLeaveError(rc.LeaveChannel(ctx, string(portal.ID)))
+}
+
+// roamLeaveError makes a leave Roam surely didn't take a NotSent error;
+// every other error stays unsure.
+func roamLeaveError(err error) error {
+	if err != nil && errors.Is(err, roam.ErrLeaveRefused) {
+		return core.NotSent(err)
+	}
+	return err
 }

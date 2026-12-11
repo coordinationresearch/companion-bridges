@@ -317,15 +317,15 @@ func TestWhatsAppLeaveRules(t *testing.T) {
 	}
 }
 
-// Five Networks leave; Roam leaves nothing yet.
+// Every Network leaves some Chats; only X leaves a one-to-one Chat.
 func TestWhichNetworksLeave(t *testing.T) {
-	for _, ad := range []Adapter{WhatsApp{}, NewInstagram(), LinkedIn{}, Slack{}, X{}} {
+	for _, ad := range []Adapter{WhatsApp{}, NewInstagram(), LinkedIn{}, Slack{}, X{}, Roam{}} {
 		if !(&Network{Adapter: ad}).Leaves() {
 			t.Errorf("%s leaves nothing", ad.Name())
 		}
 	}
-	if (&Network{Adapter: Roam{}}).Leaves() {
-		t.Error("Roam leaves Chats")
+	if leavesOneToOne(Roam{}) {
+		t.Error("Roam leaves one-to-one Chats")
 	}
 }
 

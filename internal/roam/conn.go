@@ -532,7 +532,7 @@ func (c *Conn) Call(ctx context.Context, req Request, resp any) error {
 	c.mu.Lock()
 	if c.err != nil {
 		c.mu.Unlock()
-		return c.err
+		return fmt.Errorf("%w: %w", ErrNotSent, c.err)
 	}
 	c.pending[id] = p
 	c.mu.Unlock()

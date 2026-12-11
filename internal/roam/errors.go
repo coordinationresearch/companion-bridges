@@ -40,6 +40,9 @@ var (
 	// ErrStreamOverflow: a stream's reader fell too far behind and the
 	// stream was ended.
 	ErrStreamOverflow = errors.New("roam: a stream's reader fell behind")
+	// ErrNotSent: the socket had closed before a call was written, so no
+	// part of it went out. It wraps why the socket closed.
+	ErrNotSent = errors.New("roam: the call did not go out")
 )
 
 // Fatal reports whether err is one after which Roam's own app stops

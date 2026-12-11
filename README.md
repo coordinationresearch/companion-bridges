@@ -1058,7 +1058,8 @@ which it deletes for the account alone.
   when it is one-to-one on any Network but X, a message request, one the
   store does not hold, one the account already left or whose leave mark
   can't be read, one bridgev2 counts another sign-in in, or when the
-  Network's own rule refuses it: Slack leaves channels and no group DM.
+  Network's own rule refuses it: Slack and Roam leave channels and no
+  group DM.
 - Two leaves of one Chat take turns, so one's refusal never clears the
   mark the other counts on, and two under one key answer alike: the second
   waits for the first, then answers what it did.
@@ -1118,7 +1119,18 @@ leave updates it:
   leaves a group, and deletes a one-to-one conversation for the account
   without touching the other person's copy. `xLeavable` in `x.go` is X's
   whole rule.
-- Roam: none. Its connector has no leave yet.
+- Roam: Roam's own Leave Channel call (`crpc_grp_LeaveGroup`) with the
+  channel's group address, which takes only the account out. Only a plain
+  channel Roam has sent since the program started can be left: Roam has no
+  leave for a group DM, and a meeting or magicast Chat is left out until
+  it is known that the call takes one. The answer's `memberOfGroupIds` and
+  `permissions.isExistingMember` decide `done`. One that doesn't say the
+  account is out, any error answer, a write that failed, or a socket that
+  closes after it, is `unsure`: Roam's refusal reads the same as the
+  relay's report of a backend that may have taken the leave and then timed
+  out. A throttle, or no socket before the call is written, is
+  `not_done`. Whether Roam refuses a roam's default channel or a last
+  admin is not known; such a refusal reads as `unsure`.
 
 ### LinkedIn
 
@@ -1311,7 +1323,8 @@ Writes reach any Chat Roam has sent (`existing_chats`, as on Slack). A read
 mark goes out with the account's own addresses in the Chat. A file goes up
 as an asset, an item and its bytes through tus, then a message that carries
 the item. The program starts no Roam Chat. The own Chat is the address Chat
-with the account alone, once Roam has sent it.
+with the account alone, once Roam has sent it. `chats.leave` leaves a
+channel (see "Leaving a Chat").
 
 `--debug-log` holds the account's email as its login ID, as WhatsApp's holds
 a phone number. It never holds the account's token or a message's text.
