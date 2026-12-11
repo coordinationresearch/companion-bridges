@@ -121,6 +121,10 @@ type slot struct {
 	// it is known, or dropped when the sign-in is not kept.
 	holding bool
 	held    []func()
+	// untilSess holds the Chat changes the Network reports while the
+	// Session opens, before the slot has it: a row read then would say no
+	// write reaches any Chat (chatOut). They go once the Session is in place.
+	untilSess []func()
 	// typing limits typing lines, and is used under its own lock only.
 	typing typingGate
 }
@@ -652,7 +656,12 @@ func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, err
 	if account != "" {
 		sl.account = account
 	}
+	waiting := sl.untilSess
+	sl.untilSess = nil
 	sl.mu.Unlock()
+	for _, fn := range waiting {
+		fn()
+	}
 	if account != "" && !validAccount(account) {
 		sl.close()
 		return nil, errors.New("the Network gave an account name the program refuses")
@@ -1211,6 +1220,16 @@ func (sl *slot) State(state, code string) {
 // left (chatEvents).
 func (sl *slot) ChatChanged(chat, reason string) {
 	defer safe.Catch("an event from the Network")
+	sl.mu.Lock()
+	if sl.sess == nil {
+		// The Session is still opening: the row waits for it (untilSess).
+		if !sl.closed && len(sl.untilSess) < maxHeld {
+			sl.untilSess = append(sl.untilSess, func() { sl.ChatChanged(chat, reason) })
+		}
+		sl.mu.Unlock()
+		return
+	}
+	sl.mu.Unlock()
 	sl.sink(func() {
 		sl.chatEvents.Lock()
 		defer sl.chatEvents.Unlock()

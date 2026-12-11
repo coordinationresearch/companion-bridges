@@ -73,15 +73,24 @@ func (c *reqClient) seen() (requests []bool, accepts []string) {
 	return append([]bool(nil), c.requests...), append([]string(nil), c.accepts...)
 }
 
-// useReqClient puts a reqClient with caps in place of the signed-in fake
-// client.
-func useReqClient(h *xHarness, caps *event.MessageRequestFeatures) *reqClient {
-	h.conn.mu.Lock()
-	login := h.conn.login
-	h.conn.mu.Unlock()
-	rc := &reqClient{xClient: login.Client.(*xClient), caps: caps}
-	login.Client = rc
-	return rc
+// wrapReq has the fake connector wrap each login's client in a reqClient
+// with caps as the login loads, before any event reaches it, and returns a
+// reader of the newest one. The caps change only through setCaps.
+func wrapReq(conn *xConn, caps *event.MessageRequestFeatures) func() *reqClient {
+	var mu sync.Mutex
+	var last *reqClient
+	conn.wrap = func(c *xClient) bridgev2.NetworkAPI {
+		rc := &reqClient{xClient: c, caps: caps}
+		mu.Lock()
+		last = rc
+		mu.Unlock()
+		return rc
+	}
+	return func() *reqClient {
+		mu.Lock()
+		defer mu.Unlock()
+		return last
+	}
 }
 
 // liRequest signs in to LinkedIn on the fake connector, brings in a
@@ -89,13 +98,17 @@ func useReqClient(h *xHarness, caps *event.MessageRequestFeatures) *reqClient {
 // account, and makes it a message request.
 func liRequest(t *testing.T, caps *event.MessageRequestFeatures) (*xHarness, *reqClient) {
 	t.Helper()
-	h := startFake(t, "linkedin", func(conn *xConn) Adapter { return liFake{conn: conn} })
+	var rcOf func() *reqClient
+	h := startFake(t, "linkedin", func(conn *xConn) Adapter {
+		rcOf = wrapReq(conn, caps)
+		return liFake{conn: conn}
+	})
 	t.Cleanup(h.svc.Close)
 	h.signIn()
 	now := time.Now()
 	h.message(xDMKey, "li-dm-1", xOther, textMessage("fixture from them"), now.Add(-2*time.Minute))
 	h.message(xDMKey, "li-dm-2", xAccount, textMessage("fixture from me"), now.Add(-time.Minute))
-	rc := useReqClient(h, caps)
+	rc := rcOf()
 	markMessageRequest(t, h.session().br, xDMKey)
 	return h, rc
 }
@@ -264,7 +277,9 @@ func (igOnX) Self(*bridgev2.UserLogin) networkid.UserID       { return xAccount 
 func TestRequestSendStaysShutOnInstagramAndX(t *testing.T) {
 	for _, network := range []string{"x", "instagram"} {
 		t.Run(network, func(t *testing.T) {
+			var rcOf func() *reqClient
 			h := startFake(t, network, func(conn *xConn) Adapter {
+				rcOf = wrapReq(conn, acceptWithMessage)
 				if network == "x" {
 					return xAdapter{conn: conn}
 				}
@@ -273,7 +288,7 @@ func TestRequestSendStaysShutOnInstagramAndX(t *testing.T) {
 			t.Cleanup(h.svc.Close)
 			h.signIn()
 			h.message(xDMKey, "dm-1", xOther, textMessage("fixture from them"), time.Now().Add(-time.Minute))
-			rc := useReqClient(h, acceptWithMessage)
+			rc := rcOf()
 			sess := h.session()
 			markMessageRequest(t, sess.br, xDMKey)
 			chat := network + "##" + xAccount + "##" + xDM
@@ -429,6 +444,9 @@ func TestChatChangedTellsWhenARequestEnds(t *testing.T) {
 	for _, network := range []string{"linkedin", "x", "instagram"} {
 		t.Run(network, func(t *testing.T) {
 			h := startFake(t, network, func(conn *xConn) Adapter {
+				// Every connector here says a message accepts a request:
+				// only LinkedIn's Adapter opts in to sending one.
+				wrapReq(conn, acceptWithMessage)
 				switch network {
 				case "linkedin":
 					return liFake{conn: conn}
@@ -440,9 +458,6 @@ func TestChatChangedTellsWhenARequestEnds(t *testing.T) {
 			t.Cleanup(h.svc.Close)
 			h.signIn()
 			h.message(xDMKey, "dm-1", xOther, textMessage("fixture from them"), time.Now().Add(-time.Minute))
-			// Every connector here says a message accepts a request: only
-			// LinkedIn's Adapter opts in to sending one.
-			useReqClient(h, acceptWithMessage)
 			chat := network + "##" + xAccount + "##" + xDM
 			ev := watchRequests(h)
 
@@ -479,11 +494,15 @@ func TestChatChangedTellsWhenARequestEnds(t *testing.T) {
 // After the accepted send, LinkedIn's echo (here its resync) clears the
 // flag, the program says so, and a reaction goes.
 func TestLinkedInRequestOpensAfterItsEcho(t *testing.T) {
-	h := startFake(t, "linkedin", func(conn *xConn) Adapter { return liFake{conn: conn} })
+	var rcOf func() *reqClient
+	h := startFake(t, "linkedin", func(conn *xConn) Adapter {
+		rcOf = wrapReq(conn, acceptWithMessage)
+		return liFake{conn: conn}
+	})
 	t.Cleanup(h.svc.Close)
 	h.signIn()
 	h.message(xDMKey, "li-dm-1", xOther, textMessage("fixture from them"), time.Now().Add(-time.Minute))
-	rc := useReqClient(h, acceptWithMessage)
+	rc := rcOf()
 	ev := watchRequests(h)
 	h.resync(xDMKey, &bridgev2.ChatInfo{MessageRequest: ptr.Ptr(true)})
 	if _, code := h.call("react", map[string]any{"chat": liDMChat, "key": "early", "message": "li-dm-1", "emoji": "👍"}); code != protocol.CodeNotOwnChat {
