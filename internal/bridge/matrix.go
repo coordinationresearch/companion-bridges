@@ -1172,6 +1172,10 @@ func isChannel(roomType string) bool {
 // announced gone once.
 func (a *api) DeleteRoom(ctx context.Context, roomID id.RoomID, puppetsOnly bool) error {
 	a.m.calls.hit("DeleteRoom")
+	if key, ok := portalKeyFor(roomID); ok {
+		// The room is gone, so is the request flag kept for it.
+		a.m.requests.Delete(key)
+	}
 	if key, ok := portalKeyFor(roomID); ok && !puppetsOnly {
 		chat := string(key.ID)
 		if c, err := a.m.st.GetChat(chat); a.m.channels && err == nil && c == nil {

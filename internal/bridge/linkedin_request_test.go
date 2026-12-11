@@ -504,3 +504,70 @@ func TestLinkedInRequestOpensAfterItsEcho(t *testing.T) {
 		t.Errorf("bridgev2 asked for a separate accept: %v", accepts)
 	}
 }
+
+// A LinkedIn message request the Network sends for the first time is
+// sendable when Companion hears of it: the created announcement reads the
+// room the stand-in is making, before bridgev2 records the room's ID, as
+// writable does (heldPortal). Once its room is deleted, the request flag the
+// stand-in kept for it goes too.
+func TestNewLinkedInRequestIsSendableWhenAnnounced(t *testing.T) {
+	h, _ := liRequest(t, acceptWithMessage)
+	sess := h.session()
+	ctx := context.Background()
+	const fresh = "li-fixture-fresh-request"
+	full := "linkedin##" + xAccount + "##" + fresh
+	var mu sync.Mutex
+	var created []map[string]any
+	h.eventHook(func(ev protocol.Event) {
+		if ev.Event != "chat.changed" {
+			return
+		}
+		var data struct {
+			Chat   map[string]any
+			Reason string
+		}
+		if json.Unmarshal(ev.Data, &data) != nil || data.Reason != "created" || data.Chat["id"] != full {
+			return
+		}
+		mu.Lock()
+		created = append(created, data.Chat)
+		mu.Unlock()
+	})
+	if err := sess.st.EnsureChat(fresh, xAccount, "dm"); err != nil {
+		t.Fatal(err)
+	}
+	key := networkid.PortalKey{ID: fresh, Receiver: xAccount}
+	portal, err := sess.br.GetPortalByKey(ctx, key)
+	if err != nil || portal == nil {
+		t.Fatalf("fixture: portal %v %v", portal, err)
+	}
+	portal.MessageRequest, portal.Name = true, "invented-fresh"
+	if err := portal.CreateMatrixRoom(ctx, sess.login(), nil); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := len(created)
+		mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	rows := append([]map[string]any(nil), created...)
+	mu.Unlock()
+	if len(rows) != 1 || rows[0]["sendable"] != true || rows[0]["writable"] != false {
+		t.Fatalf("the new request was announced as %v", rows)
+	}
+	if _, kept := sess.mx.requests.Load(key); !kept {
+		t.Fatal("the new room's request flag wasn't kept")
+	}
+	if err := sess.mx.BotIntent().DeleteRoom(ctx, portal.MXID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, kept := sess.mx.requests.Load(key); kept {
+		t.Error("a deleted room's request flag stayed")
+	}
+}

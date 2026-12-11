@@ -387,15 +387,24 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 		// Files stay with the Network until file.get asks for one.
 		dm.SetUseDirectMedia()
 	}
-	if err := s.br.Start(context.WithoutCancel(ctx)); err != nil {
+	// bridgev2's Start, split so the request flags bridgev2 stored are kept
+	// before any login connects: a change the Network reports while the
+	// logins start is then told (requestFlag), not taken as the first look.
+	startCtx := s.br.Log.WithContext(context.WithoutCancel(ctx))
+	if err := s.br.StartConnectors(startCtx); err != nil {
 		raw.Close()
 		return nil, err
 	}
+	s.mx.seedRequests(ctx)
+	if err := s.br.StartLogins(startCtx); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	go s.br.PostStart(startCtx)
 	if login := s.login(); login != nil {
 		s.watch(login)
 	}
 	s.seedMembers(ctx)
-	s.mx.seedRequests(ctx)
 	if n.CallLog != nil {
 		s.callLog, s.stopLog, s.logEnded = n.CallLog, make(chan struct{}), make(chan struct{})
 		go s.logCalls()
@@ -766,7 +775,8 @@ func (s *Session) CanSendToRequest(chat string) bool {
 // requestTakesText reports whether a text message may go to the portal keyed
 // key, a message request, and accept it: the Adapter opts in
 // (RequestTextSender), the store holds the Chat under the same key (anyChat),
-// bridgev2 holds the portal under exactly that key with a room and flags it
+// bridgev2 holds the portal under exactly that key with a room, or one the
+// stand-in is making (heldPortal), and flags it
 // as a request, and the connector says it accepts a request with the message
 // itself (AcceptWithMessage fully supported). bridgev2 then calls no accept of
 // its own, and the connector sends the message as the accept (LinkedIn's
@@ -777,8 +787,10 @@ func (s *Session) requestTakesText(ctx context.Context, login *bridgev2.UserLogi
 	if !sendsIntoRequests(s.ad) || login == nil || login.Client == nil || !s.anyChat(login, key) {
 		return false
 	}
-	portal := s.exactPortal(ctx, key)
-	if portal == nil || !portal.MessageRequest {
+	// A room the stand-in is making counts, as for writable (heldPortal), so
+	// the new Chat's announcement already reads sendable.
+	portal := s.keyedPortal(ctx, key)
+	if portal == nil || !portal.MessageRequest || !s.heldPortal(ctx, key) {
 		return false
 	}
 	caps := login.Client.GetCapabilities(ctx, portal)
