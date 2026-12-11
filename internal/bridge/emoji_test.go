@@ -48,6 +48,16 @@ func TestSlackReactionPictureReadsTheKey(t *testing.T) {
 			t.Errorf("%q: %q %q, want %q %q", c.key, name, uri, c.name, c.uri)
 		}
 	}
+	emojiMedia := (&slackid.DirectMediaEmoji{TeamID: "T0INVENTED", EmojiID: "invented-party", FileName: "0123abcd.gif"}).MediaID()
+	fileMedia := (&slackid.DirectMediaFile{UserLoginID: "T0INVENTED-U0INVENTED", FileID: "F0INVENTED"}).MediaID()
+	// A file's link is refused even on the emoji host.
+	onHost, _ := url.Parse("https://emoji.slack-edge.com/T0INVENTED/invented-party/0123abcd.gif")
+	if (Slack{}).FetchesLink(fileMedia, onHost) {
+		t.Error("a file's link on the emoji host was allowed")
+	}
+	if (Slack{}).FetchesLink(networkid.MediaID("not-a-media-id"), onHost) {
+		t.Error("an unreadable media ID's link was allowed")
+	}
 	for raw, want := range map[string]bool{
 		"https://emoji.slack-edge.com/T0INVENTED/invented-party/0123abcd.gif": true,
 		"http://emoji.slack-edge.com/T0INVENTED/invented-party/0123abcd.gif":  false,
@@ -55,7 +65,7 @@ func TestSlackReactionPictureReadsTheKey(t *testing.T) {
 		"https://emoji.slack-edge.com.example.invalid/x":                      false,
 	} {
 		u, _ := url.Parse(raw)
-		if (Slack{}).FetchesLink(u) != want {
+		if (Slack{}).FetchesLink(emojiMedia, u) != want {
 			t.Errorf("FetchesLink(%s) = %v", raw, !want)
 		}
 	}
@@ -164,8 +174,10 @@ type linkFixture struct {
 }
 
 func (a linkFixture) Connector() (bridgev2.NetworkConnector, error) { return a.conn, nil }
-func (a linkFixture) FetchesLink(u *url.URL) bool                   { return u.Scheme == "https" && u.Host == a.host }
-func (a linkFixture) LinkClient() *http.Client                      { return a.hc }
+func (a linkFixture) FetchesLink(media networkid.MediaID, u *url.URL) bool {
+	return a.Slack.FetchesLink(media, &url.URL{Scheme: u.Scheme, Host: slackEmojiHost}) && u.Host == a.host
+}
+func (a linkFixture) LinkClient() *http.Client { return a.hc }
 
 // file.get's fetch of a custom emoji's picture follows the connector's
 // link into the files folder, from the allowed host only.
@@ -210,6 +222,13 @@ func TestSessionFileFollowsAnAllowedLink(t *testing.T) {
 	other := slackKey((&slackid.DirectMediaEmoji{TeamID: "T0INVENTED", EmojiID: "invented-other", FileName: "0123abce.gif"}).MediaID())
 	if _, err := sess.File(ctx, store.Message{File: &store.File{URI: other}}, files); err == nil {
 		t.Error("a link to another host was fetched")
+	}
+	// A file's link is refused even on the allowed host: only an emoji's
+	// link is followed.
+	conn.link = srv.URL + "/T0INVENTED/invented-file"
+	file := slackKey((&slackid.DirectMediaFile{UserLoginID: "T0INVENTED-U0INVENTED", FileID: "F0INVENTED"}).MediaID())
+	if _, err := sess.File(ctx, store.Message{File: &store.File{URI: file}}, files); err == nil {
+		t.Error("a file's link was fetched")
 	}
 	entries, _ := os.ReadDir(files)
 	if len(entries) != 1 {

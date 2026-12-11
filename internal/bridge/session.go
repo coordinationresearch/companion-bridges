@@ -1829,7 +1829,7 @@ func (s *Session) File(ctx context.Context, m store.Message, dir string) (string
 			source = meta.ReplacementFile
 		}
 	case *mediaproxy.GetMediaResponseURL:
-		err = s.fetchLink(ctx, r.URL, tmp)
+		err = s.fetchLink(ctx, mediaID, r.URL, tmp)
 	default:
 		err = errors.New("the Network answered with something other than the file")
 	}
@@ -1848,10 +1848,11 @@ func (s *Session) File(ctx context.Context, m store.Message, dir string) (string
 
 // LinkFetcher is an Adapter whose connector answers some files with a link
 // to fetch, as Slack's does for a workspace's custom emoji. It names the
-// links the program fetches; any other link is refused, so a Slack file
-// shared from another service stays unfetched.
+// links the program fetches, by the media they stand for and where they
+// point; any other link is refused, so a Slack file shared from another
+// service stays unfetched.
 type LinkFetcher interface {
-	FetchesLink(u *url.URL) bool
+	FetchesLink(media networkid.MediaID, u *url.URL) bool
 }
 
 // linkClienter is a LinkFetcher with its own HTTP client, for tests.
@@ -1868,7 +1869,7 @@ var errLinkRefused = errors.New("the Network answered with a link the program do
 // fetchLink writes the file at a link the connector gave to w: over https
 // only, from a host the Adapter allows, with no token or cookie, following
 // no redirect to another host, and no bigger than maxLinkBytes.
-func (s *Session) fetchLink(ctx context.Context, raw string, w io.Writer) error {
+func (s *Session) fetchLink(ctx context.Context, media networkid.MediaID, raw string, w io.Writer) error {
 	lf, ok := s.ad.(LinkFetcher)
 	if !ok {
 		return errLinkRefused
@@ -1877,7 +1878,8 @@ func (s *Session) fetchLink(ctx context.Context, raw string, w io.Writer) error 
 	if c, ok := s.ad.(linkClienter); ok {
 		hc = c.LinkClient()
 	}
-	return fetchLink(ctx, hc, raw, lf.FetchesLink, maxLinkBytes, w)
+	allowed := func(u *url.URL) bool { return lf.FetchesLink(media, u) }
+	return fetchLink(ctx, hc, raw, allowed, maxLinkBytes, w)
 }
 
 func fetchLink(ctx context.Context, hc *http.Client, raw string, allowed func(*url.URL) bool, limit int64, w io.Writer) error {

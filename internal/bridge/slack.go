@@ -307,8 +307,15 @@ func (Slack) ReactionPicture(_ context.Context, _ *bridgev2.UserLogin, key strin
 	return emoji.EmojiID, key
 }
 
-// FetchesLink implements LinkFetcher: only Slack's emoji host, which the
-// connector links a custom emoji's picture to.
-func (Slack) FetchesLink(u *url.URL) bool {
+// FetchesLink implements LinkFetcher: only a workspace's custom emoji, from
+// Slack's emoji host. A file's link stays refused even on that host.
+func (Slack) FetchesLink(media networkid.MediaID, u *url.URL) bool {
+	parsed, err := slackid.ParseMediaID(media)
+	if err != nil {
+		return false
+	}
+	if _, ok := parsed.(*slackid.DirectMediaEmoji); !ok {
+		return false
+	}
 	return u.Scheme == "https" && u.Host == slackEmojiHost
 }
