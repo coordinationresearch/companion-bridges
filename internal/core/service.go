@@ -2131,10 +2131,13 @@ func (s *Service) chatsList(params json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		// The list read each row's mark itself, so a left Chat is marked
-		// even when chatOut's own read of it fails.
+		// left comes from the mark the page read with the row, never from
+		// chatOut's later read: a leave confirmed in between shows in the
+		// gone event that follows, not as a left row in a list that holds
+		// none, and a mark chatOut can't read doesn't unmark a left row.
+		co.Left = c.Left
 		if c.Left {
-			co.Left, co.CanLeave = true, false
+			co.CanLeave = false
 		}
 		out = append(out, co)
 	}

@@ -181,3 +181,41 @@ func chatOf(id string) string {
 	const prefix = "fake##" + fakeAccount + "##"
 	return id[len(prefix):]
 }
+
+// A row's left comes from the mark its page read: a Chat left after the
+// page's read but before its rows are built never shows as left in the
+// default list. The leave lands inside the build, through CanLeave.
+func TestARowKeepsThePagesLeaveState(t *testing.T) {
+	h, st, _ := leaveHarness(t)
+	// A newer group lists first, so the leave lands while its row is built,
+	// before the left group's.
+	must(t, st.EnsureChat("120363000000000004@fake", "", "group"))
+	_, err := st.InsertMessages([]store.Message{{Chat: "120363000000000004@fake", ID: "n1", Sender: "15555550123", TS: 2000, Kind: "text", Text: "fixture"}}, false)
+	must(t, err)
+	var once bool
+	canLeaveHook = func() {
+		if !once {
+			once = true
+			markLeftNow(t, st, leaveGroup)
+		}
+	}
+	t.Cleanup(func() { canLeaveHook = nil })
+	for _, item := range h.ok("chats.list", map[string]any{"account": accountKey})["chats"].([]any) {
+		if row := item.(map[string]any); row["left"] != nil {
+			t.Errorf("a row in the default list says left: %v", row)
+		}
+	}
+	if !once {
+		t.Fatal("the leave never landed")
+	}
+}
+
+func markLeftNow(t *testing.T, st *store.Store, chat string) {
+	t.Helper()
+	if _, err := st.MarkLeaving(chat, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConfirmLeave(chat, 2); err != nil {
+		t.Fatal(err)
+	}
+}
