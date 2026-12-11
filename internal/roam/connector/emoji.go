@@ -2,11 +2,15 @@ package connector
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"strings"
 	"time"
 
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/mediaproxy"
 
+	"github.com/coordinationresearch/companion-bridges/internal/picture"
 	"github.com/coordinationresearch/companion-bridges/internal/roam"
 )
 
@@ -19,6 +23,31 @@ import (
 
 // maxCustomEmoji is the most codes a login keeps.
 const maxCustomEmoji = 5000
+
+// maxEmojiBytes is the most a custom emoji's picture may hold.
+const maxEmojiBytes = 4 << 20
+
+// emojiResponse is a custom emoji's download, held to a picture by its
+// first bytes and to maxEmojiBytes: anything else fails, and the program
+// keeps none of it.
+func emojiResponse(resp *http.Response) (mediaproxy.GetMediaResponse, error) {
+	if resp.ContentLength > maxEmojiBytes {
+		resp.Body.Close()
+		return nil, picture.ErrTooBig
+	}
+	body, err := picture.Reader(resp.Body, maxEmojiBytes)
+	if err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+	return &mediaproxy.GetMediaResponseData{
+		Reader: struct {
+			io.Reader
+			io.Closer
+		}{body, resp.Body},
+		ContentType: resp.Header.Get("Content-Type"), ContentLength: max(resp.ContentLength, 0),
+	}, nil
+}
 
 // emojiRetry is how long after one read of Roam's list a code the client
 // doesn't know asks for the list again.

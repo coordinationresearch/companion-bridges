@@ -1971,10 +1971,18 @@ func TestRoamCustomEmojiReactions(t *testing.T) {
 		seen   = "00000000-0000-4000-8000-0000000e0002"
 	)
 	webp := []byte("RIFF\x10\x00\x00\x00WEBPVP8 invented")
+	// Two more emoji whose assets are no picture to keep: a page, and a
+	// picture past 4 MB.
+	const (
+		page = "00000000-0000-4000-8000-0000000e0003"
+		huge = "00000000-0000-4000-8000-0000000e0004"
+	)
 	r := newRoRun(t)
 	fake := r.world.fake
 	fake.Asset(listed, webp)
 	fake.Asset(seen, webp)
+	fake.Asset(page, []byte("<!doctype html><title>invented</title>"))
+	fake.Asset(huge, append(append([]byte{}, webp...), make([]byte, 4<<20)...))
 	var mu sync.Mutex
 	listFails := false
 	fake.Handle("crpc_customEmoji_ListCustomEmoji", func(json.RawMessage) (any, error) {
@@ -2018,6 +2026,10 @@ func TestRoamCustomEmojiReactions(t *testing.T) {
 				"reactors": []any{map[string]any{"addressId": roFriend}}},
 			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":seen::" + seen + ":", "emojiText": ":seen:"},
 				"reactors": []any{map[string]any{"addressId": roSelf}}},
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":page::" + page + ":", "emojiText": ":page:"},
+				"reactors": []any{map[string]any{"addressId": roFriend}}},
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":huge::" + huge + ":", "emojiText": ":huge:"},
+				"reactors": []any{map[string]any{"addressId": roFriend}}},
 		}}},
 	}})
 	byKey := func() map[string]map[string]any {
@@ -2029,14 +2041,36 @@ func TestRoamCustomEmojiReactions(t *testing.T) {
 		}
 		return out
 	}
-	r.waitFor("both reactions with pictures", func() bool {
+	r.waitFor("the reactions with pictures", func() bool {
 		got := byKey()
-		return len(got) == 2 && got[":invented:"]["image"] != nil && got[":seen:"]["image"] != nil
+		return len(got) == 4 && got[":invented:"]["image"] != nil && got[":seen:"]["image"] != nil && got[":page:"]["image"] != nil && got[":huge:"]["image"] != nil
 	})
 	got := byKey()
 	if got[":invented:"]["name"] != "invented" || got[":seen:"]["name"] != "seen" {
 		t.Errorf("names: %v", got)
 	}
+	// A page and a picture past 4 MB are refused, and nothing of them is kept.
+	kept := func() int {
+		n := 0
+		filepath.WalkDir(r.dir, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && filepath.Base(filepath.Dir(p)) == "files" {
+				n++
+			}
+			return nil
+		})
+		return n
+	}
+	files := kept()
+	for _, key := range []string{":page:", ":huge:"} {
+		if f, code := r.call("file.get", map[string]any{"chat": roChatID(roDM), "emoji": key, "image": got[key]["image"]}); code == "" {
+			t.Errorf("file.get of %s answered %v", key, f)
+		}
+	}
+	if after := kept(); after != files {
+		t.Errorf("the files folder went from %d to %d files", files, after)
+	}
+	delete(got, ":page:")
+	delete(got, ":huge:")
 	for key, rx := range got {
 		f := r.ok("file.get", map[string]any{"chat": roChatID(roDM), "emoji": key, "image": rx["image"]})
 		if f["mime"] != "image/webp" || f["size"] != float64(len(webp)) {

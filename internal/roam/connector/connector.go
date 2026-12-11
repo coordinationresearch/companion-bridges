@@ -209,6 +209,9 @@ func (rc *RoamConnector) Download(ctx context.Context, mediaID networkid.MediaID
 	if err != nil {
 		return nil, err
 	}
+	if ref.Kind == mediaAsset && ref.Name == roam.CustomEmojiFile {
+		return emojiResponse(resp)
+	}
 	return &mediaproxy.GetMediaResponseData{
 		Reader: resp.Body, ContentType: resp.Header.Get("Content-Type"), ContentLength: max(resp.ContentLength, 0),
 	}, nil
