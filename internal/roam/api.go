@@ -193,13 +193,16 @@ type LeaveGroupResponse struct {
 
 // Left reports what the answer says of the account's membership of
 // groupID: out when a field says it is out and none says it is in. With
-// neither field, the two at odds, or a list with an empty or null entry,
-// the answer says nothing sure.
+// neither field, or the two at odds, the answer says nothing sure. A list
+// that names groupID says in; one that doesn't says out only when it has
+// no empty or null entry.
 func (r *LeaveGroupResponse) Left(groupID string) (left, known bool) {
 	in, out := false, false
-	if r.MemberOfGroupIDs != nil && !slices.Contains(r.MemberOfGroupIDs, "") {
-		listed := slices.Contains(r.MemberOfGroupIDs, groupID)
-		in, out = listed, !listed
+	switch {
+	case slices.Contains(r.MemberOfGroupIDs, groupID):
+		in = true
+	case r.MemberOfGroupIDs != nil && !slices.Contains(r.MemberOfGroupIDs, ""):
+		out = true
 	}
 	if r.Permissions != nil && r.Permissions.IsExistingMember != nil {
 		if *r.Permissions.IsExistingMember {

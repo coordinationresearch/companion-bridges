@@ -1125,11 +1125,12 @@ leave updates it:
   leave for a group DM, and a meeting or magicast Chat is left out until
   it is known that the call takes one. The answer's `memberOfGroupIds` and
   `permissions.isExistingMember` decide `done`. One that doesn't say the
-  account is out, an error answer not shaped as Roam's refusal, a write
-  that failed, or a socket that closes after it, is `unsure`. Roam's
-  refusal, a throttle, or no socket is `not_done`. Whether
-  Roam refuses a roam's default channel or a last admin is not known; a
-  refusal reads as `not_done`.
+  account is out, any error answer, a write that failed, or a socket that
+  closes after it, is `unsure`: Roam's refusal reads the same as the
+  relay's report of a backend that may have taken the leave and then timed
+  out. A throttle, or no socket before the call is written, is
+  `not_done`. Whether Roam refuses a roam's default channel or a last
+  admin is not known; such a refusal reads as `unsure`.
 
 ### LinkedIn
 

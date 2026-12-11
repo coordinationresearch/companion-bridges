@@ -8,7 +8,6 @@ package roamtest
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -25,12 +24,6 @@ import (
 // as "cresp_..."), or an error, which the fake answers as the server's
 // refusal with that text as its reason.
 type Handler func(req json.RawMessage) (any, error)
-
-// Raw is an error a Handler gives to answer with this response object
-// whole, as the relay's "response", in place of a success or a refusal.
-type Raw map[string]any
-
-func (Raw) Error() string { return "raw answer" }
 
 // StreamHandler answers a streaming call. send sends one update; the
 // stream stays open until the client cancels it or the socket closes.
@@ -415,11 +408,6 @@ func (s *Server) answer(ws *websocket.Conn, id, kind string, req json.RawMessage
 	var err error
 	if h != nil {
 		out, err = h(req)
-	}
-	var raw Raw
-	if errors.As(err, &raw) {
-		s.write(ws, map[string]any{"kind": "rpc", "payload": map[string]any{"requestId": id, "response": map[string]any(raw)}})
-		return
 	}
 	if err != nil {
 		s.write(ws, map[string]any{"kind": "rpc", "payload": map[string]any{"requestId": id, "response": map[string]any{

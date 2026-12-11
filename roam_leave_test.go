@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
-	"github.com/coordinationresearch/companion-bridges/internal/roam/roamtest"
 )
 
 // roLeaveRun is a signed-in Roam account whose channel holds a message,
@@ -89,33 +88,40 @@ func TestRoamLeavesAChannel(t *testing.T) {
 	}
 }
 
-// Roam's refusal is not_done, and the channel stays as it was.
-func TestRoamLeaveRefused(t *testing.T) {
-	r := roLeaveRun(t, func(string) (any, error) { return nil, errors.New("forbidden") })
+// A leave Roam's throttle holds back never goes out: not_done, and the
+// channel stays as it was.
+func TestRoamThrottledLeaveIsNotDone(t *testing.T) {
+	r := roLeaveRun(t, func(string) (any, error) { return map[string]any{"memberOfGroupIds": []string{}}, nil })
+	r.world.fake.Send(map[string]any{"kind": "throttle", "expiresIn": 60, "innerKind": "crpc_grp_LeaveGroup"})
+	time.Sleep(100 * time.Millisecond)
 	res := r.ok("chats.leave", map[string]any{"chat": roChatID(roChannel), "key": "l-1"})
 	if res["status"] != core.StatusNotDone {
 		t.Fatalf("the leave: %v", res)
 	}
+	if n := len(r.world.fake.Of("crpc_grp_LeaveGroup")); n != 0 {
+		t.Errorf("Roam got %d leaves", n)
+	}
 	row, listed := r.chats()[roChatID(roChannel)]
 	if !listed || row["can_leave"] != true || r.roLeaveState(roChannel) != "" {
-		t.Errorf("after the refusal: listed %v, row %v, mark %q", listed, row, r.roLeaveState(roChannel))
+		t.Errorf("after the throttle: listed %v, row %v, mark %q", listed, row, r.roLeaveState(roChannel))
 	}
 }
 
 // An answer that doesn't say the account is out of the group, one that
-// says it is still in, an error answer not shaped as Roam's refusal, and a
+// says it is still in, any error answer (Roam's refusal reads the same as
+// a relay's report of a backend that may have taken the leave), and a
 // socket that closes before the answer, are all unsure: the channel stays listed, marked leaving, and can be left again.
 func TestRoamLeaveWithNoClearAnswerIsUnsure(t *testing.T) {
 	still := map[string]any{"memberOfGroupIds": []string{roGroup}}
 	silent := map[string]any{"memberAddresses": []any{}}
 	split := map[string]any{"memberOfGroupIds": []string{}, "permissions": map[string]any{"isExistingMember": true}}
-	unshaped := roamtest.Raw{"status": "error"}
-	for name, answer := range map[string]any{"still in": still, "silent": silent, "at odds": split, "unshaped error": unshaped, "lost": nil} {
+	refusal := errors.New("forbidden")
+	for name, answer := range map[string]any{"still in": still, "silent": silent, "at odds": split, "error answer": refusal, "lost": nil} {
 		t.Run(name, func(t *testing.T) {
 			var r *roRun
 			r = roLeaveRun(t, func(string) (any, error) {
-				if raw, ok := answer.(roamtest.Raw); ok {
-					return nil, raw
+				if err, ok := answer.(error); ok {
+					return nil, err
 				}
 				if answer == nil {
 					go r.world.fake.CloseAll(1011)

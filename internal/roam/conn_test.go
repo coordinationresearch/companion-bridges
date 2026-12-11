@@ -115,38 +115,11 @@ func TestCallRefusal(t *testing.T) {
 	defer conn.Close()
 	err = roam.API{RPC: conn}.SendMessage(context.Background(), roam.Message{ChatID: "c", MessageID: "m", AddressID: "a"})
 	var re *roam.RPCError
-	if !errors.As(err, &re) || re.Reason != "chatDisabled" || re.Kind != "crpc_msg_SendMessage" || !re.Refused {
+	if !errors.As(err, &re) || re.Reason != "chatDisabled" || re.Kind != "crpc_msg_SendMessage" {
 		t.Fatalf("error %v", err)
 	}
 	if strings.Contains(err.Error(), "refused (chatDisabled)") == false || strings.Contains(err.Error(), re.Message) && re.Message != "" && re.Message != "refused" {
 		t.Errorf("error text %q", err.Error())
-	}
-}
-
-// An error answer Roam didn't shape as its refusal, with no status, another
-// status, or no error object, is an RPCError not known to be a refusal.
-func TestUnshapedErrorAnswerIsNoRefusal(t *testing.T) {
-	for name, resp := range map[string]roamtest.Raw{
-		"no status":   {"error": map[string]any{"message": "refused", "origin": "server"}},
-		"odd status":  {"status": "pending"},
-		"no error":    {"status": "error"},
-		"empty error": {"status": "error", "error": map[string]any{}},
-		"bare origin": {"status": "error", "error": map[string]any{"origin": "server"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			fake := roamtest.New(t)
-			fake.Handle("crpc_grp_LeaveGroup", func(json.RawMessage) (any, error) { return nil, resp })
-			conn, _, err := roam.Dial(context.Background(), options(fake, fixtureToken), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			_, err = roam.API{RPC: conn}.LeaveGroup(context.Background(), "g")
-			var re *roam.RPCError
-			if !errors.As(err, &re) || re.Refused {
-				t.Errorf("error %v", err)
-			}
-		})
 	}
 }
 

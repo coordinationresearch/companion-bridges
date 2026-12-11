@@ -35,12 +35,15 @@ func channelGroup(chat roam.Chat, found bool) (string, bool) {
 // other members as they are.
 //
 // An error that wraps ErrLeaveRefused says Roam surely did not take the
-// leave: the Chat is no plain channel, no socket is open, the call was held
-// back as throttled, or Roam answered with its own refusal. Any other error
-// leaves the outcome unsure: a write that failed (the socket gives no word
-// of how much of the frame went out), a socket that closed or a call that
-// timed out after the write, an error answer Roam didn't shape as a
-// refusal, or an answer that didn't say the account is out of the group.
+// leave: the Chat is no plain channel, no socket is open or the socket had
+// closed before the call was written, or the call was held back as
+// throttled. Any other error leaves the outcome unsure: a write that failed
+// (the socket gives no word of how much of the frame went out), a socket
+// that closed or a call that timed out after the write, any error answer,
+// and an answer that doesn't say the account is out of the group. An error
+// answer stays unsure because nothing in it tells Roam's refusal from the
+// relay's report of a backend that may have taken the leave and then timed
+// out: Roam's app shows each as "Error leaving channel".
 func (c *RoamClient) LeaveChannel(ctx context.Context, chatID string) error {
 	chat, err := c.chat(ctx, chatID)
 	if err != nil {
@@ -67,11 +70,8 @@ func (c *RoamClient) LeaveChannel(ctx context.Context, chatID string) error {
 }
 
 // leaveNotTaken holds for an error after which Roam surely has not taken
-// the call: Roam's own refusal, a throttle that held the call back, or no
-// socket to send it on.
+// the call: a throttle that held the call back, or no socket to send it on.
 func leaveNotTaken(err error) bool {
-	var refused *roam.RPCError
 	var throttled *roam.ThrottledError
-	return (errors.As(err, &refused) && refused.Refused) || errors.As(err, &throttled) ||
-		errors.Is(err, roam.ErrNotConnected)
+	return errors.As(err, &throttled) || errors.Is(err, roam.ErrNotConnected) || errors.Is(err, roam.ErrNotSent)
 }

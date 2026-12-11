@@ -17,8 +17,10 @@ func TestLeaveNotTaken(t *testing.T) {
 		err  error
 		sure bool
 	}{
-		{&roam.RPCError{Kind: "crpc_grp_LeaveGroup", Reason: "forbidden", Refused: true}, true},
+		{&roam.RPCError{Kind: "crpc_grp_LeaveGroup", Reason: "forbidden"}, false},
+		{&roam.RPCError{Kind: "crpc_grp_LeaveGroup", Origin: "server", Reason: "backend timeout"}, false},
 		{&roam.RPCError{Kind: "crpc_grp_LeaveGroup"}, false},
+		{fmt.Errorf("%w: %w", roam.ErrNotSent, roam.ErrClosed), true},
 		{&roam.ThrottledError{Kind: "crpc_grp_LeaveGroup", Until: time.Now().Add(time.Minute)}, true},
 		{roam.ErrNotConnected, true},
 		{fmt.Errorf("roam: crpc_grp_LeaveGroup did not go out: %w", context.Canceled), false},
@@ -73,6 +75,7 @@ func TestLeaveGroupAnswer(t *testing.T) {
 		{`{"memberOfGroupIds":[null]}`, false, false},
 		{`{"memberOfGroupIds":["other",""]}`, false, false},
 		{`{"memberOfGroupIds":[null],"permissions":{"isExistingMember":false}}`, true, true},
+		{`{"memberOfGroupIds":["g",null],"permissions":{"isExistingMember":false}}`, false, false},
 	} {
 		var r roam.LeaveGroupResponse
 		if err := json.Unmarshal([]byte(c.raw), &r); err != nil {

@@ -401,7 +401,6 @@ func (c *Conn) answer(payload json.RawMessage) {
 		if a.Response.Error != nil {
 			e.Message, e.Origin, e.Reason = a.Response.Error.Message, a.Response.Error.Origin, a.Response.Error.Metadata.Reason
 		}
-		e.Refused = a.Response.Status == "error" && (e.Message != "" || e.Reason != "")
 		p.ch <- result{err: e}
 		return
 	}
@@ -533,7 +532,7 @@ func (c *Conn) Call(ctx context.Context, req Request, resp any) error {
 	c.mu.Lock()
 	if c.err != nil {
 		c.mu.Unlock()
-		return c.err
+		return fmt.Errorf("%w: %w", ErrNotSent, c.err)
 	}
 	c.pending[id] = p
 	c.mu.Unlock()
