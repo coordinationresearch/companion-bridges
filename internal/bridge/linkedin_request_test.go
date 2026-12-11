@@ -571,3 +571,18 @@ func TestNewLinkedInRequestIsSendableWhenAnnounced(t *testing.T) {
 		t.Error("a deleted room's request flag stayed")
 	}
 }
+
+// When the seed couldn't read bridgev2's portals, a flag the stand-in sees
+// for the first time is told, since it may be the change a sync brought.
+func TestRequestFlagIsToldAfterAFailedSeed(t *testing.T) {
+	h, _ := liRequest(t, acceptWithMessage)
+	sess := h.session()
+	chat := "linkedin##" + xAccount + "##" + xDM
+	ev := watchRequests(h)
+	sess.mx.requests.Delete(xDMKey)
+	sess.mx.unseeded.Store(true)
+	h.resync(xDMKey, &bridgev2.ChatInfo{MessageRequest: ptr.Ptr(false)})
+	if rows := ev.of(chat); len(rows) != 1 || rows[0]["writable"] != true {
+		t.Fatalf("the first flag after a failed seed sent %v", rows)
+	}
+}

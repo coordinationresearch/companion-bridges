@@ -109,6 +109,9 @@ type matrix struct {
 	// requests holds each room's last known message request flag, by portal
 	// key, as a bool (requestFlag).
 	requests sync.Map
+	// unseeded is set when seedRequests couldn't read bridgev2's portals:
+	// a flag first seen then is told too, since it may be a change.
+	unseeded atomic.Bool
 }
 
 // seedRequests keeps the message request flag of every portal bridgev2
@@ -122,6 +125,7 @@ func (m *matrix) seedRequests(ctx context.Context) {
 	portals, err := m.br.DB.Portal.GetAllWithMXID(ctx)
 	if err != nil {
 		m.calls.hit("request seed failed")
+		m.unseeded.Store(true)
 		return
 	}
 	for _, p := range portals {
@@ -133,10 +137,12 @@ func (m *matrix) seedRequests(ctx context.Context) {
 // gives it, and tells Companion when it changed, as when the Owner accepts a
 // request on the Network's own site or a LinkedIn send accepted it: the
 // Chat's writable, readable and sendable then read anew. A room whose flag
-// was not known (no seed, no room made since) is recorded and not told.
+// was not known (no room made since) is recorded and not told, unless the
+// seed failed: then it is told, since a reread costs Companion one chats.get
+// and a missed change leaves a Chat shut.
 func (m *matrix) requestFlag(key networkid.PortalKey, request bool) {
 	old, known := m.requests.Swap(key, request)
-	if known && old.(bool) != request {
+	if (known && old.(bool) != request) || (!known && m.unseeded.Load()) {
 		m.sink.ChatChanged(string(key.ID), "request")
 	}
 }

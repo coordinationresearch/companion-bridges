@@ -395,7 +395,7 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 		raw.Close()
 		return nil, err
 	}
-	s.mx.seedRequests(ctx)
+	s.mx.seedRequests(startCtx)
 	if err := s.br.StartLogins(startCtx); err != nil {
 		raw.Close()
 		return nil, err
