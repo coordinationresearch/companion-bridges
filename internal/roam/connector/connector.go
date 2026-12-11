@@ -182,7 +182,7 @@ func (rc *RoamConnector) Download(ctx context.Context, mediaID networkid.MediaID
 	}
 	// After Roam signs the account out nothing reaches it, a file's fetch
 	// included: only what was fetched before is served.
-	if !c.IsLoggedIn() {
+	if c.signedOut() {
 		return nil, bridgev2.ErrNotLoggedIn
 	}
 	// Roam's sign-out clears the token under the client's lock.
