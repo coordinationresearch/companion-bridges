@@ -152,7 +152,7 @@ func TestXReadMarkReachesAMessageRequestAndAcceptsNothing(t *testing.T) {
 		t.Fatalf("mark read in a message request: %v", res)
 	}
 	if w := h.conn.written(); len(w) != 1 || w[0] != "read "+xGroup {
-		t.Errorf("the Network got %v, want one read", w)
+		t.Fatalf("the Network got %v, want one read", w)
 	}
 	if _, accepts := kc.seen(); len(accepts) != 0 {
 		t.Errorf("the read mark accepted %q", accepts)
@@ -167,7 +167,7 @@ func TestXReadMarkReachesAMessageRequestAndAcceptsNothing(t *testing.T) {
 		}
 	}
 	if w := h.conn.written(); len(w) != 1 {
-		t.Errorf("refused writes reached the Network: %v", w[1:])
+		t.Errorf("refused writes reached the Network: %v", w)
 	}
 }
 
