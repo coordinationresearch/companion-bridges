@@ -295,6 +295,18 @@ type KeptSession struct {
 	// StoredFile returns the path of a message's file when it was fetched
 	// before the account signed out, and "" otherwise. May be nil.
 	StoredFile func(m store.Message, dir string) string
+	// Pictures names a custom emoji by a stored reaction key with no
+	// sign-in, as Slack's keys hold the emoji, or gives "" for both. Its
+	// picture comes only from StoredFile. May be nil.
+	Pictures func(chat, key string) (name, uri string)
+}
+
+// ReactionPicture implements ReactionPictures through Pictures.
+func (k *KeptSession) ReactionPicture(_ context.Context, chat, key string) (name, uri string) {
+	if k.Pictures == nil {
+		return "", ""
+	}
+	return k.Pictures(chat, key)
 }
 
 func (k *KeptSession) Account() string              { return k.Name }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/mediaproxy"
 
+	"github.com/coordinationresearch/companion-bridges/internal/core"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
@@ -245,5 +247,45 @@ func TestSessionFileFollowsAnAllowedLink(t *testing.T) {
 	entries, _ := os.ReadDir(files)
 	if len(entries) != 1 {
 		t.Errorf("the files folder holds %d files, want the one picture", len(entries))
+	}
+}
+
+// A Slack account that signed out and kept its history still names its
+// custom emoji, from the keys alone, and serves a picture fetched before
+// the sign-out from the files folder. One never fetched is not fetched.
+func TestKeptSlackSessionNamesEmojiFromTheKey(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	opened, err := (&Network{Adapter: Slack{}}).OpenKept(ctx, dir, st, "acct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp, ok := opened.(core.ReactionPictures)
+	if !ok {
+		t.Fatal("a kept Session names no custom emoji")
+	}
+	key := slackKey((&slackid.DirectMediaEmoji{TeamID: "T0INVENTED", EmojiID: "invented-party", FileName: "0123abcd.gif"}).MediaID())
+	name, uri := rp.ReactionPicture(ctx, "C0INVENTED", key)
+	if name != "invented-party" || uri != key {
+		t.Fatalf("the kept emoji: %q %q", name, uri)
+	}
+	files := filepath.Join(dir, "files")
+	if err := store.EnsureDir(files); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := opened.File(ctx, store.Message{File: &store.File{URI: uri}}, files); !errors.Is(err, core.ErrSignedOut) {
+		t.Errorf("a picture never fetched: %v", err)
+	}
+	cached := fetchedPath(uri, files)
+	if err := os.WriteFile(cached, []byte("GIF89a-invented"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if path, err := opened.File(ctx, store.Message{File: &store.File{URI: uri}}, files); err != nil || path != cached {
+		t.Errorf("a picture fetched before: %q %v", path, err)
 	}
 }

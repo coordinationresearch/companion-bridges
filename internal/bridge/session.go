@@ -82,10 +82,19 @@ func (n *Network) Name() string { return n.Adapter.Name() }
 
 // OpenKept implements core.Network. A folder with kept history has no
 // bridge.db, so no bridge runs: the Session reads Handles by the Adapter's
-// rule and files from what was fetched before the sign-out.
+// rule, custom emoji by what their keys hold (Slack's), and files from
+// what was fetched before the sign-out.
 func (n *Network) OpenKept(ctx context.Context, dir string, st *store.Store, account string) (core.Session, error) {
 	files := &matrix{dir: dir}
+	var pictures func(chat, key string) (string, string)
+	if rp, ok := n.Adapter.(ReactionPicturer); ok {
+		// With no login, only an Adapter whose keys hold the emoji answers.
+		pictures = func(chat, key string) (string, string) {
+			return rp.ReactionPicture(context.Background(), nil, chat, key)
+		}
+	}
 	return &core.KeptSession{
+		Pictures: pictures,
 		Name:     account,
 		HandleOf: func(user string) core.Handle { return n.Adapter.Handle(networkid.UserID(user)) },
 		StoredFile: func(m store.Message, fetched string) string {
