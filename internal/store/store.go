@@ -585,14 +585,18 @@ const notLeft = `NOT EXISTS (SELECT 1 FROM left_chats l WHERE l.chat = chats.id 
 // ListChats returns Chats, newest first and by ID among Chats with the same
 // last_ts, which is 0 for every Chat with no message yet. after is the last
 // Chat of the page before, or nil to start at the newest. A Chat the account
-// left is not listed.
-func (s *Store) ListChats(after *ChatCursor, limit int) ([]Chat, error) {
+// left is listed only with withLeft; one marked leaving always is.
+func (s *Store) ListChats(after *ChatCursor, limit int, withLeft bool) ([]Chat, error) {
+	left := notLeft
+	if withLeft {
+		left = "1"
+	}
 	var rows *sql.Rows
 	var err error
 	if after == nil {
-		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats WHERE `+notLeft+` ORDER BY last_ts DESC, id LIMIT ?`, limit)
+		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats WHERE `+left+` ORDER BY last_ts DESC, id LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats WHERE (last_ts < ? OR (last_ts = ? AND id > ?)) AND `+notLeft+`
+		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats WHERE (last_ts < ? OR (last_ts = ? AND id > ?)) AND `+left+`
 			ORDER BY last_ts DESC, id LIMIT ?`, after.TS, after.TS, after.ID, limit)
 	}
 	if err != nil {

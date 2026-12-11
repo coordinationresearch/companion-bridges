@@ -270,14 +270,19 @@ a Chat it may not leave. A caller that sees no `leave` treats it as false.
 `contacts.check`, `chats.create`, `chats.leave`, `network.read` and `delete` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
-no difference but the `writes` and `leave` values, the `methods` list, and
-Chats that leave `chats.list` after a `chats.leave`.
+no difference but the `writes` and `leave` values, the `methods` and
+`features` lists, and Chats that leave `chats.list` after a `chats.leave`.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
 `send.status`, `react`, `unreact`, `edit`, `delete`, `markRead`, `contacts.check`, `network.read`, `chats.create`, `chats.leave`, `file.get`,
 `events.since`, `shutdown`. `hello` lists them in `methods`, so a caller can tell
 whether this build answers `contacts.check`, `network.read`, `chats.create`, `chats.leave` and `delete` before it asks.
+
+`hello` also lists `features`, what this build answers beyond its methods:
+`chats.list.left`, `chats.list`'s `left` parameter (see "Chats" below). A
+build with no `features`, or without the name, ignores the parameter and
+never lists a left Chat.
 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
@@ -653,7 +658,13 @@ These fields are all optional additions to protocol 2.
   Chat, that is not a message request. Absent when false, and on every
   other Network's one-to-one Chats.
 - `left: true`, on `chats.get`, marks a Chat the account left through
-  `chats.leave`. `chats.list` leaves such a Chat out.
+  `chats.leave`. `chats.list` leaves such a Chat out, unless the request
+  says `left: true`: then it lists the Chats the account left too, in their
+  place by last message time, each with `left: true` and no `can_leave`.
+  Every other row, and the default answer, are as without it. A Chat whose
+  leave was `unsure` is not left and lists as any other. A cursor from a
+  list with `left: true` answers `bad_request` in one without it, and the
+  other way round, since the two lists page over different Chats.
 - `unread_mentions`, on Slack and Roam only and on every Chat there, counts the Chat's
   unread messages that mention the account (`mentions_me` below), 0 when
   none does.
@@ -1097,7 +1108,8 @@ which it deletes for the account alone.
   waits for the first, then answers what it did.
 - `done` says the Network took the leave. The Chat is marked left,
   `chat.changed` with the reason `gone` goes out once, the account leaves
-  its `members`, and `chats.list` leaves it out. Its history stays: its row,
+  its `members`, and `chats.list` leaves it out unless asked with
+  `left: true`. Its history stays: its row,
   messages, members, reactions and fetched files are kept, and `chats.get`,
   `messages.page`, `messages.get` and `file.get` still answer for it, with
   `left: true`; `messages.page` with `older` answers from the store alone.

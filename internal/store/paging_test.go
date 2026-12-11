@@ -41,7 +41,7 @@ func TestChatPagingListsEveryChatOnce(t *testing.T) {
 		if round > 10 {
 			t.Fatal("paging never ended: the cursor does not move")
 		}
-		page, err := s.ListChats(after, 100)
+		page, err := s.ListChats(after, 100, false)
 		if err != nil {
 			t.Fatal(err)
 		}

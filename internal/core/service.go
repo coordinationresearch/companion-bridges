@@ -1308,6 +1308,11 @@ func decode(params json.RawMessage, into any) error {
 
 // Methods is every method Handle answers, in hello, so Companion can tell what
 // this build can do before it asks.
+// Features names what this build answers beyond its methods, such as a
+// parameter added to one, so a caller can tell an older program.
+// "chats.list.left" is chats.list's left parameter.
+var Features = []string{"chats.list.left"}
+
 var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "chats.leave", "file.get", "events.since", "shutdown"}
 
 // Handle answers one request.
@@ -1389,7 +1394,7 @@ func (s *Service) hello() (any, error) {
 	return map[string]any{
 		"program": "companion-bridges", "protocol": protocol.Version,
 		"version": s.build.Version, "commit": s.build.Commit, "source": s.build.Source,
-		"networks": nets, "methods": Methods, "seq": latest, "instance": s.journal.Instance(),
+		"networks": nets, "methods": Methods, "features": Features, "seq": latest, "instance": s.journal.Instance(),
 		// A changed value means writes.db was made new and every key from
 		// before it is unknown, not never started.
 		"writes_instance": s.writes.Instance(),
@@ -2069,11 +2074,21 @@ func decodeCursor(cursor string, into any) (bool, error) {
 	return true, nil
 }
 
+// listCursor is chats.list's cursor. Left marks one from a list that holds
+// left Chats, so a cursor is never taken by a list of the other kind; a
+// cursor from the default list encodes as it always has.
+type listCursor struct {
+	store.ChatCursor
+	Left bool `json:"l,omitempty"`
+}
+
 func (s *Service) chatsList(params json.RawMessage) (any, error) {
 	var p struct {
 		Account string
 		Cursor  string
 		Limit   int
+		// Left also lists the Chats the account left, each with left: true.
+		Left bool
 		// Before was the cursor in protocol 1. It paged wrongly, so a caller
 		// that still sends it is told, not answered with page one again.
 		Before json.RawMessage
@@ -2089,15 +2104,20 @@ func (s *Service) chatsList(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	var after *store.ChatCursor
-	var c store.ChatCursor
+	var c listCursor
 	if has, err := decodeCursor(p.Cursor, &c); err != nil {
 		return nil, err
 	} else if has {
-		after = &c
+		if c.Left != p.Left {
+			// A cursor from a list of the other kind would skip or repeat
+			// the left Chats between the two.
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+		after = &c.ChatCursor
 	}
 	limit := clamp(p.Limit, 100, 1000)
 	// One more than asked, so "more" is true only when a next page has a Chat.
-	chats, err := sl.st.ListChats(after, limit+1)
+	chats, err := sl.st.ListChats(after, limit+1, p.Left)
 	if err != nil {
 		return nil, err
 	}
@@ -2116,7 +2136,7 @@ func (s *Service) chatsList(params json.RawMessage) (any, error) {
 	res := map[string]any{"chats": out, "more": more}
 	if more {
 		last := chats[len(chats)-1]
-		res["next"] = encodeCursor(store.ChatCursor{TS: last.LastTS, ID: last.ID})
+		res["next"] = encodeCursor(listCursor{ChatCursor: store.ChatCursor{TS: last.LastTS, ID: last.ID}, Left: p.Left})
 	}
 	return res, nil
 }
