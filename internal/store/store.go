@@ -154,6 +154,9 @@ type Chat struct {
 	// Channel is true for a channel, public or private, on a Network that
 	// has channels besides groups (Slack). Elsewhere it is false and absent.
 	Channel bool `json:"channel,omitempty"`
+	// Left is true for a Chat the account left, read with the row by
+	// ListChats with withLeft. Every other read leaves it false.
+	Left bool `json:"-"`
 }
 
 // File describes a message's attachment. URI is the program's own pointer
@@ -587,19 +590,18 @@ const notLeft = `NOT EXISTS (SELECT 1 FROM left_chats l WHERE l.chat = chats.id 
 // Chat of the page before, or nil to start at the newest. A Chat the account
 // left is listed only with withLeft; one marked leaving always is.
 func (s *Store) ListChats(after *ChatCursor, limit int, withLeft bool) ([]Chat, error) {
-	left := notLeft
+	// Each row reads its own mark, so a mark that can't be read fails the
+	// list rather than giving a left Chat as one the account is in.
+	cols, where := chatRead+`, NOT `+notLeft, notLeft
 	if withLeft {
-		// Still read the marks, so a list with left Chats fails as the
-		// default one does when they can't be read, rather than giving a
-		// left Chat as one the account is in.
-		left = "(" + notLeft + " OR 1)"
+		where = "1"
 	}
 	var rows *sql.Rows
 	var err error
 	if after == nil {
-		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats WHERE `+left+` ORDER BY last_ts DESC, id LIMIT ?`, limit)
+		rows, err = s.db.Query(`SELECT `+cols+` FROM chats WHERE `+where+` ORDER BY last_ts DESC, id LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT `+chatRead+` FROM chats WHERE (last_ts < ? OR (last_ts = ? AND id > ?)) AND `+left+`
+		rows, err = s.db.Query(`SELECT `+cols+` FROM chats WHERE (last_ts < ? OR (last_ts = ? AND id > ?)) AND `+where+`
 			ORDER BY last_ts DESC, id LIMIT ?`, after.TS, after.TS, after.ID, limit)
 	}
 	if err != nil {
@@ -608,11 +610,11 @@ func (s *Store) ListChats(after *ChatCursor, limit int, withLeft bool) ([]Chat, 
 	defer rows.Close()
 	var out []Chat
 	for rows.Next() {
-		c, err := scanChat(rows)
-		if err != nil {
+		var c Chat
+		if err := rows.Scan(&c.ID, &c.Receiver, &c.Name, &c.Kind, &c.Unread, &c.LastTS, &c.MutedUntil, &c.Tag, &c.Avatar, &c.ReadID, &c.ReadTS, &c.Channel, &c.Left); err != nil {
 			return nil, err
 		}
-		out = append(out, *c)
+		out = append(out, c)
 	}
 	return out, rows.Err()
 }

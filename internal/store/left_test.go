@@ -266,6 +266,9 @@ func TestListChatsWithLeft(t *testing.T) {
 	found := false
 	for _, c := range all {
 		found = found || c.ID == leftGroup
+		if c.Left != (c.ID == leftGroup) {
+			t.Errorf("%s read as left %v", c.ID, c.Left)
+		}
 	}
 	if !found || len(all) != len(listedIDs(t, s))+1 {
 		t.Fatalf("with left: %d Chats, the left one %v", len(all), found)

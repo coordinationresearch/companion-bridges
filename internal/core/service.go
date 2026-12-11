@@ -2131,6 +2131,11 @@ func (s *Service) chatsList(params json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		// The list read each row's mark itself, so a left Chat is marked
+		// even when chatOut's own read of it fails.
+		if c.Left {
+			co.Left, co.CanLeave = true, false
+		}
 		out = append(out, co)
 	}
 	res := map[string]any{"chats": out, "more": more}
