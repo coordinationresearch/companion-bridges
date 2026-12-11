@@ -1818,6 +1818,11 @@ func (s *Session) File(ctx context.Context, m store.Message, dir string) (string
 		return "", err
 	}
 	resp, err := dm.Download(ctx, mediaID, nil)
+	if errors.Is(err, bridgev2.ErrNotLoggedIn) {
+		// The Network signed the account out: file.get answers
+		// not_signed_in.
+		return "", core.ErrSignedOut
+	}
 	if err != nil {
 		return "", err
 	}

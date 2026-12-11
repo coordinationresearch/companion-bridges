@@ -1976,6 +1976,8 @@ func TestRoamCustomEmojiReactions(t *testing.T) {
 	const (
 		page = "00000000-0000-4000-8000-0000000e0003"
 		huge = "00000000-0000-4000-8000-0000000e0004"
+		// later's picture is first asked for after Roam signs out.
+		later = "00000000-0000-4000-8000-0000000e0005"
 	)
 	r := newRoRun(t)
 	fake := r.world.fake
@@ -1983,6 +1985,7 @@ func TestRoamCustomEmojiReactions(t *testing.T) {
 	fake.Asset(seen, webp)
 	fake.Asset(page, []byte("<!doctype html><title>invented</title>"))
 	fake.Asset(huge, append(append([]byte{}, webp...), make([]byte, 4<<20)...))
+	fake.Asset(later, webp)
 	var mu sync.Mutex
 	listFails := false
 	fake.Handle("crpc_customEmoji_ListCustomEmoji", func(json.RawMessage) (any, error) {
@@ -2030,6 +2033,8 @@ func TestRoamCustomEmojiReactions(t *testing.T) {
 				"reactors": []any{map[string]any{"addressId": roFriend}}},
 			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":huge::" + huge + ":", "emojiText": ":huge:"},
 				"reactors": []any{map[string]any{"addressId": roFriend}}},
+			map[string]any{"reactionData": map[string]any{"type": "emoji", "code": ":later::" + later + ":", "emojiText": ":later:"},
+				"reactors": []any{map[string]any{"addressId": roFriend}}},
 		}}},
 	}})
 	byKey := func() map[string]map[string]any {
@@ -2043,7 +2048,7 @@ func TestRoamCustomEmojiReactions(t *testing.T) {
 	}
 	r.waitFor("the reactions with pictures", func() bool {
 		got := byKey()
-		return len(got) == 4 && got[":invented:"]["image"] != nil && got[":seen:"]["image"] != nil && got[":page:"]["image"] != nil && got[":huge:"]["image"] != nil
+		return len(got) == 5 && got[":later:"]["image"] != nil && got[":invented:"]["image"] != nil && got[":seen:"]["image"] != nil && got[":page:"]["image"] != nil && got[":huge:"]["image"] != nil
 	})
 	got := byKey()
 	if got[":invented:"]["name"] != "invented" || got[":seen:"]["name"] != "seen" {
@@ -2071,6 +2076,8 @@ func TestRoamCustomEmojiReactions(t *testing.T) {
 	}
 	delete(got, ":page:")
 	delete(got, ":huge:")
+	laterImage := got[":later:"]["image"]
+	delete(got, ":later:")
 	for key, rx := range got {
 		f := r.ok("file.get", map[string]any{"chat": roChatID(roDM), "emoji": key, "image": rx["image"]})
 		if f["mime"] != "image/webp" || f["size"] != float64(len(webp)) {
@@ -2098,4 +2105,25 @@ func TestRoamCustomEmojiReactions(t *testing.T) {
 		rx := byKey()[":invented:"]
 		return rx != nil && rx["image"] == got[":invented:"]["image"]
 	})
+
+	// Once Roam signs the account out, a picture fetched before is still
+	// served, and one never fetched answers not_signed_in with nothing
+	// asked of Roam.
+	fake.Push(map[string]any{"kind": "srv_auth_LogoutAllEmails"})
+	r.waitFor("the account's state", func() bool {
+		for _, a := range r.ok("accounts", map[string]any{})["accounts"].([]any) {
+			if a.(map[string]any)["state"] == core.StateSignedOutByNetwork {
+				return true
+			}
+		}
+		return false
+	})
+	asked := len(fake.Paths())
+	r.ok("file.get", map[string]any{"chat": roChatID(roDM), "emoji": ":invented:", "image": got[":invented:"]["image"]})
+	if _, code := r.call("file.get", map[string]any{"chat": roChatID(roDM), "emoji": ":later:", "image": laterImage}); code != protocol.CodeNotSignedIn {
+		t.Errorf("file.get of a picture never fetched, signed out: %q", code)
+	}
+	if n := len(fake.Paths()); n != asked {
+		t.Errorf("%d file requests reached Roam after it signed the account out", n-asked)
+	}
 }
