@@ -289,7 +289,7 @@ func (s *fakeSess) MemberAvatar(ctx context.Context, user string) string {
 }
 
 // ReactionPicture gives the fake Network's custom emoji for a key.
-func (s *fakeSess) ReactionPicture(ctx context.Context, key string) (string, string) {
+func (s *fakeSess) ReactionPicture(ctx context.Context, chat, key string) (string, string) {
 	s.net.mu.Lock()
 	defer s.net.mu.Unlock()
 	e := s.net.emoji[key]

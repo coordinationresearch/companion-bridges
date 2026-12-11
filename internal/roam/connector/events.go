@@ -297,14 +297,14 @@ func (c *RoamClient) reactionData(mr roam.MessageReactions) *bridgev2.ReactionSy
 func (c *RoamClient) backfillReactions(mr roam.MessageReactions) []*bridgev2.BackfillReaction {
 	var out []*bridgev2.BackfillReaction
 	var learned map[string]string
-	defer func() { c.learnEmoji(context.Background(), learned, false) }()
+	defer func() { c.learnEmoji(context.Background(), mr.ChatID, learned) }()
 	for _, r := range mr.Reactions {
 		emoji := r.ReactionData.EmojiText
 		if emoji == "" {
 			continue
 		}
 		// A custom emoji stays keyed by its emojiText; its code names its
-		// picture.
+		// picture in this Chat.
 		if id := reactionFileID(r.ReactionData.Code, emoji); id != "" {
 			if learned == nil {
 				learned = map[string]string{}

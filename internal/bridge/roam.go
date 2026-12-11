@@ -127,7 +127,7 @@ func (Roam) Watch(*bridgev2.UserLogin, func(int)) {}
 
 // ReactionPicture implements ReactionPicturer: a Roam custom emoji is kept
 // under its code, ":invented:", and the connector knows which asset holds
-// its picture once Roam's list or a reaction has named it.
-func (Roam) ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, key string) (name, uri string) {
-	return roam.ReactionPicture(ctx, login, key)
+// its picture in a Chat once a reaction there or Roam's list has named it.
+func (Roam) ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, chat, key string) (name, uri string) {
+	return roam.ReactionPicture(ctx, login, chat, key)
 }

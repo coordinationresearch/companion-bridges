@@ -287,7 +287,7 @@ const slackEmojiHost = "emoji.slack-edge.com"
 // whose media ID holds the emoji's name and where its picture is, so the
 // key alone answers, signed in or not. Any other key, a file's URI among
 // them, is no custom emoji.
-func (Slack) ReactionPicture(_ context.Context, _ *bridgev2.UserLogin, key string) (name, uri string) {
+func (Slack) ReactionPicture(_ context.Context, _ *bridgev2.UserLogin, _, key string) (name, uri string) {
 	rest, ok := strings.CutPrefix(key, "mxc://"+serverName+"/")
 	if !ok || rest == "" {
 		return "", ""

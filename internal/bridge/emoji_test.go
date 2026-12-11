@@ -43,7 +43,7 @@ func TestSlackReactionPictureReadsTheKey(t *testing.T) {
 		{"mxc://" + serverName + "/not-hex", "", ""},
 		{"mxc://" + serverName + "/", "", ""},
 	} {
-		name, uri := (Slack{}).ReactionPicture(context.Background(), nil, c.key)
+		name, uri := (Slack{}).ReactionPicture(context.Background(), nil, "C0INVENTED", c.key)
 		if name != c.name || uri != c.uri {
 			t.Errorf("%q: %q %q, want %q %q", c.key, name, uri, c.name, c.uri)
 		}

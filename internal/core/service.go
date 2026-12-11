@@ -1040,9 +1040,9 @@ func emojiImageName(uri string) string {
 
 // reactionPicture is a reaction key's custom emoji as the Session knows it,
 // or "" for both.
-func (sl *slot) reactionPicture(ctx context.Context, key string) (name, uri string) {
+func (sl *slot) reactionPicture(ctx context.Context, chat, key string) (name, uri string) {
 	if rp, ok := sl.sess.(ReactionPictures); ok && key != "" {
-		return rp.ReactionPicture(ctx, key)
+		return rp.ReactionPicture(ctx, chat, key)
 	}
 	return "", ""
 }
@@ -1169,7 +1169,7 @@ func (sl *slot) messageOut(m store.Message) messageOut {
 	}
 	for _, r := range m.Reactions {
 		ro := reactionOut{Reaction: r, SenderName: sl.st.ContactName(r.Sender), Handle: sl.handle(r.Sender)}
-		if name, uri := sl.reactionPicture(context.Background(), r.Emoji); uri != "" {
+		if name, uri := sl.reactionPicture(context.Background(), m.Chat, r.Emoji); uri != "" {
 			ro.Name, ro.Image = name, emojiImageName(uri)
 		}
 		out.Reactions = append(out.Reactions, ro)
@@ -2907,7 +2907,7 @@ func (s *Service) emojiGet(ctx context.Context, sl *slot, chat, key, name string
 	if !in {
 		return nil, protocol.Err(protocol.CodeNoFile)
 	}
-	_, uri := sl.reactionPicture(ctx, key)
+	_, uri := sl.reactionPicture(ctx, chat, key)
 	if uri == "" || emojiImageName(uri) != name {
 		return nil, protocol.Err(protocol.CodeNoFile)
 	}

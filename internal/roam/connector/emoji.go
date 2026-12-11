@@ -2,9 +2,12 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"maunium.net/go/mautrix/bridgev2"
@@ -17,11 +20,12 @@ import (
 // Custom emoji. A reaction with one carries its code twice: emojiText is
 // ":invented:", the key the program stores and Roam takes back by, and
 // code is ":invented::<fileId>:", which names the asset holding its
-// picture. The client keeps each code's fileId on the login, from Roam's
-// list of the account's custom emoji (ListCustomEmoji) and from every
-// reaction's code, so a picture is known after a restart too.
+// picture. The client keeps each code's fileId on the login (emojiBook),
+// from Roam's list of the account's custom emoji (ListCustomEmoji) and
+// from every reaction's code, so a picture is known after a restart too.
 
-// maxCustomEmoji is the most codes a login keeps.
+// maxCustomEmoji is the most codes a login keeps from Roam's list, and
+// the most it keeps from reactions.
 const maxCustomEmoji = 5000
 
 // maxEmojiBytes is the most a custom emoji's picture may hold.
@@ -106,46 +110,155 @@ func validFileID(id string) bool {
 	return true
 }
 
-// learnEmoji keeps each key's fileId. From Roam's list (fresh) a key takes
-// the list's fileId; from a reaction's code only a key not yet known is
-// kept, so an old reaction never puts back a picture the list replaced.
-// The login is saved when anything changed.
-func (c *RoamClient) learnEmoji(ctx context.Context, pairs map[string]string, fresh bool) {
-	if len(pairs) == 0 {
+// emojiBook is each custom emoji's asset as the login keeps it. listed is
+// Roam's last list, by key; chats is what each Chat's reactions named, by
+// Chat and then key. A reaction's own code wins in its Chat, since one key
+// may name a different picture in each workspace; the list answers for a
+// Chat no reaction has named it in.
+//
+// Save serializes the login's metadata from any goroutine, so every read
+// and write, MarshalJSON's among them, holds mu.
+type emojiBook struct {
+	mu     sync.Mutex
+	listed map[string]string
+	chats  map[string]map[string]string
+}
+
+type emojiBookJSON struct {
+	Listed map[string]string            `json:"listed,omitempty"`
+	Chats  map[string]map[string]string `json:"chats,omitempty"`
+}
+
+func (b *emojiBook) MarshalJSON() ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return json.Marshal(emojiBookJSON{Listed: b.listed, Chats: b.chats})
+}
+
+func (b *emojiBook) UnmarshalJSON(data []byte) error {
+	var v emojiBookJSON
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.listed, b.chats = v.Listed, v.Chats
+	return nil
+}
+
+// setList replaces the listed codes with Roam's list, in its order, up to
+// maxCustomEmoji. With one code in two workspaces, the list's first is
+// kept. It reports whether anything changed.
+func (b *emojiBook) setList(list []roam.CustomEmoji) bool {
+	next := map[string]string{}
+	for _, e := range list {
+		if len(next) >= maxCustomEmoji {
+			break
+		}
+		key := emojiKey(e.Code)
+		if key == "" || !validFileID(e.FileID) {
+			continue
+		}
+		if _, ok := next[key]; !ok {
+			next[key] = e.FileID
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if maps.Equal(next, b.listed) {
+		return false
+	}
+	b.listed = next
+	return true
+}
+
+// learn keeps the codes one Chat's reactions named. The newest wins: a
+// code already kept for the Chat is replaced, and past maxCustomEmoji
+// across every Chat, an older code from another Chat makes room. It
+// reports whether anything changed.
+func (b *emojiBook) learn(chat string, pairs map[string]string) bool {
+	if chat == "" || len(pairs) == 0 {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	changed := false
+	for key, id := range pairs {
+		have, known := b.chats[chat][key]
+		if have == id {
+			continue
+		}
+		if !known {
+			b.makeRoom(chat)
+		}
+		if b.chats == nil {
+			b.chats = map[string]map[string]string{}
+		}
+		in := maps.Clone(b.chats[chat])
+		if in == nil {
+			in = map[string]string{}
+		}
+		in[key] = id
+		b.chats[chat] = in
+		changed = true
+	}
+	return changed
+}
+
+// makeRoom drops one code from another Chat when the Chats hold
+// maxCustomEmoji, or from this Chat when no other has any. It runs under mu.
+func (b *emojiBook) makeRoom(chat string) {
+	n := 0
+	for _, in := range b.chats {
+		n += len(in)
+	}
+	if n < maxCustomEmoji {
 		return
 	}
-	c.mu.Lock()
-	old := c.meta.CustomEmoji
-	var next map[string]string
-	for key, id := range pairs {
-		have, known := old[key]
-		if have == id || (known && !fresh) {
-			continue
+	victim := ""
+	for c, in := range b.chats {
+		if c != chat && len(in) > 0 {
+			victim = c
+			break
 		}
-		if next == nil {
-			// The saved map is replaced, never changed in place: a Save
-			// elsewhere may be reading it.
-			next = make(map[string]string, len(old)+len(pairs))
-			for k, v := range old {
-				next[k] = v
-			}
-		}
-		if _, ok := next[key]; !ok && len(next) >= maxCustomEmoji {
-			continue
-		}
-		next[key] = id
 	}
-	if next != nil {
-		c.meta.CustomEmoji = next
+	if victim == "" {
+		victim = chat
 	}
-	c.mu.Unlock()
-	if next != nil {
+	in := maps.Clone(b.chats[victim])
+	for k := range in {
+		delete(in, k)
+		break
+	}
+	if len(in) == 0 {
+		delete(b.chats, victim)
+	} else {
+		b.chats[victim] = in
+	}
+}
+
+// file is the asset of a key's picture in a Chat: the Chat's own reaction
+// first, Roam's list after.
+func (b *emojiBook) file(chat, key string) (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if id, ok := b.chats[chat][key]; ok {
+		return id, true
+	}
+	id, ok := b.listed[key]
+	return id, ok
+}
+
+// learnEmoji keeps the codes one Chat's reactions named, and saves the
+// login when anything changed.
+func (c *RoamClient) learnEmoji(ctx context.Context, chat string, pairs map[string]string) {
+	if c.meta.CustomEmoji.learn(chat, pairs) {
 		c.login.Save(ctx)
 	}
 }
 
-// loadEmoji reads Roam's list of the account's custom emoji. With one code
-// in two workspaces, the first the list names is kept.
+// loadEmoji reads Roam's list of the account's custom emoji, which
+// replaces the one kept.
 func (c *RoamClient) loadEmoji(ctx context.Context) {
 	c.mu.Lock()
 	c.emojiAsked = time.Now()
@@ -155,42 +268,36 @@ func (c *RoamClient) loadEmoji(ctx context.Context) {
 		c.login.Log.Debug().Msg("Roam's list of custom emoji did not load")
 		return
 	}
-	pairs := map[string]string{}
-	for _, e := range list {
-		key := emojiKey(e.Code)
-		if key == "" || !validFileID(e.FileID) {
-			continue
-		}
-		if _, ok := pairs[key]; !ok {
-			pairs[key] = e.FileID
-		}
+	if c.meta.CustomEmoji.setList(list) {
+		c.login.Save(ctx)
 	}
-	c.learnEmoji(ctx, pairs, true)
 }
 
-// emojiFile is the asset of a custom emoji's picture, by its key. A key
-// the client doesn't know asks for Roam's list again, at most once in
-// emojiRetry, in the background: this read answers without it.
-func (c *RoamClient) emojiFile(key string) (string, bool) {
+// emojiFile is the asset of a custom emoji's picture in a Chat, by its
+// key. A key the client doesn't know asks for Roam's list again, at most
+// once in emojiRetry, in the background and only while signed in: this
+// read answers without it.
+func (c *RoamClient) emojiFile(chat, key string) (string, bool) {
+	id, ok := c.meta.CustomEmoji.file(chat, key)
+	if ok {
+		return id, true
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	id, ok := c.meta.CustomEmoji[key]
-	if !ok && c.connCtx != nil && c.connCtx.Err() == nil && time.Since(c.emojiAsked) > emojiRetry {
+	if c.meta.Token != "" && c.connCtx != nil && c.connCtx.Err() == nil && time.Since(c.emojiAsked) > emojiRetry {
 		c.emojiAsked = time.Now()
 		go c.loadEmoji(c.connCtx)
 	}
-	return id, ok
+	return "", false
 }
 
-// emojiCode is the code Roam's app sends with a custom emoji's key, or ""
-// when its picture is not known.
-func (c *RoamClient) emojiCode(key string) string {
+// emojiCode is the code Roam's app sends with a custom emoji's key in a
+// Chat, or "" when its picture is not known.
+func (c *RoamClient) emojiCode(chat, key string) string {
 	if emojiName(key) == "" {
 		return ""
 	}
-	c.mu.Lock()
-	id := c.meta.CustomEmoji[key]
-	c.mu.Unlock()
+	id, _ := c.meta.CustomEmoji.file(chat, key)
 	if id == "" {
 		return ""
 	}
@@ -198,8 +305,9 @@ func (c *RoamClient) emojiCode(key string) string {
 }
 
 // ReactionPicture is a custom emoji's name and the content URI of its
-// picture, by the reaction key the program stores, or "" for both.
-func ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, key string) (name, uri string) {
+// picture, by the Chat and the reaction key the program stores, or "" for
+// both.
+func ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, chat, key string) (name, uri string) {
 	name = emojiName(key)
 	if login == nil || name == "" {
 		return "", ""
@@ -208,7 +316,7 @@ func ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, key string)
 	if !ok {
 		return "", ""
 	}
-	id, ok := c.emojiFile(key)
+	id, ok := c.emojiFile(chat, key)
 	if !ok {
 		return "", ""
 	}

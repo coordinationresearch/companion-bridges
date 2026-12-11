@@ -500,18 +500,19 @@ func (s *Session) MemberAvatar(ctx context.Context, user string) string {
 }
 
 // ReactionPicturer is an Adapter that knows the custom emoji behind a stored
-// reaction key (Slack, Roam).
+// reaction key in a Chat (Slack, Roam). login may be nil, for an account
+// that signed out and kept its history.
 type ReactionPicturer interface {
-	ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, key string) (name, uri string)
+	ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, chat, key string) (name, uri string)
 }
 
 // ReactionPicture implements core.ReactionPictures through the Adapter.
-func (s *Session) ReactionPicture(ctx context.Context, key string) (name, uri string) {
+func (s *Session) ReactionPicture(ctx context.Context, chat, key string) (name, uri string) {
 	rp, ok := s.ad.(ReactionPicturer)
 	if !ok {
 		return "", ""
 	}
-	return rp.ReactionPicture(ctx, s.login(), key)
+	return rp.ReactionPicture(ctx, s.login(), chat, key)
 }
 
 // Profile implements core.Profiler: the account's own profile as the

@@ -225,7 +225,7 @@ func (c *RoamClient) HandleMatrixReactionRemove(ctx context.Context, msg *bridge
 	}
 	// A custom emoji goes with its code too, as Roam's app sends it.
 	return c.api().RemoveReaction(ctx, roam.ReactionRequest{
-		ChatID: string(msg.Portal.ID), ThreadTimestamp: thread, MessageTimestamp: ts, EmojiText: emoji, Code: c.emojiCode(emoji),
+		ChatID: string(msg.Portal.ID), ThreadTimestamp: thread, MessageTimestamp: ts, EmojiText: emoji, Code: c.emojiCode(string(msg.Portal.ID), emoji),
 	})
 }
 

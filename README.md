@@ -1278,8 +1278,11 @@ connector also reads Roam's list of the account's custom emoji
 (`crpc_customEmoji_ListCustomEmoji`) on each connect, and again at most
 every 10 minutes when a reaction names a code it doesn't know. Each code's
 asset is kept on the login in `bridge.db`, so pictures draw after a restart
-before the list answers. With one code in two workspaces, the list's first
-wins. The picture downloads as other assets do, from the signed link Roam
+before the list answers. One code may name a different picture in each
+workspace, so a Chat's own reactions decide its picture there, and the
+list, where its first wins, answers only for a Chat whose reactions never
+named the code. A fresh list replaces the kept one, and the login keeps at
+most 5000 codes from the list and 5000 from reactions, the newest first. The picture downloads as other assets do, from the signed link Roam
 gives or from `/assets/<fileId>/content/emoji.webp` with the token. Taking
 back the account's own custom reaction sends its `code` with its
 `emojiText`, as Roam's app does.
