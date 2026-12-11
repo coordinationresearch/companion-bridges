@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -49,7 +50,16 @@ func TestReactTakesAKnownCustomEmojiKey(t *testing.T) {
 		t.Fatalf("a refused reaction reached the Network: %v", h.fake.calls)
 	}
 
+	// A lookup that fails answers its error, not bad_request, and keeps the key.
 	h.fake.custom = true
+	h.fake.emojiErr = errors.New("invented: the database is busy")
+	if _, code := h.call("react", map[string]any{"chat": ownChatID, "key": "Cerr", "message": "m2", "emoji": fixtureEmojiKey}); code != protocol.CodeInternal {
+		t.Errorf("react when the lookup failed answered %q", code)
+	}
+	if res := h.ok("send.status", map[string]any{"account": accountKey, "key": "Cerr"}); res["status"] != StatusNeverStarted {
+		t.Errorf("the failed lookup used its key: %v", res)
+	}
+	h.fake.emojiErr = nil
 	if res := h.ok("react", map[string]any{"chat": ownChatID, "key": "Cok", "message": "m2", "emoji": fixtureEmojiKey}); res["status"] != StatusDone {
 		t.Fatalf("react with a known custom emoji: %v", res)
 	}

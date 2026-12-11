@@ -529,8 +529,9 @@ type CustomEmoji interface {
 	// KnowsCustomEmoji reports whether the Network's connector knows key as
 	// one of this account's custom emoji, so a reaction with it goes out as
 	// that emoji. react answers a key it doesn't know with bad_request
-	// before the key is used.
-	KnowsCustomEmoji(ctx context.Context, key string) bool
+	// before the key is used, and a lookup that failed with its error
+	// (internal), since the key may be good.
+	KnowsCustomEmoji(ctx context.Context, key string) (bool, error)
 	// OwnsCustomEmoji reports whether key names an emoji of this account's
 	// own workspace, whether or not the connector still knows it. unreact
 	// answers any other key with bad_request before the key is used, since

@@ -70,6 +70,8 @@ type fakeNet struct {
 	// custom makes the Network take custom emoji in reactions, as Slack
 	// does; it knows the keys in emoji.
 	custom bool
+	// emojiErr, when set, is the error the custom emoji lookup fails with.
+	emojiErr error
 	// onEdit, when set, runs as the Network takes an edit, before it answers.
 	onEdit func()
 }
@@ -257,11 +259,14 @@ func (s *fakeSess) TakesCustomEmoji() bool {
 func (s *fakeSess) OwnsCustomEmoji(key string) bool {
 	return !strings.Contains(key, "elsewhere")
 }
-func (s *fakeSess) KnowsCustomEmoji(_ context.Context, key string) bool {
+func (s *fakeSess) KnowsCustomEmoji(_ context.Context, key string) (bool, error) {
 	s.net.mu.Lock()
 	defer s.net.mu.Unlock()
+	if s.net.emojiErr != nil {
+		return false, s.net.emojiErr
+	}
 	_, ok := s.net.emoji[key]
-	return s.net.custom && ok
+	return s.net.custom && ok, nil
 }
 
 // KeepsSeveralReactions implements SeveralReactions as the fake Network is set.

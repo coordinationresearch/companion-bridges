@@ -50,8 +50,8 @@ func TestSlackKnowsACustomEmojiByTheConnectorsRecord(t *testing.T) {
 	party := slEmojiKey(slTeam, "invented-party")
 	unseen := slEmojiKey(slTeam, "invented-unseen")
 	elsewhere := slEmojiKey("T0ELSEWHERE", "invented-party")
-	if sess.KnowsCustomEmoji(ctx, party) {
-		t.Error("a key is known with no emoji table")
+	if known, err := sess.KnowsCustomEmoji(ctx, party); known || err == nil {
+		t.Errorf("with no emoji table: known %v, error %v", known, err)
 	}
 	slEmojiTable(t, sess, map[string][2]string{
 		party:     {slTeam, "invented-party"},
@@ -60,8 +60,8 @@ func TestSlackKnowsACustomEmojiByTheConnectorsRecord(t *testing.T) {
 	if !sess.TakesCustomEmoji() {
 		t.Error("Slack takes no custom emoji")
 	}
-	if !sess.KnowsCustomEmoji(ctx, party) {
-		t.Error("the workspace's own emoji is unknown")
+	if known, err := sess.KnowsCustomEmoji(ctx, party); !known || err != nil {
+		t.Errorf("the workspace's own emoji: known %v, error %v", known, err)
 	}
 	file := slackKey((&slackid.DirectMediaFile{UserLoginID: slAccount, FileID: "F0INVENTED"}).MediaID())
 	for name, key := range map[string]string{
@@ -71,8 +71,8 @@ func TestSlackKnowsACustomEmojiByTheConnectorsRecord(t *testing.T) {
 		"a key of another server":          "mxc://example.invalid/0123abcd",
 		"a Unicode emoji":                  "👍",
 	} {
-		if sess.KnowsCustomEmoji(ctx, key) {
-			t.Errorf("%s is known", name)
+		if known, err := sess.KnowsCustomEmoji(ctx, key); known || err != nil {
+			t.Errorf("%s: known %v, error %v", name, known, err)
 		}
 	}
 	if !(&Network{Adapter: Slack{}}).ReactsWithCustomEmoji() {
@@ -178,6 +178,29 @@ func TestSlackUnreactTakesBackTheNamedReaction(t *testing.T) {
 	}
 	if took, err := sess.Unreact(ctx, slChannel, *root, ""); err != nil || took != ref {
 		t.Errorf("unreact with no emoji took back %q, %v; want %s", took, err, ref)
+	}
+}
+
+// A custom emoji's key names a reaction kept with its own key only when
+// both are of the same workspace and emoji, and one kept with only a name
+// by that name: another workspace's emoji of the same name is another.
+func TestSlackSameReactionReadsACustomKeysWorkspace(t *testing.T) {
+	party := slEmojiKey(slTeam, "invented-party")
+	elsewhere := slEmojiKey("T0ELSEWHERE", "invented-party")
+	for _, c := range []struct {
+		name string
+		r    *database.Reaction
+		want bool
+	}{
+		{"added through the bridge", &database.Reaction{EmojiID: "invented-party"}, true},
+		{"sent by Slack with the same key", &database.Reaction{EmojiID: "invented-party", Emoji: party}, true},
+		{"another workspace's of the same name", &database.Reaction{EmojiID: "invented-party", Emoji: elsewhere}, false},
+		{"another emoji", &database.Reaction{EmojiID: "invented-other"}, false},
+		{"a Unicode emoji under the name", &database.Reaction{EmojiID: "invented-party", Emoji: "🎉"}, false},
+	} {
+		if got := (Slack{}).SameReaction(party, c.r); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

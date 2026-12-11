@@ -2645,8 +2645,17 @@ func customEmojiCheck(ctx context.Context, emoji string, known bool) func(sl *sl
 		if !ok {
 			return protocol.Err(protocol.CodeUnsupported)
 		}
-		if !ce.OwnsCustomEmoji(emoji) || (known && !ce.KnowsCustomEmoji(ctx, emoji)) {
+		if !ce.OwnsCustomEmoji(emoji) {
 			return protocol.Err(protocol.CodeBadRequest)
+		}
+		if known {
+			ok, err := ce.KnowsCustomEmoji(ctx, emoji)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return protocol.Err(protocol.CodeBadRequest)
+			}
 		}
 		return nil
 	}

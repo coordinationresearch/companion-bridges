@@ -167,7 +167,12 @@ func (Slack) OwnsCustomEmoji(login *bridgev2.UserLogin, key string) bool {
 // added through the bridge has no picture URI beside the name.
 func (Slack) SameReaction(emoji string, r *database.Reaction) bool {
 	if custom := slackCustomEmoji(emoji); custom != nil {
-		return string(r.EmojiID) == custom.EmojiID
+		// A reaction kept with its own key must be of the same workspace;
+		// one the account added through the bridge has only the name.
+		if kept := slackCustomEmoji(r.Emoji); kept != nil {
+			return strings.EqualFold(kept.TeamID, custom.TeamID) && kept.EmojiID == custom.EmojiID
+		}
+		return r.Emoji == "" && string(r.EmojiID) == custom.EmojiID
 	}
 	code := slackemoji.GetShortcode(emoji)
 	return code != "" && string(r.EmojiID) == code
@@ -344,17 +349,21 @@ const slackEmojiKnown = `SELECT COUNT(*) FROM emoji WHERE team_id=$1 AND image_m
 // KnowsCustomEmoji implements CustomEmojiReactor: key is one of this
 // workspace's custom emoji, by what the key holds and by the connector's
 // record of the workspace's emoji. A key of another workspace, or of an
-// emoji the connector never saw or has since dropped, is not.
-func (s Slack) KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) bool {
-	if !s.OwnsCustomEmoji(login, key) || login.Bridge == nil || login.Bridge.DB == nil {
-		return false
+// emoji the connector never saw or has since dropped, is not. A lookup
+// that fails gives its error.
+func (s Slack) KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) (bool, error) {
+	if !s.OwnsCustomEmoji(login, key) {
+		return false, nil
+	}
+	if login.Bridge == nil || login.Bridge.DB == nil {
+		return false, errors.New("no bridge database")
 	}
 	emoji := slackCustomEmoji(key)
 	var n int
 	if err := login.Bridge.DB.QueryRow(ctx, slackEmojiKnown, emoji.TeamID, key).Scan(&n); err != nil {
-		return false
+		return false, err
 	}
-	return n > 0
+	return n > 0, nil
 }
 
 // FetchesLink implements LinkFetcher: only a workspace's custom emoji, from

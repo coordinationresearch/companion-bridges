@@ -1456,7 +1456,7 @@ func withoutVariation(s string) string {
 // OwnsCustomEmoji reports whether key names an emoji of login's own
 // workspace, known to the connector or not.
 type CustomEmojiReactor interface {
-	KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) bool
+	KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) (bool, error)
 	OwnsCustomEmoji(login *bridgev2.UserLogin, key string) bool
 }
 
@@ -1475,10 +1475,13 @@ func (s *Session) TakesCustomEmoji() bool {
 
 // KnowsCustomEmoji implements core.CustomEmoji through the Adapter, for the
 // signed-in account.
-func (s *Session) KnowsCustomEmoji(ctx context.Context, key string) bool {
+func (s *Session) KnowsCustomEmoji(ctx context.Context, key string) (bool, error) {
 	ce, ok := s.ad.(CustomEmojiReactor)
 	login := s.login()
-	return ok && login != nil && ce.KnowsCustomEmoji(ctx, login, key)
+	if !ok || login == nil {
+		return false, nil
+	}
+	return ce.KnowsCustomEmoji(ctx, login, key)
 }
 
 // OwnsCustomEmoji implements core.CustomEmoji through the Adapter, for the
