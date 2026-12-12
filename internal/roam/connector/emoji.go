@@ -324,6 +324,21 @@ func (c *RoamClient) emojiCode(chat, key string) string {
 	return key + ":" + id + ":"
 }
 
+// KnowsCustomEmoji reports whether login's client knows the asset of a
+// custom emoji's picture in a Chat, by its key, so a reaction with it goes
+// out with its code (emojiCode).
+func KnowsCustomEmoji(login *bridgev2.UserLogin, chat, key string) bool {
+	if login == nil || emojiName(key) == "" {
+		return false
+	}
+	c, ok := clientOf(login)
+	if !ok {
+		return false
+	}
+	_, ok = c.emojiFile(chat, key)
+	return ok
+}
+
 // ReactionPicture is a custom emoji's name and the content URI of its
 // picture, by the Chat and the reaction key the program stores, or "" for
 // both.

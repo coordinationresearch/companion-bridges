@@ -520,18 +520,20 @@ type ReactionPictures interface {
 }
 
 // CustomEmoji is a Session whose Network reacts with a workspace's custom
-// emoji, named by its key (IsCustomEmojiKey): Slack, whose connector maps
-// the picture's content URI back to the emoji's shortcode. A Session that
-// is not one, or whose TakesCustomEmoji is false, answers a custom key in
-// react or unreact with unsupported before the key is used.
+// emoji, named by its key: on Slack the picture's content URI
+// (IsCustomEmojiKey), which the connector maps back to the emoji's
+// shortcode, and on Roam its name (IsNamedEmojiKey), which the connector
+// sends with the code of its picture in the Chat. A Session that is not
+// one, or whose TakesCustomEmoji is false, answers a custom key in react or
+// unreact with unsupported before the key is used.
 type CustomEmoji interface {
 	TakesCustomEmoji() bool
 	// KnowsCustomEmoji reports whether the Network's connector knows key as
-	// one of this account's custom emoji, so a reaction with it goes out as
-	// that emoji. react answers a key it doesn't know with bad_request
-	// before the key is used, and a lookup that failed with its error
-	// (internal), since the key may be good.
-	KnowsCustomEmoji(ctx context.Context, key string) (bool, error)
+	// one of this account's custom emoji in chat, so a reaction with it goes
+	// out as that emoji with its picture. react answers a key it doesn't
+	// know with bad_request before the key is used, and a lookup that
+	// failed with its error (internal), since the key may be good.
+	KnowsCustomEmoji(ctx context.Context, chat, key string) (bool, error)
 	// OwnsCustomEmoji reports whether key names an emoji of this account's
 	// own workspace, whether or not the connector still knows it. unreact
 	// answers any other key with bad_request before the key is used, since

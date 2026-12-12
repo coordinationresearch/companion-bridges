@@ -64,13 +64,17 @@ func TestCustomEmojiReactionNameAndPicture(t *testing.T) {
 		{"a wrong image", map[string]any{"chat": groupID, "emoji": key, "image": "e00"}, protocol.CodeNoFile},
 		{"a key no reaction in the Chat has", map[string]any{"chat": groupID, "emoji": ":invented:", "image": emojiImageName("fixture:emoji-2")}, protocol.CodeNoFile},
 		{"a character's key", map[string]any{"chat": groupID, "emoji": "👍", "image": image}, protocol.CodeNoFile},
-		{"no image", map[string]any{"chat": groupID, "emoji": key}, protocol.CodeBadRequest},
 		{"no emoji", map[string]any{"chat": groupID, "image": image}, protocol.CodeBadRequest},
 		{"no Chat", map[string]any{"account": accountKey, "emoji": key, "image": image}, protocol.CodeBadRequest},
 	} {
 		if _, code := h.call("file.get", c.params); code != c.want {
 			t.Errorf("file.get with %s: %q, want %q", c.what, code, c.want)
 		}
+	}
+	// With no image, file.get answers the picture the emoji has now and
+	// names its image.
+	if f := h.ok("file.get", map[string]any{"chat": groupID, "emoji": key}); f["image"] != image || f["mime"] != "image/png" {
+		t.Errorf("file.get with no image: %v", f)
 	}
 	// The same key in a Chat that has it fetches there.
 	h.ok("file.get", map[string]any{"chat": "fake##" + fakeAccount + "##" + fakeOtherChat, "emoji": ":invented:", "image": emojiImageName("fixture:emoji-2")})
@@ -82,5 +86,48 @@ func TestCustomEmojiReactionNameAndPicture(t *testing.T) {
 	h.fake.mu.Unlock()
 	if _, code := h.call("file.get", map[string]any{"chat": groupID, "emoji": key, "image": image}); code != protocol.CodeNoFile {
 		t.Errorf("file.get of a replaced picture: %q", code)
+	}
+}
+
+// file.get with a Chat and an emoji and no image answers a custom emoji's
+// picture before any reaction in the Chat has it, when the Session knows
+// the emoji there as react would take it, and names its image. A name the
+// Network doesn't know, or knows only in another Chat, answers no_file, as
+// does any key on a Network that takes no custom emoji.
+func TestFileGetGivesAKnownEmojisPictureWithNoImage(t *testing.T) {
+	h, st := readsHarness(t)
+	must(t, st.EnsureChat(fakeGroup, "", "group"))
+	h.fake.mu.Lock()
+	h.fake.custom, h.fake.named = true, true
+	h.fake.emoji = map[string][2]string{
+		":invented:":           {"invented", "fixture:emoji-1"},
+		":invented-elsewhere:": {"invented-elsewhere", "fixture:emoji-2"},
+	}
+	h.fake.emojiChat = map[string]string{":invented-elsewhere:": fakeOtherChat}
+	h.fake.mu.Unlock()
+
+	f := h.ok("file.get", map[string]any{"chat": groupID, "emoji": ":invented:"})
+	if f["image"] != emojiImageName("fixture:emoji-1") || f["mime"] != "image/png" {
+		t.Errorf("file.get of a known emoji with no image: %v", f)
+	}
+	for what, key := range map[string]string{
+		"an unknown name":                   ":invented-unknown:",
+		"a name known only in another Chat": ":invented-elsewhere:",
+		"a link on a Network keyed by name": "mxc://companion.local/0b54",
+	} {
+		if _, code := h.call("file.get", map[string]any{"chat": groupID, "emoji": key}); code != protocol.CodeNoFile {
+			t.Errorf("file.get of %s: %q, want no_file", what, code)
+		}
+	}
+	// With an image, an emoji no reaction in the Chat has answers no_file,
+	// as before.
+	if _, code := h.call("file.get", map[string]any{"chat": groupID, "emoji": ":invented:", "image": f["image"]}); code != protocol.CodeNoFile {
+		t.Errorf("file.get with an image of an emoji no reaction has: %q", code)
+	}
+	h.fake.mu.Lock()
+	h.fake.custom = false
+	h.fake.mu.Unlock()
+	if _, code := h.call("file.get", map[string]any{"chat": groupID, "emoji": ":invented:"}); code != protocol.CodeNoFile {
+		t.Errorf("file.get on a Network with no custom emoji: %q", code)
 	}
 }
