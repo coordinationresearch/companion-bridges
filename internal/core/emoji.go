@@ -18,6 +18,16 @@ var customEmojiKey = regexp.MustCompile(`^mxc://[A-Za-z0-9.-]{1,64}/[A-Za-z0-9_-
 // (CustomEmoji).
 func IsCustomEmojiKey(s string) bool { return customEmojiKey.MatchString(s) }
 
+// namedEmojiKey is the shape of a custom emoji's key kept by its name,
+// ":name:", as Roam names a reaction (its emojiText): the rule Roam's app
+// holds a custom emoji's name to.
+var namedEmojiKey = regexp.MustCompile(`^:[0-9a-z_+-]{1,32}:$`)
+
+// IsNamedEmojiKey reports whether s has the shape of a custom emoji's key
+// kept by its name, such as ":invented:". The name alone doesn't say which
+// picture: the Session knows that by the Chat (CustomEmoji).
+func IsNamedEmojiKey(s string) bool { return namedEmojiKey.MatchString(s) }
+
 // maxEmojiBytes is the most bytes one reaction may hold. The longest emoji
 // in use, a kiss or couple with two skin tones joined by ZWJ, is 35 bytes.
 const maxEmojiBytes = 40

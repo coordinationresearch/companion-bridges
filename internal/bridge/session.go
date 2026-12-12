@@ -1451,12 +1451,12 @@ func withoutVariation(s string) string {
 }
 
 // CustomEmojiReactor is an Adapter whose Network reacts with a custom emoji
-// named by its key (Slack). KnowsCustomEmoji reports whether the
-// connector, signed in as login, knows key as one of the account's emoji.
-// OwnsCustomEmoji reports whether key names an emoji of login's own
-// workspace, known to the connector or not.
+// named by its key (Slack, Roam). KnowsCustomEmoji reports whether the
+// connector, signed in as login, knows key as one of the account's emoji
+// in chat, the portal's ID. OwnsCustomEmoji reports whether key names an
+// emoji of login's own workspace, known to the connector or not.
 type CustomEmojiReactor interface {
-	KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) (bool, error)
+	KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, chat, key string) (bool, error)
 	OwnsCustomEmoji(login *bridgev2.UserLogin, key string) bool
 }
 
@@ -1475,13 +1475,13 @@ func (s *Session) TakesCustomEmoji() bool {
 
 // KnowsCustomEmoji implements core.CustomEmoji through the Adapter, for the
 // signed-in account.
-func (s *Session) KnowsCustomEmoji(ctx context.Context, key string) (bool, error) {
+func (s *Session) KnowsCustomEmoji(ctx context.Context, chat, key string) (bool, error) {
 	ce, ok := s.ad.(CustomEmojiReactor)
 	login := s.login()
 	if !ok || login == nil {
 		return false, nil
 	}
-	return ce.KnowsCustomEmoji(ctx, login, key)
+	return ce.KnowsCustomEmoji(ctx, login, chat, key)
 }
 
 // OwnsCustomEmoji implements core.CustomEmoji through the Adapter, for the

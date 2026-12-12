@@ -352,8 +352,9 @@ const slackEmojiKnown = `SELECT COUNT(*) FROM emoji WHERE team_id=$1 AND image_m
 // workspace's custom emoji, by what the key holds and by the connector's
 // record of the workspace's emoji. A key of another workspace, or of an
 // emoji the connector never saw or has since dropped, is not. A lookup
-// that fails gives its error.
-func (s Slack) KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, key string) (bool, error) {
+// that fails gives its error. The key holds its workspace, so every Chat
+// of the sign-in answers alike.
+func (s Slack) KnowsCustomEmoji(ctx context.Context, login *bridgev2.UserLogin, _, key string) (bool, error) {
 	if !s.OwnsCustomEmoji(login, key) {
 		return false, nil
 	}

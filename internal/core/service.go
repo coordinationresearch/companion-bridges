@@ -2624,20 +2624,20 @@ func (s *Service) react(ctx context.Context, params json.RawMessage) (any, error
 }
 
 // isReactionKey reports whether s may name a reaction: one Unicode emoji,
-// or a key in the shape of a custom emoji's.
+// or a key in the shape of a custom emoji's, a link or a name.
 func isReactionKey(s string) bool {
-	return IsReactionEmoji(s) || IsCustomEmojiKey(s)
+	return IsReactionEmoji(s) || IsCustomEmojiKey(s) || IsNamedEmojiKey(s)
 }
 
 // customEmojiCheck is react's and unreact's check after the gate and before
 // the key is used, for a custom emoji's key: the Session's Network must
 // take custom emoji (CustomEmoji), or the answer is unsupported. The key
 // must name an emoji of the account's own workspace, and with known, as for
-// react, its connector must also know it, or the answer is bad_request: a
-// reaction with an emoji the workspace no longer has may still be taken
-// back. A Unicode emoji, or none, passes, and so does a key already used:
-// writeGated answers it from its record, as it was, though the emoji may
-// have gone since.
+// react, its connector must also know it in the Chat, or the answer is
+// bad_request: a reaction with an emoji the workspace no longer has may
+// still be taken back. A Unicode emoji, or none, passes, and so does a key
+// already used: writeGated answers it from its record, as it was, though
+// the emoji may have gone since.
 func (s *Service) customEmojiCheck(ctx context.Context, key, emoji string, known bool) func(sl *slot, chat string) error {
 	if emoji == "" || IsReactionEmoji(emoji) {
 		return nil
@@ -2654,7 +2654,7 @@ func (s *Service) customEmojiCheck(ctx context.Context, key, emoji string, known
 			return protocol.Err(protocol.CodeBadRequest)
 		}
 		if known {
-			ok, err := ce.KnowsCustomEmoji(ctx, emoji)
+			ok, err := ce.KnowsCustomEmoji(ctx, chat, emoji)
 			if err != nil {
 				return err
 			}
@@ -2952,9 +2952,9 @@ func (s *Service) fileGet(ctx context.Context, params json.RawMessage) (any, err
 		return nil, err
 	}
 	// A custom emoji's picture: by the Chat, the reaction's emoji and the
-	// picture's name.
+	// picture's name, or with no name the picture the emoji has now.
 	if p.Emoji != "" || p.Image != "" {
-		if p.Emoji == "" || p.Image == "" || p.Chat == "" {
+		if p.Emoji == "" || p.Chat == "" {
 			return nil, protocol.Err(protocol.CodeBadRequest)
 		}
 		sl, chat, err := s.slotForChat(p.Chat)
@@ -3064,19 +3064,44 @@ func (s *Service) memberAvatarGet(ctx context.Context, sl *slot, chat, member, n
 // reaction's emoji as messages gave it, and name the image they gave with
 // it. A key no reaction stored in the Chat has, or a name the emoji no
 // longer has, answers no_file, as a member's picture does.
+//
+// With no name it fetches the picture the emoji has in the Chat now, and
+// answers its image too, so a caller can draw an emoji it offers before
+// any reaction in the Chat has it. The key must then be stored on a
+// reaction in the Chat, or be one the Session knows in a Chat the account
+// holds (CustomEmoji), as react would take it.
 func (s *Service) emojiGet(ctx context.Context, sl *slot, chat, key, name string) (any, error) {
 	in, err := sl.st.HasReactionKey(chat, key)
 	if err != nil {
 		return nil, err
 	}
+	if !in && name == "" {
+		// Only a Chat the account holds: the Session's lookup answers for
+		// any Chat ID.
+		c, err := sl.st.GetChat(chat)
+		if err != nil {
+			return nil, err
+		}
+		if ce, ok := takesCustomEmoji(sl.sess); ok && c != nil && ce.OwnsCustomEmoji(key) {
+			if in, err = ce.KnowsCustomEmoji(ctx, chat, key); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if !in {
 		return nil, protocol.Err(protocol.CodeNoFile)
 	}
 	_, uri := sl.reactionPicture(ctx, chat, key)
-	if uri == "" || emojiImageName(uri) != name {
+	if uri == "" || (name != "" && emojiImageName(uri) != name) {
 		return nil, protocol.Err(protocol.CodeNoFile)
 	}
-	return fetchAvatar(ctx, sl, chat, uri)
+	got, err := fetchAvatar(ctx, sl, chat, uri)
+	if err != nil || name != "" {
+		return got, err
+	}
+	out := got.(map[string]any)
+	out["image"] = emojiImageName(uri)
+	return out, nil
 }
 
 // ownAvatarGet fetches the account's own picture to a local file. name is the

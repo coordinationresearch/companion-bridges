@@ -129,8 +129,25 @@ func (Roam) Watch(*bridgev2.UserLogin, func(int)) {}
 // ReactionPicture implements ReactionPicturer: a Roam custom emoji is kept
 // under its code, ":invented:", and the connector knows which asset holds
 // its picture in a Chat once a reaction there or Roam's list has named it.
+// react takes the same key (KnowsCustomEmoji).
 func (Roam) ReactionPicture(ctx context.Context, login *bridgev2.UserLogin, chat, key string) (name, uri string) {
 	return roam.ReactionPicture(ctx, login, chat, key)
+}
+
+// OwnsCustomEmoji implements CustomEmojiReactor: a key of a custom emoji's
+// name, ":invented:", as Roam keys a reaction. Roam's list of the account's
+// custom emoji spans every workspace it is in, and Roam's own picker offers
+// them all in every Chat, so any name is the account's own.
+func (Roam) OwnsCustomEmoji(_ *bridgev2.UserLogin, key string) bool {
+	return core.IsNamedEmojiKey(key)
+}
+
+// KnowsCustomEmoji implements CustomEmojiReactor: the connector knows the
+// picture key names in chat, from a reaction there or from Roam's list.
+// A reaction with it then goes out with that picture's code; with no
+// picture known it would go out as a bare name, so it is refused.
+func (r Roam) KnowsCustomEmoji(_ context.Context, login *bridgev2.UserLogin, chat, key string) (bool, error) {
+	return r.OwnsCustomEmoji(login, key) && roam.KnowsCustomEmoji(login, chat, key), nil
 }
 
 // Leavable implements ChatLeaver: a plain channel, as Roam's app offers

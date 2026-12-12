@@ -179,3 +179,120 @@ func TestLongestSlackEmojiKeyHasTheShape(t *testing.T) {
 		t.Error("a key past the longest Slack media ID has a key's shape")
 	}
 }
+
+// A custom emoji keyed by its name, ":invented:", as Roam keys one, goes
+// to react only on a Network that keys custom emoji by name and knows the
+// name's picture in the Chat. A Network with no custom emoji answers
+// unsupported, Slack's (whose keys are links) bad_request, and so does an
+// unknown name, a name known only in another Chat, or a link where keys
+// are names: each after the gate and before the key is used. A write key
+// already used answers from its record before the check, as for a link.
+func TestReactTakesANamedCustomEmojiKey(t *testing.T) {
+	h, st := ownChatWithSplitMessage(t)
+	const named = ":invented-party:"
+	longest := ":" + strings.Repeat("n", 32) + ":"
+	h.fake.mu.Lock()
+	h.fake.emoji = map[string][2]string{
+		named:                  {"invented-party", "fixture:emoji-1"},
+		longest:                {strings.Repeat("n", 32), "fixture:emoji-2"},
+		":invented-elsewhere:": {"invented-elsewhere", "fixture:emoji-3"},
+		fixtureEmojiKey:        {"invented-link", fixtureEmojiKey},
+	}
+	h.fake.emojiChat = map[string]string{":invented-elsewhere:": fakeOtherChat}
+	// Roam keeps each emoji the account adds.
+	h.fake.several = true
+	h.fake.mu.Unlock()
+	set := func(custom, named bool) {
+		h.fake.mu.Lock()
+		h.fake.custom, h.fake.named = custom, named
+		h.fake.mu.Unlock()
+	}
+	for i, c := range []struct {
+		what          string
+		custom, named bool
+		emoji, code   string
+	}{
+		{"a Network with no custom emoji", false, false, named, protocol.CodeUnsupported},
+		{"Slack, whose keys are links", true, false, named, protocol.CodeBadRequest},
+		{"an unknown name", true, true, ":invented-unknown:", protocol.CodeBadRequest},
+		{"a name known only in another Chat", true, true, ":invented-elsewhere:", protocol.CodeBadRequest},
+		{"a link where keys are names", true, true, fixtureEmojiKey, protocol.CodeBadRequest},
+		{"a capital letter", true, true, ":Invented:", protocol.CodeBadRequest},
+		{"a name past 32 characters", true, true, ":" + strings.Repeat("n", 33) + ":", protocol.CodeBadRequest},
+		{"an empty name", true, true, "::", protocol.CodeBadRequest},
+	} {
+		set(c.custom, c.named)
+		key := "N" + string(rune('a'+i))
+		if _, code := h.call("react", map[string]any{"chat": ownChatID, "key": key, "message": "m2", "emoji": c.emoji}); code != c.code {
+			t.Errorf("react with %s answered %q, want %s", c.what, code, c.code)
+		}
+		if res := h.ok("send.status", map[string]any{"account": accountKey, "key": key}); res["status"] != StatusNeverStarted {
+			t.Errorf("react with %s used its key: %v", c.what, res)
+		}
+	}
+	if h.fake.called("react") != 0 {
+		t.Fatalf("a refused reaction reached the Network: %v", h.fake.calls)
+	}
+
+	set(true, true)
+	for key, emoji := range map[string]string{"Nok": named, "Nlong": longest} {
+		if res := h.ok("react", map[string]any{"chat": ownChatID, "key": key, "message": "m2", "emoji": emoji}); res["status"] != StatusDone {
+			t.Fatalf("react with %s: %v", emoji, res)
+		}
+	}
+	m, err := st.GetMessage(fakeOwnChat, "m2", "")
+	must(t, err)
+	stored := map[string]bool{}
+	for _, r := range m.Reactions {
+		stored[r.Emoji] = r.FromMe
+	}
+	if !stored[named] || !stored[longest] {
+		t.Errorf("stored reactions: %+v", m.Reactions)
+	}
+	// The same write key again answers as before and sends nothing, though
+	// the Network has since stopped taking the emoji.
+	set(false, false)
+	if res := h.ok("react", map[string]any{"chat": ownChatID, "key": "Nok", "message": "m2", "emoji": named}); res["status"] != StatusDone || h.fake.called("react") != 2 {
+		t.Errorf("the same key again: %v, %d calls", res, h.fake.called("react"))
+	}
+
+	// unreact names the emoji to the Session where names are keys, and
+	// answers unsupported where the Network takes no custom emoji.
+	set(true, true)
+	if res := h.ok("unreact", map[string]any{"chat": ownChatID, "key": "Uok", "message": "m2", "emoji": named}); res["status"] != StatusDone {
+		t.Fatalf("unreact %s: %v", named, res)
+	}
+	h.fake.mu.Lock()
+	got := h.fake.unreactEmoji
+	h.fake.mu.Unlock()
+	if got != named {
+		t.Errorf("unreact named %q to the Session", got)
+	}
+	set(false, false)
+	if _, code := h.call("unreact", map[string]any{"chat": ownChatID, "key": "Uno", "message": "m2", "emoji": named}); code != protocol.CodeUnsupported {
+		t.Errorf("unreact of a name on a Network with no custom emoji: %q", code)
+	}
+}
+
+// A named key is ":", 1 to 32 lower-case letters, digits, "_", "+" or
+// "-", and ":", the rule Roam's app holds a custom emoji's name to.
+func TestNamedEmojiKeyShape(t *testing.T) {
+	for key, want := range map[string]bool{
+		":a:":                               true,
+		":invented_party+1-2:":              true,
+		":" + strings.Repeat("n", 32) + ":": true,
+		":" + strings.Repeat("n", 33) + ":": false,
+		"::":                                false,
+		":Invented:":                        false,
+		":in vented:":                       false,
+		":in/vented:":                       false,
+		"invented":                          false,
+		":invented":                         false,
+		":invented::00000000-0000-4000-8000-0000000e0001:": false,
+		"👍": false,
+	} {
+		if IsNamedEmojiKey(key) != want {
+			t.Errorf("IsNamedEmojiKey(%q) = %v, want %v", key, !want, want)
+		}
+	}
+}

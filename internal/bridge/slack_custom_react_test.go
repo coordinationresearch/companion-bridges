@@ -50,7 +50,7 @@ func TestSlackKnowsACustomEmojiByTheConnectorsRecord(t *testing.T) {
 	party := slEmojiKey(slTeam, "invented-party")
 	unseen := slEmojiKey(slTeam, "invented-unseen")
 	elsewhere := slEmojiKey("T0ELSEWHERE", "invented-party")
-	if known, err := sess.KnowsCustomEmoji(ctx, party); known || err == nil {
+	if known, err := sess.KnowsCustomEmoji(ctx, slChannel, party); known || err == nil {
 		t.Errorf("with no emoji table: known %v, error %v", known, err)
 	}
 	slEmojiTable(t, sess, map[string][2]string{
@@ -60,7 +60,7 @@ func TestSlackKnowsACustomEmojiByTheConnectorsRecord(t *testing.T) {
 	if !sess.TakesCustomEmoji() {
 		t.Error("Slack takes no custom emoji")
 	}
-	if known, err := sess.KnowsCustomEmoji(ctx, party); !known || err != nil {
+	if known, err := sess.KnowsCustomEmoji(ctx, slChannel, party); !known || err != nil {
 		t.Errorf("the workspace's own emoji: known %v, error %v", known, err)
 	}
 	file := slackKey((&slackid.DirectMediaFile{UserLoginID: slAccount, FileID: "F0INVENTED"}).MediaID())
@@ -71,7 +71,7 @@ func TestSlackKnowsACustomEmojiByTheConnectorsRecord(t *testing.T) {
 		"a key of another server":          "mxc://example.invalid/0123abcd",
 		"a Unicode emoji":                  "👍",
 	} {
-		if known, err := sess.KnowsCustomEmoji(ctx, key); known || err != nil {
+		if known, err := sess.KnowsCustomEmoji(ctx, slChannel, key); known || err != nil {
 			t.Errorf("%s: known %v, error %v", name, known, err)
 		}
 	}
@@ -87,10 +87,24 @@ func TestSlackKnowsACustomEmojiByTheConnectorsRecord(t *testing.T) {
 	if name, _ := (Slack{}).ReactionPicture(ctx, nil, "", longKey); !core.IsCustomEmojiKey(longKey) || name != long {
 		t.Errorf("the longest key (%d characters) reads %q", len(longKey), name)
 	}
-	for _, ad := range []Adapter{WhatsApp{}, NewInstagram(), LinkedIn{}, X{}, Roam{}} {
+	for _, ad := range []Adapter{WhatsApp{}, NewInstagram(), LinkedIn{}, X{}} {
 		if (&Session{ad: ad}).TakesCustomEmoji() || (&Network{Adapter: ad}).ReactsWithCustomEmoji() {
 			t.Errorf("%s takes custom emoji", ad.Name())
 		}
+	}
+	// A key of an emoji's name is Roam's shape, never Slack's: Slack refuses
+	// it before the key is used, and Roam owns no link.
+	if sess.OwnsCustomEmoji(":invented-party:") {
+		t.Error("Slack owns a named key")
+	}
+	if known, err := sess.KnowsCustomEmoji(ctx, slChannel, ":invented-party:"); known || err != nil {
+		t.Errorf("Slack knows a named key: %v, %v", known, err)
+	}
+	if !(&Session{ad: Roam{}}).TakesCustomEmoji() || !(&Network{Adapter: Roam{}}).ReactsWithCustomEmoji() {
+		t.Error("Roam takes no custom emoji")
+	}
+	if !(Roam{}).OwnsCustomEmoji(nil, ":invented-party:") || (Roam{}).OwnsCustomEmoji(nil, party) || (Roam{}).OwnsCustomEmoji(nil, ":Invented:") {
+		t.Error("Roam owns the wrong keys")
 	}
 }
 

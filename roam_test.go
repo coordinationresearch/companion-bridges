@@ -2197,3 +2197,92 @@ func TestRoamCustomEmojiAfterRoamRefusesTheToken(t *testing.T) {
 		t.Errorf("%d file requests reached Roam after it refused the token", n-asked)
 	}
 }
+
+// react takes a Roam custom emoji by its name, ":invented:", and sends it
+// as Roam's app does: emojiText with the name and code with the picture's
+// asset, from Roam's list of the account's custom emoji. A name the
+// connector doesn't know, or a link, answers bad_request and sends
+// nothing. unreact names one custom reaction among several and takes back
+// only that one, with its code. file.get with no image gives a listed
+// emoji's picture before any reaction has it, and hello says Roam takes
+// custom emoji.
+func TestRoamReactsWithACustomEmoji(t *testing.T) {
+	const (
+		invented = "00000000-0000-4000-8000-0000000e0011"
+		other    = "00000000-0000-4000-8000-0000000e0012"
+		unused   = "00000000-0000-4000-8000-0000000e0013"
+	)
+	webp := []byte("RIFF\x10\x00\x00\x00WEBPVP8 invented")
+	r := newRoRun(t)
+	fake := r.world.fake
+	fake.Asset(unused, webp)
+	fake.Handle("crpc_customEmoji_ListCustomEmoji", func(json.RawMessage) (any, error) {
+		return map[string]any{"emoji": []any{
+			map[string]any{"code": "invented", "fileId": invented},
+			map[string]any{"code": "other", "fileId": other},
+			map[string]any{"code": "unused", "fileId": unused},
+		}}, nil
+	})
+	r.signIn()
+	r.waitFor("the DM's history", func() bool { return len(r.messages(roDM)) == 2 })
+	fake.WaitKind("crpc_customEmoji_ListCustomEmoji", 1, 5*time.Second)
+	m3ts := r.world.history[roDM][2]["timestamp"].(int64)
+
+	nets, _ := r.ok("hello", nil)["networks"].([]any)
+	for _, n := range nets {
+		if n := n.(map[string]any); n["id"] == "roam" && n["custom_emoji"] != true {
+			t.Errorf("hello's roam entry: %v", n)
+		}
+	}
+
+	for i, emoji := range []string{":invented-unknown:", "mxc://companion.local/0b54304e56454e544544", ":Invented:"} {
+		key := "x-" + string(rune('1'+i))
+		if _, code := r.call("react", map[string]any{"chat": roChatID(roDM), "key": key, "message": "m-3", "emoji": emoji}); code != protocol.CodeBadRequest {
+			t.Errorf("react %q answered %q, want bad_request", emoji, code)
+		}
+	}
+	if n := len(fake.Of("crpc_react_AddReaction")); n != 0 {
+		t.Fatalf("%d refused reactions reached Roam", n)
+	}
+
+	for i, c := range []struct{ emoji, file string }{{":invented:", invented}, {":other:", other}} {
+		res := r.ok("react", map[string]any{"chat": roChatID(roDM), "key": "c-" + string(rune('1'+i)), "message": "m-3", "emoji": c.emoji})
+		if res["status"] != core.StatusDone {
+			t.Fatalf("react %s: %v", c.emoji, res)
+		}
+		add := body(t, fake.WaitKind("crpc_react_AddReaction", i+1, 2*time.Second))
+		if add["chatId"] != roDM || add["messageTimestamp"] != float64(m3ts) || add["emojiText"] != c.emoji || add["code"] != c.emoji+":"+c.file+":" {
+			t.Errorf("the reaction with %s: %v", c.emoji, add)
+		}
+	}
+	mine := func() map[string]bool {
+		out := map[string]bool{}
+		rs, _ := r.message(roDM, "m-3")["reactions"].([]any)
+		for _, x := range rs {
+			if m := x.(map[string]any); m["from_me"] == true {
+				out[m["emoji"].(string)] = true
+			}
+		}
+		return out
+	}
+	if got := mine(); !got[":invented:"] || !got[":other:"] {
+		t.Errorf("the account's reactions: %v", got)
+	}
+
+	r.ok("unreact", map[string]any{"chat": roChatID(roDM), "key": "u-1", "message": "m-3", "emoji": ":invented:"})
+	rm := body(t, fake.WaitKind("crpc_react_RemoveReaction", 1, 2*time.Second))
+	if rm["emojiText"] != ":invented:" || rm["code"] != ":invented::"+invented+":" || rm["messageTimestamp"] != float64(m3ts) {
+		t.Errorf("the removal: %v", rm)
+	}
+	if got := mine(); got[":invented:"] || !got[":other:"] {
+		t.Errorf("the account's reactions after the removal: %v", got)
+	}
+
+	f := r.ok("file.get", map[string]any{"chat": roChatID(roDM), "emoji": ":unused:"})
+	if img, _ := f["image"].(string); !strings.HasPrefix(img, "e") || f["mime"] != "image/webp" || f["size"] != float64(len(webp)) {
+		t.Errorf("file.get of a listed emoji with no image: %v", f)
+	}
+	if _, code := r.call("file.get", map[string]any{"chat": roChatID(roDM), "emoji": ":invented-unknown:"}); code != protocol.CodeNoFile {
+		t.Errorf("file.get of an unknown name: %q", code)
+	}
+}

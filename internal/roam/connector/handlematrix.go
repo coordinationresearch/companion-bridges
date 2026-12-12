@@ -196,13 +196,23 @@ func (c *RoamClient) PreHandleMatrixReaction(ctx context.Context, msg *bridgev2.
 	return bridgev2.MatrixReactionPreResponse{SenderID: MakeUserID(own.AddressID), EmojiID: networkid.EmojiID(emoji), Emoji: emoji}, nil
 }
 
+// HandleMatrixReaction adds a reaction. A custom emoji goes with its code,
+// ":invented::<fileId>:", as Roam's app sends it, so Roam knows which
+// picture: one whose picture the client doesn't know in the Chat is
+// surely not sent, never sent as a bare name.
 func (c *RoamClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (*database.Reaction, error) {
+	chatID := string(msg.Portal.ID)
+	key := msg.Content.RelatesTo.Key
+	code := c.emojiCode(chatID, key)
+	if emojiName(key) != "" && code == "" {
+		return nil, bridgev2.WrapErrorInStatus(errorf("no picture known for the custom emoji")).WithIsCertain(true)
+	}
 	ts, thread := c.timestampOf(msg.TargetMessage)
 	if ts == 0 {
 		return nil, errorf("the message has no time")
 	}
 	return &database.Reaction{}, c.api().AddReaction(ctx, roam.ReactionRequest{
-		ChatID: string(msg.Portal.ID), ThreadTimestamp: thread, MessageTimestamp: ts, EmojiText: msg.Content.RelatesTo.Key,
+		ChatID: chatID, ThreadTimestamp: thread, MessageTimestamp: ts, EmojiText: key, Code: code,
 	})
 }
 

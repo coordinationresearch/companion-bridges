@@ -268,7 +268,7 @@ leave some of its Chats (`whatsapp`, `instagram`, `linkedin`, `slack` and
 can leave that Chat now, so a caller tells a Network that leaves nothing from
 a Chat it may not leave. A caller that sees no `leave` treats it as false.
 It carries `custom_emoji` too: true when `react` takes a custom emoji's key
-there (`slack`), false otherwise.
+there (`slack` and `roam`), false otherwise.
 `contacts.check`, `chats.create`, `chats.leave`, `network.read` and `delete` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
@@ -727,13 +727,17 @@ These fields are optional additions to protocol 3, on `messages.page`,
   answers `path`, `mime` read from its first bytes, and `size`. It answers
   `no_file` when no reaction stored in the Chat has that `emoji`, or the
   emoji's picture no longer has that `image`, and `bad_request` when
-  `emoji` or `image` comes without the other or without `chat`. A reaction
+  `image` comes without `emoji`, or either without `chat`. With `chat` and
+  `emoji` and no `image`, it fetches the picture the emoji has in the Chat
+  now and answers its `image` too, when a reaction stored in the Chat has
+  that `emoji` or the Network knows it there as `react` would take it, so a
+  caller can draw a custom emoji no reaction in the Chat has used yet; any
+  other key answers `no_file`. A reaction
   whose emoji is a character has neither field, and nor does a custom emoji
   whose picture the program doesn't know. A custom emoji's `emoji` is a key
-  for display and `file.get`, and on Slack for `react` and `unreact` too:
-  on Slack the picture's `mxc://companion.local/...` URI, on Roam its code,
-  such as `:invented:`. Roam's codes are display-only: `react` takes no
-  Roam emoji but a Unicode one. A signed-out Slack account that kept its history still
+  for display, `file.get`, `react` and `unreact`: on Slack the picture's
+  `mxc://companion.local/...` URI, on Roam its code, such as `:invented:`.
+  A signed-out Slack account that kept its history still
   gives `name` and `image`, and `file.get` serves only a picture fetched
   before the sign-out, answering `not_signed_in` for any other. A Roam
   account Roam signed out serves only fetched pictures too.
@@ -792,15 +796,18 @@ write names a part as such a string, not as a number.
   tone, a flag, a keycap, or emoji joined by ZWJ. Or it is a custom emoji's
   key, a content URI of the shape `mxc://<server>/<id>` (server at most 64
   letters, digits, dots and dashes; id at most 304 letters, digits, `_` and
-  `-`, which fits the longest Slack emoji media ID hex-encoded). Anything else, a letter, a word or two emoji among them, answers
+  `-`, which fits the longest Slack emoji media ID hex-encoded), or a
+  custom emoji's name, `:name:` (1 to 32 lower-case letters, digits, `_`,
+  `+` and `-`, Roam's own rule for a name). Anything else, a letter, a word or two emoji among them, answers
   `bad_request` before the gate and the key, on every Network, because X
   sends the string end to end. `deliver` checks the reaction's key again on
   LinkedIn and X, and lets no custom key through there.
 - A custom emoji's key passes the gate as any reaction does. Then, before
   the key is used, a Network that takes no custom emoji (every one but
-  Slack, `hello`'s `custom_emoji`) answers `unsupported`, and on Slack a key
-  of another workspace, or one the connector doesn't know, answers
-  `bad_request`. The connector knows a
+  Slack and Roam, `hello`'s `custom_emoji`) answers `unsupported`. On Slack
+  a name, a key of another workspace, or one the connector doesn't know
+  answers `bad_request`; on Roam a link, or a name whose picture the
+  connector doesn't know in the Chat, does (see "Roam" below). The connector knows a
   key when its record of the workspace's emoji (its `emoji` table in
   `bridge.db`) holds it as a picture of this sign-in's workspace; it sends
   such a reaction as the emoji's shortcode. A key of another workspace, an
@@ -1404,6 +1411,17 @@ most 5000 codes from the list and 5000 from reactions, the newest first. The pic
 gives or from `/assets/<fileId>/content/emoji.webp` with the token. Taking
 back the account's own custom reaction sends its `code` with its
 `emojiText`, as Roam's app does.
+
+`react` takes a custom emoji by its name, `:invented:`, and sends it as
+Roam's app does: `emojiText` with the name and `code` with the asset of its
+picture in that Chat, by the same lookup that draws it. Roam's list spans
+every workspace the account is in, as Roam's own picker does, so any name
+on it is offered in every Chat. A name whose picture the connector doesn't
+know in the Chat answers `bad_request` before the key is used, and should
+the picture go between that check and the send, the reaction answers
+`not_done`: it never goes out as a bare name with no picture. `unreact`
+with a name takes back only that one of the account's reactions, with its
+code.
 
 Writes reach any Chat Roam has sent (`existing_chats`, as on Slack). A read
 mark goes out with the account's own addresses in the Chat. A file goes up

@@ -70,6 +70,12 @@ type fakeNet struct {
 	// custom makes the Network take custom emoji in reactions, as Slack
 	// does; it knows the keys in emoji.
 	custom bool
+	// named makes the Network key its custom emoji by name, ":name:", as
+	// Roam does, where without it they are links, as on Slack.
+	named bool
+	// emojiChat, when it holds a key, is the one Chat the Network knows
+	// that custom emoji's picture in.
+	emojiChat map[string]string
 	// emojiErr, when set, is the error the custom emoji lookup fails with.
 	emojiErr error
 	// onEdit, when set, runs as the Network takes an edit, before it answers.
@@ -257,15 +263,23 @@ func (s *fakeSess) TakesCustomEmoji() bool {
 	return s.net.custom
 }
 func (s *fakeSess) OwnsCustomEmoji(key string) bool {
-	return !strings.Contains(key, "elsewhere")
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	if s.net.named {
+		return IsNamedEmojiKey(key)
+	}
+	return IsCustomEmojiKey(key) && !strings.Contains(key, "elsewhere")
 }
-func (s *fakeSess) KnowsCustomEmoji(_ context.Context, key string) (bool, error) {
+func (s *fakeSess) KnowsCustomEmoji(_ context.Context, chat, key string) (bool, error) {
 	s.net.mu.Lock()
 	defer s.net.mu.Unlock()
 	if s.net.emojiErr != nil {
 		return false, s.net.emojiErr
 	}
 	_, ok := s.net.emoji[key]
+	if in, only := s.net.emojiChat[key]; only && in != chat {
+		ok = false
+	}
 	return s.net.custom && ok, nil
 }
 
