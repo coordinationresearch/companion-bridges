@@ -113,8 +113,11 @@ func validFileID(id string) bool {
 // emojiBook is each custom emoji's asset as the login keeps it. listed is
 // Roam's last list, by key; chats is what each Chat's reactions named, by
 // Chat and then key. A reaction's own code wins in its Chat, since one key
-// may name a different picture in each workspace; the list answers for a
-// Chat no reaction has named it in.
+// may name a different picture in each workspace. The list answers for a
+// Chat no reaction has named it in only when the key is one workspace's:
+// a key the list or another Chat's reaction gives a second picture has no
+// picture there, so a reaction never goes out as the wrong workspace's
+// emoji (the Owner chose refusing over guessing, 2026-12-12).
 //
 // Save serializes the login's metadata from any goroutine, so every read
 // and write, MarshalJSON's among them, holds mu.
@@ -165,19 +168,23 @@ func (b *emojiBook) UnmarshalJSON(data []byte) error {
 }
 
 // setList replaces the listed codes with Roam's list, in its order, up to
-// maxCustomEmoji. With one code in two workspaces, the list's first is
-// kept. It reports whether anything changed.
+// maxCustomEmoji. A code the list gives two pictures, one in each of two
+// workspaces, is left out. It reports whether anything changed.
 func (b *emojiBook) setList(list []roam.CustomEmoji) bool {
-	next := map[string]string{}
+	next, shared := map[string]string{}, map[string]bool{}
 	for _, e := range list {
-		if len(next) >= maxCustomEmoji {
-			break
-		}
 		key := emojiKey(e.Code)
-		if key == "" || !validFileID(e.FileID) {
+		if key == "" || !validFileID(e.FileID) || shared[key] {
 			continue
 		}
-		if _, ok := next[key]; !ok {
+		if id, ok := next[key]; ok {
+			if id != e.FileID {
+				delete(next, key)
+				shared[key] = true
+			}
+			continue
+		}
+		if len(next) < maxCustomEmoji {
 			next[key] = e.FileID
 		}
 	}
@@ -258,7 +265,8 @@ func (b *emojiBook) makeRoom(at int64) bool {
 }
 
 // file is the asset of a key's picture in a Chat: the Chat's own reaction
-// first, Roam's list after.
+// first, Roam's list after, unless another Chat's reaction named a
+// different picture for the key.
 func (b *emojiBook) file(chat, key string) (string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -266,7 +274,15 @@ func (b *emojiBook) file(chat, key string) (string, bool) {
 		return e.ID, true
 	}
 	id, ok := b.listed[key]
-	return id, ok
+	if !ok {
+		return "", false
+	}
+	for _, in := range b.chats {
+		if e, named := in[key]; named && e.ID != id {
+			return "", false
+		}
+	}
+	return id, true
 }
 
 // learnEmoji keeps the codes the reactions on one of a Chat's messages

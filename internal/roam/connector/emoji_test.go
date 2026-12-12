@@ -16,28 +16,44 @@ const (
 )
 
 // One code in two workspaces: each Chat's reaction names its own picture,
-// and the list answers only for a Chat no reaction has named it in.
+// and a Chat no reaction has named it in gets none, never a guess.
 func TestEmojiBookPrefersTheChatsOwnCode(t *testing.T) {
 	var b emojiBook
-	b.setList([]roam.CustomEmoji{{Code: "invented", FileID: fileA}, {Code: "invented", FileID: fileB}})
+	b.setList([]roam.CustomEmoji{{Code: "invented", FileID: fileA}, {Code: "invented", FileID: fileB}, {Code: "invented", FileID: fileA}})
+	if _, ok := b.listed[":invented:"]; ok {
+		t.Error("a code the list gives two pictures was listed")
+	}
 	b.learn("chat-b", 1, map[string]string{":invented:": fileB})
-	for chat, want := range map[string]string{"chat-a": fileA, "chat-b": fileB, "chat-new": fileA} {
-		if id, _ := b.file(chat, ":invented:"); id != want {
-			t.Errorf("%s: %s, want %s", chat, id, want)
+	if id, ok := b.file("chat-b", ":invented:"); !ok || id != fileB {
+		t.Errorf("chat-b: %s %v, want its own", id, ok)
+	}
+	for _, chat := range []string{"chat-a", "chat-new"} {
+		if id, ok := b.file(chat, ":invented:"); ok {
+			t.Errorf("%s: %s for a code two workspaces share", chat, id)
 		}
 	}
-	// A fresh list never takes a Chat's own code away.
-	b.setList([]roam.CustomEmoji{{Code: "invented", FileID: fileC}})
+	// A list with one picture for the code answers a Chat with none, until
+	// another Chat's reaction names a different picture for it.
+	b.setList([]roam.CustomEmoji{{Code: "invented", FileID: fileB}})
+	if id, _ := b.file("chat-a", ":invented:"); id != fileB {
+		t.Errorf("chat-a with one listed picture: %s", id)
+	}
+	b.learn("chat-c", 1, map[string]string{":invented:": fileC})
+	if id, ok := b.file("chat-a", ":invented:"); ok {
+		t.Errorf("chat-a after another Chat named a second picture: %s", id)
+	}
 	if id, _ := b.file("chat-b", ":invented:"); id != fileB {
 		t.Errorf("chat-b after a new list: %s", id)
-	}
-	if id, _ := b.file("chat-a", ":invented:"); id != fileC {
-		t.Errorf("chat-a after a new list: %s", id)
 	}
 	// A Chat's newer reaction replaces its older code.
 	b.learn("chat-b", 2, map[string]string{":invented:": fileA})
 	if id, _ := b.file("chat-b", ":invented:"); id != fileA {
 		t.Errorf("chat-b after a newer reaction: %s", id)
+	}
+	// A code one workspace has still answers everywhere.
+	b.setList([]roam.CustomEmoji{{Code: "solo", FileID: fileA}})
+	if id, ok := b.file("chat-new", ":solo:"); !ok || id != fileA {
+		t.Errorf("one workspace's code: %s %v", id, ok)
 	}
 }
 
@@ -157,7 +173,7 @@ func TestPageReactionsTakeThePagesChat(t *testing.T) {
 // The book survives a save and a load.
 func TestEmojiBookRoundTrips(t *testing.T) {
 	meta := &UserLoginMetadata{Email: "invented@example.invalid"}
-	meta.CustomEmoji.setList([]roam.CustomEmoji{{Code: "invented", FileID: fileA}})
+	meta.CustomEmoji.setList([]roam.CustomEmoji{{Code: "listed", FileID: fileA}, {Code: "invented", FileID: fileA}})
 	meta.CustomEmoji.learn("chat-b", 1, map[string]string{":invented:": fileB})
 	data, err := json.Marshal(meta)
 	if err != nil {
@@ -167,8 +183,11 @@ func TestEmojiBookRoundTrips(t *testing.T) {
 	if err := json.Unmarshal(data, &back); err != nil {
 		t.Fatal(err)
 	}
-	if id, _ := back.CustomEmoji.file("chat-a", ":invented:"); id != fileA {
+	if id, _ := back.CustomEmoji.file("chat-a", ":listed:"); id != fileA {
 		t.Errorf("the listed code after a load: %s", id)
+	}
+	if id, ok := back.CustomEmoji.file("chat-a", ":invented:"); ok {
+		t.Errorf("a code two workspaces share after a load: %s", id)
 	}
 	if id, _ := back.CustomEmoji.file("chat-b", ":invented:"); id != fileB {
 		t.Errorf("the Chat's code after a load: %s", id)
