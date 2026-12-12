@@ -119,6 +119,11 @@ func TestFileGetGivesAKnownEmojisPictureWithNoImage(t *testing.T) {
 			t.Errorf("file.get of %s: %q, want no_file", what, code)
 		}
 	}
+	// A Chat the account doesn't hold answers no_file, though the Session
+	// knows the emoji.
+	if _, code := h.call("file.get", map[string]any{"chat": "fake##" + fakeAccount + "##invented-missing@fake", "emoji": ":invented:"}); code != protocol.CodeNoFile {
+		t.Errorf("file.get in a Chat the account doesn't hold: %q", code)
+	}
 	// With an image, an emoji no reaction in the Chat has answers no_file,
 	// as before.
 	if _, code := h.call("file.get", map[string]any{"chat": groupID, "emoji": ":invented:", "image": f["image"]}); code != protocol.CodeNoFile {

@@ -3068,15 +3068,21 @@ func (s *Service) memberAvatarGet(ctx context.Context, sl *slot, chat, member, n
 // With no name it fetches the picture the emoji has in the Chat now, and
 // answers its image too, so a caller can draw an emoji it offers before
 // any reaction in the Chat has it. The key must then be stored on a
-// reaction in the Chat, or be one the Session knows there (CustomEmoji),
-// as react would take it.
+// reaction in the Chat, or be one the Session knows in a Chat the account
+// holds (CustomEmoji), as react would take it.
 func (s *Service) emojiGet(ctx context.Context, sl *slot, chat, key, name string) (any, error) {
 	in, err := sl.st.HasReactionKey(chat, key)
 	if err != nil {
 		return nil, err
 	}
 	if !in && name == "" {
-		if ce, ok := takesCustomEmoji(sl.sess); ok && ce.OwnsCustomEmoji(key) {
+		// Only a Chat the account holds: the Session's lookup answers for
+		// any Chat ID.
+		c, err := sl.st.GetChat(chat)
+		if err != nil {
+			return nil, err
+		}
+		if ce, ok := takesCustomEmoji(sl.sess); ok && c != nil && ce.OwnsCustomEmoji(key) {
 			if in, err = ce.KnowsCustomEmoji(ctx, chat, key); err != nil {
 				return nil, err
 			}
