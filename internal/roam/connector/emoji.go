@@ -145,8 +145,13 @@ func (e *learnedEmoji) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, (*plain)(e))
 }
 
+// emojiBookJSON keeps the list under "list". A login saved before shared
+// codes were left out kept the list's first pick for each under "listed",
+// which is read as no list at all: the list is asked for again at sign-in,
+// and until then only a Chat's own reactions answer, so no write goes out
+// on an old guess.
 type emojiBookJSON struct {
-	Listed map[string]string                  `json:"listed,omitempty"`
+	Listed map[string]string                  `json:"list,omitempty"`
 	Chats  map[string]map[string]learnedEmoji `json:"chats,omitempty"`
 }
 
@@ -171,21 +176,25 @@ func (b *emojiBook) UnmarshalJSON(data []byte) error {
 // maxCustomEmoji. A code the list gives two pictures, one in each of two
 // workspaces, is left out. It reports whether anything changed.
 func (b *emojiBook) setList(list []roam.CustomEmoji) bool {
-	next, shared := map[string]string{}, map[string]bool{}
+	first, shared := map[string]string{}, map[string]bool{}
 	for _, e := range list {
 		key := emojiKey(e.Code)
-		if key == "" || !validFileID(e.FileID) || shared[key] {
+		if key == "" || !validFileID(e.FileID) {
 			continue
 		}
-		if id, ok := next[key]; ok {
-			if id != e.FileID {
-				delete(next, key)
-				shared[key] = true
-			}
-			continue
+		if id, ok := first[key]; !ok {
+			first[key] = e.FileID
+		} else if id != e.FileID {
+			shared[key] = true
 		}
-		if len(next) < maxCustomEmoji {
-			next[key] = e.FileID
+	}
+	next := map[string]string{}
+	for _, e := range list {
+		if len(next) >= maxCustomEmoji {
+			break
+		}
+		if key := emojiKey(e.Code); first[key] != "" && !shared[key] {
+			next[key] = first[key]
 		}
 	}
 	b.mu.Lock()

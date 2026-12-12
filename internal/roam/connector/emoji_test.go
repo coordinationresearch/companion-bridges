@@ -57,6 +57,44 @@ func TestEmojiBookPrefersTheChatsOwnCode(t *testing.T) {
 	}
 }
 
+// A code shared past the cap is still left out: the whole list is read
+// for a second picture before the cap applies.
+func TestEmojiBookFindsSharedCodesPastTheCap(t *testing.T) {
+	var b emojiBook
+	// The cap fills, :late: doesn't fit, :dup:'s second picture frees a
+	// place, and :late:'s second picture would take it.
+	list := []roam.CustomEmoji{{Code: "dup", FileID: fileA}}
+	for i := range maxCustomEmoji - 1 {
+		list = append(list, roam.CustomEmoji{Code: fmt.Sprintf("fill-%d", i), FileID: fileB})
+	}
+	list = append(list,
+		roam.CustomEmoji{Code: "late", FileID: fileA},
+		roam.CustomEmoji{Code: "dup", FileID: fileC},
+		roam.CustomEmoji{Code: "late", FileID: fileC})
+	b.setList(list)
+	for _, key := range []string{":late:", ":dup:"} {
+		if id, ok := b.file("chat", key); ok {
+			t.Errorf("%s, shared across the cap: %s", key, id)
+		}
+	}
+}
+
+// A login saved under the old rule kept the list's first pick for a
+// shared code under "listed"; it loads as no list, so no write goes out
+// on that guess before Roam's list is read again.
+func TestEmojiBookDropsTheOldList(t *testing.T) {
+	var b emojiBook
+	if err := json.Unmarshal([]byte(`{"listed":{":invented:":"`+fileA+`"},"chats":{"chat-b":{":invented:":"`+fileB+`"}}}`), &b); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := b.file("chat-a", ":invented:"); ok {
+		t.Errorf("the old list answered: %s", id)
+	}
+	if id, _ := b.file("chat-b", ":invented:"); id != fileB {
+		t.Errorf("the Chat's own code after loading an old save: %s", id)
+	}
+}
+
 // A fresh list replaces the kept one whole, so a code it no longer has
 // goes and a new one always fits, up to the cap.
 func TestEmojiBookListReplacesAndCaps(t *testing.T) {
