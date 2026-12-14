@@ -1258,8 +1258,18 @@ the Owner's decision of 2026-11-24.
   false when the delete failed. They may have seen it, or may see that a
   message was deleted. No `opening` means none arrived in time, as for a
   conversation that was there before.
-- From the call on, a failure is `unsure`, never `not_done`, since the
-  connector may have sent.
+- From the call on, a failure is `unsure`, since the connector may have
+  sent, except when LinkedIn refused the one request that makes the
+  conversation and sends "New chat": a 4xx or LinkedIn's 999. That answers
+  `not_done` with `result.refusal`: `reason` is `refused` (such as someone
+  the account may not message), `rate_limited` (429), `signed_out` (401) or
+  `blocked` (999), with LinkedIn's `status` and, when it is a plain token,
+  its `code`. The same key asked again gives the same answer and doesn't
+  reach LinkedIn. A 3xx or 5xx, a timeout and a lost connection stay
+  `unsure`.
+
+      answer    {"method": "chats.create", "status": "not_done",
+                 "result": {"refusal": {"reason": "refused", "status": 403}}}
 - The Chat it gives is recorded in the account's `messages.db` as one a
   `chats.create` gave, and `send`, `react`, `unreact`, `edit`, `delete` and
   `markRead` reach it after that, whether the conversation was new or not.

@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"go.mau.fi/mautrix-linkedin/pkg/linkedingo"
 	"go.mau.fi/util/ptr"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -62,6 +65,9 @@ func (c *liMaker) CreateChatWithGhost(ctx context.Context, ghost *bridgev2.Ghost
 	case liFailing:
 		return nil, errors.New("fixture timeout")
 	}
+	if err, ok := liRefusals[string(ghost.ID)]; ok {
+		return nil, err
+	}
 	key := networkid.PortalKey{ID: networkid.PortalID("urn:li:msg_conversation:" + string(ghost.ID)), Receiver: xAccount}
 	if ghost.ID == liNew {
 		c.conn.mu.Lock()
@@ -85,6 +91,32 @@ func (c *liMaker) CreateChatWithGhost(ctx context.Context, ghost *bridgev2.Ghost
 			MemberMap: bridgev2.ChatMemberMap{xAccount: c.member(xAccount), ghost.ID: c.member(ghost.ID)},
 		}},
 	}, nil
+}
+
+// liRefused is an invented profile ID whose create the fixture fails with
+// err, wrapped as the connector wraps a failed create.
+func liRefused(tag string) string {
+	return (liPrefix + tag + strings.Repeat("0", len(liFailing)))[:len(liFailing)]
+}
+
+const liPrefix = "ACoAAInvented"
+
+func liCreateError(err error) error {
+	return fmt.Errorf("%w: %w", bridgev2.RespError(mautrix.MUnknown.WithMessage("LinkedIn rejected the request")), fmt.Errorf("failed to create dm chat: %w", err))
+}
+
+// liRefusals are the errors the fixture's create gives, by member.
+var liRefusals = map[string]error{
+	liRefused("R403"):    liCreateError(&linkedingo.ResponseError{StatusCode: 403, Code: "FIXTURE_CANT_MESSAGE"}),
+	liRefused("R400"):    liCreateError(&linkedingo.ResponseError{StatusCode: 400}),
+	liRefused("R429"):    liCreateError(&linkedingo.ResponseError{StatusCode: 429}),
+	liRefused("R401"):    liCreateError(&linkedingo.ResponseError{StatusCode: 401}),
+	liRefused("R999"):    liCreateError(&linkedingo.ResponseError{StatusCode: 999}),
+	liRefused("R500"):    liCreateError(&linkedingo.ResponseError{StatusCode: 500}),
+	liRefused("R302"):    liCreateError(&linkedingo.ResponseError{StatusCode: 302}),
+	liRefused("Late"):    liCreateError(context.DeadlineExceeded),
+	liRefused("Wire"):    liCreateError(&url.Error{Op: "Post", URL: "https://fixture.invalid", Err: errors.New("fixture reset")}),
+	liRefused("BadCode"): liCreateError(&linkedingo.ResponseError{StatusCode: 403, Code: "fixture code\nwith a line"}),
 }
 
 func (c *liMaker) CreateGroup(ctx context.Context, params *bridgev2.GroupCreateParams) (*bridgev2.CreateChatResponse, error) {
@@ -376,5 +408,44 @@ func TestLinkedInReplyHasItsQuote(t *testing.T) {
 	}
 	if len(client.quoted) != 1 || client.quoted[0] != "fixture from them" {
 		t.Errorf("the connector quoted %q", client.quoted)
+	}
+}
+
+// A create LinkedIn answered with a refusal sent nothing: its one request
+// makes the conversation and its "New chat" together, and LinkedIn refused
+// it. It answers not_done with why, and is never asked of LinkedIn again.
+// Anything short of LinkedIn's own 4xx or 999 stays unsure.
+func TestLinkedInChatsCreateRefused(t *testing.T) {
+	h := liSignedIn(t)
+	for _, c := range []struct {
+		tag, reason string
+		status      float64
+		code        any
+	}{
+		{"R403", core.RefusalRefused, 403, "FIXTURE_CANT_MESSAGE"},
+		{"R400", core.RefusalRefused, 400, nil},
+		{"R429", core.RefusalRateLimited, 429, nil},
+		{"R401", core.RefusalSignedOut, 401, nil},
+		{"R999", core.RefusalBlocked, 999, nil},
+		{"BadCode", core.RefusalRefused, 403, nil},
+	} {
+		params := map[string]any{"account": liAccountID, "key": "refused-" + c.tag, "members": []string{liRefused(c.tag)}}
+		for try := 0; try < 2; try++ {
+			res := h.ok("chats.create", params)
+			result, _ := res["result"].(map[string]any)
+			refusal, _ := result["refusal"].(map[string]any)
+			if res["status"] != core.StatusNotDone || refusal["reason"] != c.reason || refusal["status"] != c.status || refusal["code"] != c.code {
+				t.Fatalf("%s, try %d: %v", c.tag, try, res)
+			}
+		}
+		if n := h.countWritten("start " + liRefused(c.tag)); n != 1 {
+			t.Fatalf("%s reached LinkedIn %d times", c.tag, n)
+		}
+	}
+	for _, tag := range []string{"R500", "R302", "Late", "Wire"} {
+		res := h.ok("chats.create", map[string]any{"account": liAccountID, "key": "unsure-" + tag, "members": []string{liRefused(tag)}})
+		if res["status"] != core.StatusUnsure {
+			t.Fatalf("%s: %v", tag, res)
+		}
 	}
 }
