@@ -486,6 +486,21 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 				opening["part"] = o.Part
 			}
 			result["opening"] = opening
+			// An opening the Network removed is stored as removed, as
+			// messages.delete stores its own: bridgev2 dropped its record
+			// with the removal, so the Network's echo finds nothing to
+			// remove, and the Chat kept showing "New chat" here though
+			// LinkedIn showed it deleted (the Owner's TJ invites,
+			// 2026-12-13).
+			if o.Deleted {
+				parts, err := sl.st.MarkGoneByID(made.Chat, o.ID)
+				if err != nil {
+					s.logf("a removed opening was not stored")
+				}
+				for _, part := range parts {
+					sl.MessageGone(made.Chat, o.ID, part)
+				}
+			}
 		}
 		if err := s.writes.Finish(sl.network, account, p.Key, store.WriteDone, result); err != nil {
 			return nil, err
