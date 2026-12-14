@@ -11,13 +11,13 @@ require (
 	go.mau.fi/mautrix-linkedin v0.2611.1-0.20261126134637-a83107d828d3
 	go.mau.fi/mautrix-meta v0.2611.1-0.20261126163501-16724d697cdc
 	go.mau.fi/mautrix-slack v0.2611.1-0.20261126200800-a951948d7fdb
-	go.mau.fi/mautrix-twitter v0.2609.1-0.20261126115442-0528b9d44f96
+	go.mau.fi/mautrix-twitter v0.2609.1-0.20261209210330-b8c0da7be1c9
 	go.mau.fi/mautrix-whatsapp v0.2611.1-0.20261126161544-9feca1ad0afe
 	go.mau.fi/util v0.11.2-0.20261124193158-ca7820d78067
 	go.mau.fi/whatsmeow v0.0.0-20261125185702-10b99a98616e
 	golang.org/x/net v0.62.0
 	gopkg.in/yaml.v3 v3.0.1
-	maunium.net/go/mautrix v0.33.1-0.20261125114131-b1b4ee3b87d9
+	maunium.net/go/mautrix v0.33.1-0.20261201134405-8ab817763b0e
 	modernc.org/sqlite v1.62.0
 )
 
