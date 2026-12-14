@@ -54,6 +54,9 @@ type fakeMaker struct {
 	checkErr error
 	makeErr  error
 	made     int
+	// opening: the connector's own message the create puts in the new
+	// Chat and the answer names, removed when openingGone.
+	opening, openingGone bool
 }
 
 type makerSess struct {
@@ -89,7 +92,16 @@ func (s makerSess) CreateChat(_ context.Context, members []string, name string) 
 		return Created{}, s.m.makeErr
 	}
 	chat := "group-" + strconv.Itoa(s.m.made) + "@fake"
-	return Created{Chat: chat}, s.m.st.EnsureChat(chat, "", "group")
+	if err := s.m.st.EnsureChat(chat, "", "group"); err != nil {
+		return Created{}, err
+	}
+	if !s.m.opening {
+		return Created{Chat: chat}, nil
+	}
+	if _, err := s.m.st.InsertMessages([]store.Message{{Chat: chat, ID: "opening", Ref: "$opening", Sender: fakeAccount, FromMe: true, TS: 1000, Kind: "text", Text: "New chat"}}, false); err != nil {
+		return Created{}, err
+	}
+	return Created{Chat: chat, Opening: &Opening{ID: "opening", Deleted: s.m.openingGone}}, nil
 }
 
 func anyChatHarness(t *testing.T, net anyChatNet) *harness {
@@ -328,5 +340,27 @@ func TestCreatedChatsNeedsAMemberCheck(t *testing.T) {
 	}
 	if m.made != 0 || m.asked != 0 {
 		t.Fatalf("the Network was asked: %d made, %d checked", m.made, m.asked)
+	}
+}
+
+// The connector's opening that the create removed is stored as removed, so
+// the Chat no longer shows "New chat" where the Network shows it deleted;
+// one it couldn't remove stays as it is (the Owner's TJ invites, 2026-12-13).
+func TestChatsCreateStoresARemovedOpeningAsGone(t *testing.T) {
+	for _, gone := range []bool{true, false} {
+		m := &fakeMaker{opening: true, openingGone: gone}
+		h := anyChatHarness(t, anyChatNet{writes: WritesAnyChat, maker: m})
+		res := h.ok("chats.create", map[string]any{"account": "fake:" + fakeAccount, "key": "k", "members": []string{"+15555550124", "+15555550125"}, "name": "Test Group"})
+		opening, _ := res["result"].(map[string]any)["opening"].(map[string]any)
+		if res["status"] != StatusDone || opening["message"] != "opening" || opening["deleted"] != gone {
+			t.Fatalf("gone %v: %v", gone, res)
+		}
+		msgs, err := m.st.Page("group-1@fake", nil, 10)
+		if err != nil || len(msgs) != 1 {
+			t.Fatalf("gone %v: %v %v", gone, msgs, err)
+		}
+		if msgs[0].Gone != gone || (gone && msgs[0].Text != "") {
+			t.Errorf("gone %v: the stored opening is %+v", gone, msgs[0])
+		}
 	}
 }
