@@ -1263,8 +1263,8 @@ the Owner's decision of 2026-11-24.
   conversation and sends "New chat": a 4xx or LinkedIn's 999. That answers
   `not_done` with `result.refusal`: `reason` is `refused` (such as someone
   the account may not message), `rate_limited` (429), `signed_out` (401) or
-  `blocked` (999), with LinkedIn's `status` and, when it is a plain token,
-  its `code`. The same key asked again gives the same answer and doesn't
+  `blocked` (999), with LinkedIn's `status`; LinkedIn's own error code isn't
+  kept, since it could hold an ID. The same key asked again gives the same answer and doesn't
   reach LinkedIn. A 3xx or 5xx, a timeout and a lost connection stay
   `unsure`.
 

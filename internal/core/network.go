@@ -223,12 +223,12 @@ func (e *NotSentError) Unwrap() error { return e.Err }
 func NotSent(err error) error { return &NotSentError{Err: err} }
 
 // Refusal is why a Network answered a write with a refusal: Reason is one of
-// the Refusal reasons, Status the Network's own status for it and Code its
-// own error token, each omitted when it gave none.
+// the Refusal reasons, and Status the Network's own status for it, omitted
+// when it gave none. The Network's own error text isn't kept, since it could
+// hold an ID.
 type Refusal struct {
 	Reason string `json:"reason"`
 	Status int    `json:"status,omitempty"`
-	Code   string `json:"code,omitempty"`
 }
 
 // Refusal reasons. RefusalRefused is about the request, such as a person

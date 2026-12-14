@@ -118,7 +118,7 @@ func (LinkedIn) ValidMember(user networkid.UserID) bool {
 // and a ResponseError comes only from a status LinkedIn answered: a 4xx or
 // its 999 is a refusal of that request, so nothing was sent. A 3xx or 5xx,
 // a timeout, a transport error and a body that didn't decode stay unsure.
-// LinkedIn's error code goes along only when it is a plain token.
+// LinkedIn's own error code isn't kept: it could hold an ID.
 func (LinkedIn) CreateRefused(err error) (core.Refusal, bool) {
 	var re *linkedingo.ResponseError
 	if !errors.As(err, &re) {
@@ -137,26 +137,11 @@ func (LinkedIn) CreateRefused(err error) (core.Refusal, bool) {
 	default:
 		return core.Refusal{}, false
 	}
-	if plainToken(re.Code) {
-		r.Code = re.Code
-	}
 	return r, true
 }
 
 // linkedInBlockedStatus is the status LinkedIn answers a request it blocks.
 const linkedInBlockedStatus = 999
-
-func plainToken(s string) bool {
-	if s == "" || len(s) > 64 {
-		return false
-	}
-	for _, c := range s {
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.ContainsRune("_.$-", c)) {
-			return false
-		}
-	}
-	return true
-}
 
 // OpeningText is what the connector sends as the account to make a
 // conversation that did not exist: LinkedIn makes one only by sending into
