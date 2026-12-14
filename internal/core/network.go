@@ -209,14 +209,48 @@ func keepsSeveralReactions(sess Session) bool {
 }
 
 // NotSentError wraps a failure where the Network is sure nothing was sent.
-// Any other error from a write leaves the outcome unsure.
-type NotSentError struct{ Err error }
+// Any other error from a write leaves the outcome unsure. Refusal, when set,
+// says why the Network refused it.
+type NotSentError struct {
+	Err     error
+	Refusal *Refusal
+}
 
 func (e *NotSentError) Error() string { return "not sent: " + e.Err.Error() }
 func (e *NotSentError) Unwrap() error { return e.Err }
 
 // NotSent marks err as a sure failure.
 func NotSent(err error) error { return &NotSentError{Err: err} }
+
+// Refusal is why a Network answered a write with a refusal: Reason is one of
+// the Refusal reasons, and Status the Network's own status for it, omitted
+// when it gave none. The Network's own error text isn't kept, since it could
+// hold an ID.
+type Refusal struct {
+	Reason string `json:"reason"`
+	Status int    `json:"status,omitempty"`
+}
+
+// Refusal reasons. RefusalRefused is about the request, such as a person
+// the account may not message; the other three are about the account.
+const (
+	RefusalRefused     = "refused"
+	RefusalRateLimited = "rate_limited"
+	RefusalBlocked     = "blocked"
+	RefusalSignedOut   = "signed_out"
+)
+
+// NotSentFor marks err as a sure failure the Network refused, for r.
+func NotSentFor(err error, r Refusal) error { return &NotSentError{Err: err, Refusal: &r} }
+
+// RefusalOf is why a sure failure was refused, or nil.
+func RefusalOf(err error) *Refusal {
+	var ns *NotSentError
+	if errors.As(err, &ns) {
+		return ns.Refusal
+	}
+	return nil
+}
 
 // IsNotSent reports whether err is a sure failure.
 func IsNotSent(err error) bool {

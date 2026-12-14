@@ -2,10 +2,13 @@ package bridge
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"time"
 
 	linkedin "go.mau.fi/mautrix-linkedin/pkg/connector"
+	"go.mau.fi/mautrix-linkedin/pkg/linkedingo"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 
@@ -109,6 +112,36 @@ func (LinkedIn) ValidMember(user networkid.UserID) bool {
 	}
 	return true
 }
+
+// CreateRefused reads a create's error. The connector makes a conversation
+// with one request, which also sends its "New chat" (linkedingo NewChat),
+// and a ResponseError comes only from a status LinkedIn answered: a 4xx or
+// its 999 is a refusal of that request, so nothing was sent. A 3xx or 5xx,
+// a timeout, a transport error and a body that didn't decode stay unsure.
+// LinkedIn's own error code isn't kept: it could hold an ID.
+func (LinkedIn) CreateRefused(err error) (core.Refusal, bool) {
+	var re *linkedingo.ResponseError
+	if !errors.As(err, &re) {
+		return core.Refusal{}, false
+	}
+	r := core.Refusal{Status: re.StatusCode}
+	switch {
+	case re.StatusCode == http.StatusUnauthorized:
+		r.Reason = core.RefusalSignedOut
+	case re.StatusCode == http.StatusTooManyRequests:
+		r.Reason = core.RefusalRateLimited
+	case re.StatusCode == linkedInBlockedStatus:
+		r.Reason = core.RefusalBlocked
+	case re.StatusCode >= 400 && re.StatusCode < 500:
+		r.Reason = core.RefusalRefused
+	default:
+		return core.Refusal{}, false
+	}
+	return r, true
+}
+
+// linkedInBlockedStatus is the status LinkedIn answers a request it blocks.
+const linkedInBlockedStatus = 999
 
 // OpeningText is what the connector sends as the account to make a
 // conversation that did not exist: LinkedIn makes one only by sending into

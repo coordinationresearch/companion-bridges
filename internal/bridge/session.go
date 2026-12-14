@@ -159,6 +159,14 @@ func sendsIntoRequests(ad Adapter) bool {
 	return ok && r.SendsIntoRequests()
 }
 
+// CreateRefuser is a CreatedChatWriter that can tell, from the error its
+// connector's create gave, that the Network answered the one request that
+// could have sent anything with a refusal, so nothing was sent. It answers
+// false for anything else, which stays unsure.
+type CreateRefuser interface {
+	CreateRefused(err error) (core.Refusal, bool)
+}
+
 // CreatedChatWriter is an Adapter whose Network lets writes reach, besides
 // the own Chat, a one-to-one Chat chats.create gave (decision 39 of
 // 2026-11-24). LinkedIn is one.
@@ -2167,7 +2175,13 @@ func (s *Session) CreateChat(ctx context.Context, members []string, name string)
 		resp, err = api.CreateChatWithGhost(ctx, ghost)
 		if err != nil {
 			if onCreated {
-				// The connector may have sent its opening message first.
+				// The connector may have sent its opening message first,
+				// unless the Network refused the request that sends it.
+				if r, ok := created.(CreateRefuser); ok {
+					if refusal, sure := r.CreateRefused(err); sure {
+						return core.Created{}, core.NotSentFor(err, refusal)
+					}
+				}
 				return core.Created{}, err
 			}
 			return core.Created{}, core.NotSent(err)

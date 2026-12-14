@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -506,7 +507,15 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 			return nil, err
 		}
 	case IsNotSent(runErr):
-		if err := s.writes.Finish(sl.network, account, p.Key, store.WriteNotDone, nil); err != nil {
+		// A refusal is kept with the outcome, so the same key asked again
+		// says why too. The log line holds only the reason and status, since
+		// a code LinkedIn gives could hold an ID.
+		var result any
+		if r := RefusalOf(runErr); r != nil {
+			result = map[string]any{"refusal": r}
+			s.logf(fmt.Sprintf("%s refused a create: %s %d", sl.network, r.Reason, r.Status))
+		}
+		if err := s.writes.Finish(sl.network, account, p.Key, store.WriteNotDone, result); err != nil {
 			return nil, err
 		}
 	default:
