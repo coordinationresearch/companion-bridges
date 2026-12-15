@@ -1237,6 +1237,20 @@ func (s *Store) SetContact(id, name string) error {
 // memberChats lists the Chats a person is a member of, through members_member.
 const memberChats = `SELECT DISTINCT chat FROM members WHERE member = ? ORDER BY chat`
 
+// IsMember reports whether user, a Network user ID, is a member other than
+// the account itself of any stored Chat. It is one lookup through
+// members_member, however many Chats the store holds.
+func (s *Store) IsMember(user string) (bool, error) {
+	var one int
+	switch err := s.db.QueryRow(`SELECT 1 FROM members WHERE member = ? AND is_self = 0 LIMIT 1`, user).Scan(&one); {
+	case err == sql.ErrNoRows:
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return true, nil
+}
+
 // RenameContact records a person's name and, when it changed, returns the
 // stored Chats the person is a member of, whose answers carry the name: a
 // one-to-one Chat the Network did not name takes it as its own. A name that
