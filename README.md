@@ -1087,13 +1087,23 @@ folder, and sends nothing anyone sees.
   the account. Several members with no `name`, more than 20, or a `name`
   that is blank, has a control character or runs past 100 characters
   answers `bad_request`.
-- Each member is a `user` that `contacts.check` answered with `on_network`
-  true since the program started, or a number in E.164, which the program
-  checks then under the same limit. Anything else, and a number not on
-  WhatsApp, answers `bad_request`. A user ID no check answered is refused
-  before any number goes out. After a restart no user ID is known, so a
-  caller passes the number, or checks it again, and either counts against
-  the hour. A key seen before the restart still answers what it did.
+- Each member is one of three things. A `user` that `contacts.check`
+  answered with `on_network` true since the program started. The `id` of a
+  member, other than the account, of any Chat the account's store holds, as
+  `chats.get` lists it, such as a group's member known only by a `lid-` ID
+  with no number; this checks no number and counts nothing. Or a number in
+  E.164, which the program checks then under the same limit. Anything else,
+  and a number not on WhatsApp, answers `bad_request`, and an unknown user ID
+  is refused before any number goes out. The store outlives the program, so
+  a member's ID still works after a restart, but a user ID only a check
+  answered does not: a caller passes the number, or checks it again, and
+  either counts against the hour. A key seen before the restart still
+  answers what it did.
+- A one-to-one Chat by a `lid-` ID is the same Chat a create by that
+  person's number gives: WhatsApp's connector keys every new one-to-one
+  Chat by the hidden ID. An older Chat still keyed by the number, which the
+  connector moves to the hidden ID at start when it knows that ID, or on
+  that Chat's next message, is a second Chat until then, by either input.
 - `result.chat` is the Chat ID every other method takes, so `send` can follow.
 - The key answers as `send`'s does in `send.status`. A key seen before
   answers what it did and checks and makes nothing, so a retry never makes

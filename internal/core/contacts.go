@@ -122,8 +122,9 @@ type checkBook struct {
 type accountChecks struct {
 	// answers is the Network's answer about each number, and when it came.
 	answers map[string]checkAnswer
-	// users holds every user ID a check answered as on the Network. Only
-	// these, and numbers a check answers, may be members in chats.create.
+	// users holds every user ID a check answered as on the Network. These,
+	// the members of stored Chats, and numbers a check answers may be
+	// members in chats.create.
 	users map[string]bool
 }
 
@@ -345,8 +346,9 @@ func createRequest(members []string, name *string) string {
 
 // chatsCreate makes or finds the one-to-one Chat with one member, or makes a
 // new group with a name, under a write key. On a Network whose writes reach
-// any Chat (WhatsApp), each member is a user ID a contacts.check answered, or
-// a number in E.164 that a check answers now. On one whose writes reach the
+// any Chat (WhatsApp), each member is a user ID a contacts.check answered or
+// a member of a stored Chat holds, or a number in E.164 that a check answers
+// now. On one whose writes reach the
 // Chats chats.create gave (LinkedIn), it is the one-to-one Chat alone, with
 // one user ID the Session's ValidMember takes, and the answer names the
 // connector's opening message when one showed.
@@ -434,10 +436,20 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 		}
 		return writeStatus(w), nil
 	}
-	// A user ID no check answered is refused before any number goes out.
+	// A user ID is one a check answered, or a member of a Chat the store
+	// holds, such as a group's member known only by a hidden ID with no
+	// number. Any other is refused before any number goes out. The store
+	// outlives the run, so a member stays known across a restart.
 	id := accountID(sl.network, account)
 	for _, m := range members {
-		if checker != nil && !IsE164(m) && !s.checks.checked(id, m) {
+		if checker == nil || IsE164(m) || s.checks.checked(id, m) {
+			continue
+		}
+		known, err := sl.st.IsMember(m)
+		if err != nil {
+			return nil, err
+		}
+		if !known {
 			return nil, protocol.Err(protocol.CodeBadRequest)
 		}
 	}

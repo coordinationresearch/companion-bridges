@@ -212,3 +212,26 @@ func TestRenameFindsChatsByMemberIndex(t *testing.T) {
 		t.Fatalf("the lookup's plan reads every membership:\n%s", plan)
 	}
 }
+
+// IsMember finds a person among any stored Chat's members, not the account
+// itself, and not once they leave.
+func TestIsMember(t *testing.T) {
+	s := openTemp(t)
+	if err := s.EnsureChat(membersGroup, "15555550100", "group"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetMembers(membersGroup, []Member{{ID: "lid-123456789012345"}, {ID: "15555550100", Self: true}}); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"lid-123456789012345": true, "15555550100": false, "lid-999999999999999": false, "": false} {
+		if got, err := s.IsMember(id); err != nil || got != want {
+			t.Errorf("IsMember(%q) = %v %v, want %v", id, got, err, want)
+		}
+	}
+	if _, err := s.RemoveMember(membersGroup, Member{ID: "lid-123456789012345"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.IsMember("lid-123456789012345"); err != nil || got {
+		t.Errorf("a member who left: %v %v", got, err)
+	}
+}

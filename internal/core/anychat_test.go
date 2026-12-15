@@ -54,6 +54,9 @@ type fakeMaker struct {
 	checkErr error
 	makeErr  error
 	made     int
+	// members and name are what the last CreateChat was asked to make.
+	members []string
+	name    string
 	// opening: the connector's own message the create puts in the new
 	// Chat and the answer names, removed when openingGone.
 	opening, openingGone bool
@@ -88,6 +91,7 @@ func (s makerSess) CreateChat(_ context.Context, members []string, name string) 
 	s.m.mu.Lock()
 	defer s.m.mu.Unlock()
 	s.m.made++
+	s.m.members, s.m.name = append([]string(nil), members...), name
 	if s.m.makeErr != nil {
 		return Created{}, s.m.makeErr
 	}
@@ -362,5 +366,77 @@ func TestChatsCreateStoresARemovedOpeningAsGone(t *testing.T) {
 		if msgs[0].Gone != gone || (gone && msgs[0].Text != "") {
 			t.Errorf("gone %v: the stored opening is %+v", gone, msgs[0])
 		}
+	}
+}
+
+// A group's member known only by a hidden ID, with no number, starts the
+// one-to-one Chat from the store's member list: no number is checked and
+// nothing is sent. An ID no check answered and no stored Chat holds, and the
+// account's own ID, are refused before anything goes out. A number still goes
+// through a check. The store outlives the run, so after a restart the member
+// is still known though no check is.
+func TestChatsCreateTakesAStoredMember(t *testing.T) {
+	const (
+		group  = "120363000000000001@fake"
+		member = "lid-123456789012345"
+	)
+	m := &fakeMaker{}
+	net := anyChatNet{writes: WritesAnyChat, maker: m}
+	h := anyChatHarness(t, net)
+	st := h.svc.slotFor("fake", fakeAccount).st
+	must(t, st.EnsureChat(group, fakeAccount, "group"))
+	if _, err := st.SetMembers(group, []store.Member{{ID: member}, {ID: fakeAccount, Self: true}}); err != nil {
+		t.Fatal(err)
+	}
+	create := func(h *harness, key, who string) (map[string]any, string) {
+		return h.call("chats.create", map[string]any{"account": "fake:" + fakeAccount, "key": key, "members": []string{who}})
+	}
+	sends := h.fake.called("send")
+
+	res, code := create(h, "member", member)
+	if code != "" || res["status"] != StatusDone {
+		t.Fatalf("a stored member: %v %q", res, code)
+	}
+	if m.made != 1 || len(m.members) != 1 || m.members[0] != member || m.name != "" {
+		t.Fatalf("made %d, asked for %v %q", m.made, m.members, m.name)
+	}
+	if m.asked != 0 {
+		t.Errorf("the Network was asked about %d numbers", m.asked)
+	}
+	if h.fake.called("send") != sends {
+		t.Errorf("the create sent something: %v", h.fake.calls)
+	}
+	if msgs, err := m.st.Page("group-1@fake", nil, 10); err != nil || len(msgs) != 0 {
+		t.Errorf("the new Chat holds %v %v", msgs, err)
+	}
+
+	for _, who := range []string{"lid-999999999999999", fakeAccount} {
+		if _, code := create(h, "refused-"+who, who); code != protocol.CodeBadRequest {
+			t.Errorf("%s answered %q, want bad_request", who, code)
+		}
+	}
+	if m.made != 1 || m.asked != 0 {
+		t.Fatalf("a refused ID reached the Network: %d made, %d checked", m.made, m.asked)
+	}
+
+	if res, code := create(h, "number", "+15555550124"); code != "" || res["status"] != StatusDone {
+		t.Fatalf("a number: %v %q", res, code)
+	}
+	if m.asked != 1 || m.members[0] != "15555550124" {
+		t.Errorf("a number: %d checked, made with %v", m.asked, m.members)
+	}
+
+	h.svc.Close()
+	net.fakeNet = h.fake
+	again, _ := otherChatWithOwnMessage(t, net, h.fake, h.dir)
+	if res, code := create(again, "after-restart", member); code != "" || res["status"] != StatusDone {
+		t.Fatalf("a stored member after a restart: %v %q", res, code)
+	}
+	if m.asked != 1 || m.members[0] != member {
+		t.Errorf("after a restart: %d checked, made with %v", m.asked, m.members)
+	}
+	// A user ID a check answered before the restart is not known after it.
+	if _, code := create(again, "checked-before", "15555550124"); code != protocol.CodeBadRequest {
+		t.Errorf("a user ID checked before the restart answered %q", code)
 	}
 }
