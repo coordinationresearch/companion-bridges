@@ -138,7 +138,8 @@ func TestXReactionNeverAcceptsAMessageRequest(t *testing.T) {
 // A read mark reaches an X Chat that is a message request, and accepts
 // nothing: the connector gets the receipt, no accept, and bridgev2 still
 // holds the Chat as a request. chats.get says writable false and readable
-// true, and every other write stays refused.
+// true, and every write but a text send, which accepts the request
+// (TestXSendAcceptsAMessageRequest), stays refused.
 func TestXReadMarkReachesAMessageRequestAndAcceptsNothing(t *testing.T) {
 	h := xSignedInWithChats(t)
 	kc := recordKeys(h)
@@ -160,7 +161,7 @@ func TestXReadMarkReachesAMessageRequestAndAcceptsNothing(t *testing.T) {
 	if !sess.messageRequest(context.Background(), xGroupKey) {
 		t.Error("the read mark took the Chat out of the request")
 	}
-	for _, m := range []string{"send", "react", "edit", "delete"} {
+	for _, m := range []string{"react", "edit", "delete"} {
 		params := map[string]any{"chat": xGroupChat, "key": "x-mr-w-" + m, "text": "fixture", "message": "x-g-2", "emoji": "👍"}
 		if _, code := h.call(m, params); code != protocol.CodeNotOwnChat {
 			t.Errorf("%s in a message request answered %q", m, code)

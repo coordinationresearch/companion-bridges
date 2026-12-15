@@ -134,8 +134,9 @@ func writesAnyChat(ad Adapter) bool {
 
 // ExistingChatWriter is an Adapter whose Network lets writes reach any Chat
 // the Network has sent, as AnyChatWriter's do, but starts no Chat and checks
-// no numbers (decision of 2026-11-26). Instagram, Slack and X are three.
-// LinkedIn is one too, and a CreatedChatWriter, so it also starts Chats.
+// no numbers (decision of 2026-11-26). Instagram and Slack are two.
+// LinkedIn and X are ones too, and CreatedChatWriters, so they also start
+// Chats.
 type ExistingChatWriter interface {
 	WritesExistingChats() bool
 }
@@ -145,11 +146,12 @@ func writesExistingChats(ad Adapter) bool {
 	return ok && w.WritesExistingChats() && !writesAnyChat(ad)
 }
 
-// RequestTextSender is an Adapter whose connector accepts a message request
-// with a text message, in the one call that sends it, and whose Network may
-// take such a send (the Owner's decision of 2026-12-11). LinkedIn is the
-// one. Instagram and X accept a request with a separate call before the
-// message, which nothing here makes, so their requests stay shut.
+// RequestTextSender is an Adapter whose Network may take a text message
+// into a message request, which accepts it. LinkedIn's connector accepts a
+// request with the message itself, in the one call that sends it (the
+// Owner's decision of 2026-12-11). X's accepts by a separate call before
+// the message, which the program makes itself (RequestAccepter). Instagram
+// is neither, so its requests stay shut.
 type RequestTextSender interface {
 	SendsIntoRequests() bool
 }
@@ -157,6 +159,21 @@ type RequestTextSender interface {
 func sendsIntoRequests(ad Adapter) bool {
 	r, ok := ad.(RequestTextSender)
 	return ok && r.SendsIntoRequests()
+}
+
+// RequestAccepter is a RequestTextSender whose connector accepts a message
+// request by a separate call (bridgev2's MessageRequestAcceptingNetworkAPI)
+// and not with the message. X is the one. bridgev2 would make that call
+// before the message and send the message even when the accept failed, so
+// the program makes it first itself (acceptRequest), and a text goes only
+// once the accept went through.
+type RequestAccepter interface {
+	AcceptsRequestsFirst() bool
+}
+
+func acceptsRequestsFirst(ad Adapter) bool {
+	r, ok := ad.(RequestAccepter)
+	return ok && r.AcceptsRequestsFirst() && sendsIntoRequests(ad)
 }
 
 // CreateRefuser is a CreatedChatWriter that can tell, from the error its
@@ -169,7 +186,7 @@ type CreateRefuser interface {
 
 // CreatedChatWriter is an Adapter whose Network lets writes reach, besides
 // the own Chat, a one-to-one Chat chats.create gave (decision 39 of
-// 2026-11-24). LinkedIn is one.
+// 2026-11-24 for LinkedIn, decision 43 for X).
 type CreatedChatWriter interface {
 	WritesCreatedChats() bool
 	// ValidMember reports whether chats.create may take user as its one
@@ -757,8 +774,8 @@ func (s *Session) anyChat(login *bridgev2.UserLogin, key networkid.PortalKey) bo
 // messageRequest reports whether bridgev2 holds the portal keyed key as a
 // message request. Sending a message or a reaction there accepts it: bridgev2
 // accepts first (autoAcceptMessageRequest), or the connector accepts with the
-// message itself. So no write but a read mark (CanRead) and, on LinkedIn, a
-// text send (requestTakesText) may go to one. A portal it cannot read counts
+// message itself. So no write but a read mark (CanRead) and, on LinkedIn and
+// X, a text send (requestTakesText) may go to one. A portal it cannot read counts
 // as one. requestTakesText never uses this fallback: it needs a portal it
 // read and found flagged.
 func (s *Session) messageRequest(ctx context.Context, key networkid.PortalKey) bool {
@@ -784,13 +801,19 @@ func (s *Session) CanSendToRequest(chat string) bool {
 // key, a message request, and accept it: the Adapter opts in
 // (RequestTextSender), the store holds the Chat under the same key (anyChat),
 // bridgev2 holds the portal under exactly that key with a room, or one the
-// stand-in is making (heldPortal), and flags it
-// as a request, and the connector says it accepts a request with the message
-// itself (AcceptWithMessage fully supported). bridgev2 then calls no accept of
-// its own, and the connector sends the message as the accept (LinkedIn's
+// stand-in is making (heldPortal), and flags it as a request, and the
+// connector says how it accepts one.
+//
+// On LinkedIn the connector must say it accepts a request with the message
+// itself (AcceptWithMessage fully supported). bridgev2 then calls no accept
+// of its own, and the connector sends the message as the accept (LinkedIn's
 // conversationState ACCEPTED). A connector that stops saying so would have
-// bridgev2 accept by a separate call first, a path nobody reviewed, so the
-// send is refused.
+// bridgev2 accept by a separate call first, a path nobody reviewed there, so
+// the send is refused.
+//
+// On X (RequestAccepter) the connector must take an accept call and say it
+// accepts by one (AcceptWithButton fully supported). deliver makes that call
+// before the text, and refuses the text when it fails (acceptRequest).
 func (s *Session) requestTakesText(ctx context.Context, login *bridgev2.UserLogin, key networkid.PortalKey) bool {
 	if !sendsIntoRequests(s.ad) || login == nil || login.Client == nil || !s.anyChat(login, key) {
 		return false
@@ -802,7 +825,40 @@ func (s *Session) requestTakesText(ctx context.Context, login *bridgev2.UserLogi
 		return false
 	}
 	caps := login.Client.GetCapabilities(ctx, portal)
-	return caps != nil && caps.MessageRequest != nil && caps.MessageRequest.AcceptWithMessage == event.CapLevelFullySupported
+	if caps == nil || caps.MessageRequest == nil {
+		return false
+	}
+	if acceptsRequestsFirst(s.ad) {
+		_, accepts := login.Client.(bridgev2.MessageRequestAcceptingNetworkAPI)
+		return accepts && caps.MessageRequest.AcceptWithButton == event.CapLevelFullySupported
+	}
+	return caps.MessageRequest.AcceptWithMessage == event.CapLevelFullySupported
+}
+
+// acceptRequest accepts the message request in msg's room through
+// bridgev2's own accept, as a Matrix client's accept button would, before
+// msg, a text message, goes. bridgev2 hands the connector the accept in the
+// portal's turn and clears the portal's request flag once it went through.
+// A failed accept, or a portal still flagged after it, refuses msg with
+// nothing sent: bridgev2's accept before a message logs a failure and sends
+// the message anyway, so the text must not reach it while the Chat is still
+// a request. An accept that went through stays, whatever happens to msg.
+func (s *Session) acceptRequest(ctx context.Context, key networkid.PortalKey, msg *event.Event) error {
+	content := &event.BeeperAcceptMessageRequestEventContent{IsImplicit: true}
+	accept := &event.Event{
+		Type: event.BeeperAcceptMessageRequest, ID: s.mx.newEventID(), RoomID: msg.RoomID, Sender: ownerMXID,
+		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
+	}
+	res := s.br.QueueMatrixEvent(ctx, accept)
+	switch {
+	case res.Error != nil:
+		return core.NotSent(fmt.Errorf("the request's accept failed: %w", res.Error))
+	case !res.Success:
+		return core.NotSent(errors.New("the bridge did not take the request's accept"))
+	case s.messageRequest(ctx, key):
+		return core.NotSent(errors.New("the Chat is still a message request after its accept"))
+	}
+	return nil
 }
 
 // plainText reports whether evt is a text message: no file, no edit, and
@@ -1105,10 +1161,12 @@ func (s *Session) portal(ctx context.Context, login *bridgev2.UserLogin, chat st
 // refused here, whatever the caller checked. On a Network whose Adapter
 // writes to any Chat (WhatsApp) or any Chat it sent (Instagram), a room for
 // a Chat the store holds is let through too, and on one whose Adapter writes to the Chats chats.create
-// gave (LinkedIn), a room for such a Chat. The other exception is
+// gave (LinkedIn, X), a room for such a Chat. The other exception is
 // reactionOnOwnMessage's, on a Network whose Adapter opts in. A room that is
 // a message request is refused whatever else holds, but for a read receipt
-// and, on LinkedIn, a text message the connector sends as the accept.
+// and, on LinkedIn and X, a text message that accepts it: LinkedIn's
+// connector sends it as the accept, and on X the program accepts first
+// (acceptRequest).
 func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
 	key, ok := portalKeyFor(evt.RoomID)
 	if !ok {
@@ -1121,6 +1179,15 @@ func (s *Session) deliver(ctx context.Context, login *bridgev2.UserLogin, evt *e
 func (s *Session) deliverNow(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) error {
 	if !s.allows(ctx, login, evt) {
 		return core.NotSent(errNotOwnChat)
+	}
+	// allows let a text into a request only where requestTakesText holds.
+	if key, ok := portalKeyFor(evt.RoomID); ok && acceptsRequestsFirst(s.ad) && evt.Type == event.EventMessage && s.messageRequest(ctx, key) {
+		if !plainText(evt) {
+			return core.NotSent(errNotOwnChat)
+		}
+		if err := s.acceptRequest(ctx, key, evt); err != nil {
+			return err
+		}
 	}
 	res := s.br.QueueMatrixEvent(ctx, evt)
 	if res.Error != nil {
@@ -2142,18 +2209,23 @@ func (s *Session) CreatesChats() bool {
 // for the one-to-one Chat, which sends nothing anyone sees, and CreateGroup
 // for a group. The portal gets its room, which puts the Chat in the store.
 //
-// On a Network whose writes reach the Chats chats.create gave (LinkedIn) it
-// makes only the one-to-one Chat. The connector there may send a message as
-// the account to open the conversation, so every failure from the call on is
-// unsure. Once the store holds the Chat it is recorded as one chats.create
-// gave, and the connector's opening message is deleted for everyone
-// (clearOpening).
+// On a Network whose writes reach the Chats chats.create gave (LinkedIn, X)
+// it makes only the one-to-one Chat. LinkedIn's connector may send a message
+// as the account to open the conversation, so every failure from the call on
+// is unsure there, but a refusal its CreateRefuser reads. X's sends nothing
+// (OpeningText ""): it asks X whether the account may message the person and
+// names the conversation, so every failure there is sure, and its
+// CreateRefuser says why. Once the store holds the Chat it is recorded as
+// one chats.create gave, and the connector's opening message, if any, is
+// deleted for everyone (clearOpening).
 func (s *Session) CreateChat(ctx context.Context, members []string, name string) (core.Created, error) {
 	created, onCreated := writesCreatedChats(s.ad)
 	if !writesAnyChat(s.ad) && !onCreated {
 		return core.Created{}, core.NotSent(errNotOwnChat)
 	}
 	group := name != "" || len(members) != 1
+	// sends is whether the connector's create may have sent a message.
+	sends := onCreated && created.OpeningText() != ""
 	if onCreated && group {
 		return core.Created{}, core.NotSent(errors.New("the program makes no group on this Network"))
 	}
@@ -2175,14 +2247,16 @@ func (s *Session) CreateChat(ctx context.Context, members []string, name string)
 		resp, err = api.CreateChatWithGhost(ctx, ghost)
 		if err != nil {
 			if onCreated {
-				// The connector may have sent its opening message first,
-				// unless the Network refused the request that sends it.
 				if r, ok := created.(CreateRefuser); ok {
 					if refusal, sure := r.CreateRefused(err); sure {
 						return core.Created{}, core.NotSentFor(err, refusal)
 					}
 				}
-				return core.Created{}, err
+				// The connector may have sent its opening message first,
+				// unless the Network refused the request that sends it.
+				if sends {
+					return core.Created{}, err
+				}
 			}
 			return core.Created{}, core.NotSent(err)
 		}
@@ -2205,7 +2279,7 @@ func (s *Session) CreateChat(ctx context.Context, members []string, name string)
 	// unsure, and so is any failure where the connector may have sent its
 	// opening message.
 	fail := func(err error) (core.Created, error) {
-		if group || onCreated {
+		if group || sends {
 			return core.Created{}, err
 		}
 		return core.Created{}, core.NotSent(err)

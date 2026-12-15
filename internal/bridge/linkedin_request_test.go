@@ -23,7 +23,13 @@ import (
 
 // acceptWithMessage is what mautrix-linkedin's capabilities say of a
 // message request: a message accepts it, in the call that sends it.
-var acceptWithMessage = &event.MessageRequestFeatures{AcceptWithMessage: event.CapLevelFullySupported}
+// acceptWithButton is what mautrix-twitter's say: a separate call accepts
+// it. acceptEither says both.
+var (
+	acceptWithMessage = &event.MessageRequestFeatures{AcceptWithMessage: event.CapLevelFullySupported}
+	acceptWithButton  = &event.MessageRequestFeatures{AcceptWithButton: event.CapLevelFullySupported}
+	acceptEither      = &event.MessageRequestFeatures{AcceptWithMessage: event.CapLevelFullySupported, AcceptWithButton: event.CapLevelFullySupported}
+)
 
 // reqClient is the fake client with a message request rule of the test's
 // choosing. It records whether bridgev2 still held the portal as a request
@@ -36,6 +42,9 @@ type reqClient struct {
 	caps     *event.MessageRequestFeatures
 	requests []bool
 	accepts  []string
+	// acceptErr, when set, is what each accept answers, as X's does when
+	// it fails.
+	acceptErr error
 }
 
 func (c *reqClient) setCaps(caps *event.MessageRequestFeatures) {
@@ -62,9 +71,10 @@ func (c *reqClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matri
 func (c *reqClient) HandleMatrixAcceptMessageRequest(ctx context.Context, msg *bridgev2.MatrixAcceptMessageRequest) error {
 	c.mu.Lock()
 	c.accepts = append(c.accepts, string(msg.Portal.ID))
+	err := c.acceptErr
 	c.mu.Unlock()
 	c.conn.wrote("accept " + string(msg.Portal.ID))
-	return nil
+	return err
 }
 
 func (c *reqClient) seen() (requests []bool, accepts []string) {
@@ -272,17 +282,15 @@ func (a igOnX) Flows() []core.Flow                            { return X{}.Flows
 func (a igOnX) Connector() (bridgev2.NetworkConnector, error) { return a.conn, nil }
 func (igOnX) Self(*bridgev2.UserLogin) networkid.UserID       { return xAccount }
 
-// Instagram's and X's message requests stay shut to a send, even when the
-// connector says a message accepts one: their Adapters do not opt in.
-func TestRequestSendStaysShutOnInstagramAndX(t *testing.T) {
-	for _, network := range []string{"x", "instagram"} {
-		t.Run(network, func(t *testing.T) {
+// Instagram's message requests stay shut to a send, whatever the connector
+// says accepts one: its Adapter does not opt in.
+func TestRequestSendStaysShutOnInstagram(t *testing.T) {
+	for name, caps := range map[string]*event.MessageRequestFeatures{"message": acceptWithMessage, "button": acceptWithButton, "both": acceptEither} {
+		t.Run(name, func(t *testing.T) {
+			const network = "instagram"
 			var rcOf func() *reqClient
 			h := startFake(t, network, func(conn *xConn) Adapter {
-				rcOf = wrapReq(conn, acceptWithMessage)
-				if network == "x" {
-					return xAdapter{conn: conn}
-				}
+				rcOf = wrapReq(conn, caps)
 				return igOnX{Instagram: NewInstagram(), conn: conn}
 			})
 			t.Cleanup(h.svc.Close)
@@ -444,9 +452,10 @@ func TestChatChangedTellsWhenARequestEnds(t *testing.T) {
 	for _, network := range []string{"linkedin", "x", "instagram"} {
 		t.Run(network, func(t *testing.T) {
 			h := startFake(t, network, func(conn *xConn) Adapter {
-				// Every connector here says a message accepts a request:
-				// only LinkedIn's Adapter opts in to sending one.
-				wrapReq(conn, acceptWithMessage)
+				// Every connector here says a message or a separate call
+				// accepts a request: LinkedIn's and X's Adapters opt in to
+				// sending into one, and Instagram's doesn't.
+				wrapReq(conn, acceptEither)
 				switch network {
 				case "linkedin":
 					return liFake{conn: conn}
@@ -466,7 +475,7 @@ func TestChatChangedTellsWhenARequestEnds(t *testing.T) {
 			if len(rows) != 1 || rows[0]["writable"] != false || rows[0]["readable"] != true {
 				t.Fatalf("the request's start sent %v", rows)
 			}
-			wantSendable := network == "linkedin"
+			wantSendable := network != "instagram"
 			if rows[0]["sendable"] != wantSendable {
 				t.Errorf("the request reads sendable %v, want %v", rows[0]["sendable"], wantSendable)
 			}

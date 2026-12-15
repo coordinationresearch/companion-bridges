@@ -407,7 +407,7 @@ const (
 	WritesExistingChats = "existing_chats"
 	// WritesExistingAndCreatedChats: WritesExistingChats and
 	// WritesCreatedChats together (LinkedIn, the Owner's decision of
-	// 2026-12-06). No contacts.check.
+	// 2026-12-06, and X, decision 43). No contacts.check.
 	WritesExistingAndCreatedChats = "existing_and_created_chats"
 )
 
@@ -492,16 +492,18 @@ type ChatReader interface {
 
 // RequestSender is a Session that says which message requests a text send
 // may go to. Sending into a request accepts it, so only a Network whose
-// connector accepts a request with the message itself, in one call to the
-// Network, takes one (LinkedIn, the Owner's decision of 2026-12-11). Every
-// other write, a send with a file among them, stays shut there. The gate
+// Adapter opts in takes one: LinkedIn, whose connector accepts with the
+// message itself (the Owner's decision of 2026-12-11), and X, where the
+// Session makes the connector's accept first and sends only once it went
+// through (decision 43). Every other write, a send with a file among them,
+// stays shut there. The gate
 // asks it only where guardChat refuses, on a Network whose writes reach the
 // Chats it sent.
 type RequestSender interface {
 	// CanSendToRequest reports whether a text message, with or without a
 	// reply target, may go to chat: a Chat the Network sent that bridgev2
 	// holds with a room and flags as a message request, on a Network whose
-	// connector says it accepts the request with the message.
+	// connector says it accepts the request in the way its Adapter takes.
 	CanSendToRequest(chat string) bool
 }
 

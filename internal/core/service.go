@@ -2325,8 +2325,7 @@ func (s *Service) guardRead(sl *slot, chat string) error {
 
 // guardSend is guardChat for a send with no file. Where guardChat refuses,
 // it lets the send through to a Chat the Session's CanSendToRequest allows:
-// a message request on a Network whose connector accepts it with the
-// message (LinkedIn), which the send then accepts. A Chat the account left
+// a message request on LinkedIn or X, which the send then accepts. A Chat the account left
 // stays shut, and so does every Network whose writes don't reach the Chats
 // it sent.
 func (s *Service) guardSend(sl *slot, chat string) error {
