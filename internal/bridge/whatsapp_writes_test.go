@@ -431,14 +431,15 @@ func TestWhatsAppChatsCreate(t *testing.T) {
 	}
 }
 
-// Instagram, LinkedIn and X check no numbers, and X makes no Chats.
-// LinkedIn's chats.create is TestLinkedInChatsCreate's.
+// Instagram, LinkedIn and X check no numbers, so a number to X's
+// chats.create is a bad request. LinkedIn's chats.create is
+// TestLinkedInChatsCreate's, and X's TestXChatsCreate's.
 func TestOnlyWhatsAppChecksAndCreates(t *testing.T) {
 	h := xSignedInWithChats(t)
 	if _, code := h.call("contacts.check", map[string]any{"account": xAccountID, "phones": []string{"+15555550102"}}); code != protocol.CodeUnsupported {
 		t.Errorf("contacts.check on X answered %q", code)
 	}
-	if _, code := h.call("chats.create", map[string]any{"account": xAccountID, "key": "x-create", "members": []string{"+15555550102"}}); code != protocol.CodeUnsupported {
+	if _, code := h.call("chats.create", map[string]any{"account": xAccountID, "key": "x-create", "members": []string{"+15555550102"}}); code != protocol.CodeBadRequest {
 		t.Errorf("chats.create on X answered %q", code)
 	}
 	for _, ad := range []Adapter{NewInstagram(), LinkedIn{}, X{}} {
@@ -451,23 +452,28 @@ func TestOnlyWhatsAppChecksAndCreates(t *testing.T) {
 	}
 }
 
-// hello says what each Network lets out: WhatsApp any Chat, Instagram any
-// Chat it sent, Slack and X any Chat they sent, LinkedIn those and the Chats
-// chats.create gave.
+// hello says what each Network lets out: WhatsApp any Chat, Instagram and
+// Slack any Chat they sent, LinkedIn and X those and the Chats chats.create
+// gave.
 func TestHelloSaysWhatEachNetworkWrites(t *testing.T) {
 	for _, c := range []struct {
 		ad   Adapter
 		want string
-	}{{WhatsApp{}, "any_chat"}, {NewInstagram(), "existing_chats"}, {Slack{}, "existing_chats"}, {LinkedIn{}, "existing_and_created_chats"}, {X{}, "existing_chats"}} {
+	}{{WhatsApp{}, "any_chat"}, {NewInstagram(), "existing_chats"}, {Slack{}, "existing_chats"}, {LinkedIn{}, "existing_and_created_chats"}, {X{}, "existing_and_created_chats"}} {
 		n := &Network{Adapter: c.ad}
 		if got := core.WritesOf(n); got != c.want {
 			t.Errorf("%s writes %q, want %q", c.ad.Name(), got, c.want)
 		}
 	}
-	// Instagram writes to the Chats it sent and starts none.
-	for _, ad := range []Adapter{NewInstagram(), Slack{}, X{}} {
+	// Instagram and Slack write to the Chats they sent and start none.
+	for _, ad := range []Adapter{NewInstagram(), Slack{}} {
 		if (&Session{ad: ad}).CreatesChats() {
 			t.Errorf("%s starts Chats", ad.Name())
+		}
+	}
+	for _, ad := range []Adapter{LinkedIn{}, X{}} {
+		if !(&Session{ad: ad}).CreatesChats() {
+			t.Errorf("%s starts no Chats", ad.Name())
 		}
 	}
 }

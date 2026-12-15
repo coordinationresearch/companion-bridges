@@ -17,7 +17,7 @@ each of the four the program has a full adapter. Once signed in, each
 connector connects, and the Chats and history it brings in are stored in the
 account's folder as WhatsApp's are. Instagram has the own Chat it defines
 below. LinkedIn and X have none, and write in any Chat the Network has sent.
-LinkedIn also starts one-to-one Chats with `chats.create`. Slack writes in any
+They also start one-to-one Chats with `chats.create`. Slack writes in any
 Chat Slack has sent and starts none (see Slack below).
 
 Roam has no mautrix connector. The program carries its own,
@@ -50,9 +50,8 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
 - Signs in to LinkedIn, Instagram and X through a window Companion opens on
   the site's own sign-in page, and never by password. X then asks for its
   Chat passcode. After sign-in each one connects and its Chats and history
-  are stored. On X every write is refused but a reaction, and its removal,
-  on the account's own message. LinkedIn also writes in a Chat its
-  `chats.create` gave.
+  are stored. LinkedIn and X also write in a Chat their `chats.create`
+  gave.
 - Signs in to Slack through the same window on slack.com's own sign-in page,
   which reads the session's `xoxc-` token and its `d` cookie. One sign-in is
   one workspace. It brings in every DM, group DM and channel the account is
@@ -92,6 +91,9 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   sends, reacts, sends files, marks read, and edits and deletes the
   account's own messages in a Chat it gave. This is the Owner's decision of
   2026-11-24.
+- On X, starts a one-to-one Chat by X user ID (`chats.create`), which sends
+  nothing, and writes in a Chat it gave as LinkedIn does. This is the
+  Owner's decision 43, as decision 39 was for LinkedIn.
 - On Instagram, sends, replies, reacts, sends files, marks read, and edits
   and deletes the account's own messages in any Chat Instagram sent that
   isn't a message request, and starts none. This is the Owner's decision of
@@ -108,12 +110,12 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   off.
 - On LinkedIn and X, sends, replies, reacts, sends files and marks read in
   any Chat the Network sent that isn't a message request, and edits and
-  deletes nothing there, apart from LinkedIn's Chats above. This is the
-  Owner's decision of 2026-12-06.
-- On LinkedIn, sends a text message or a reply to a message request, which
-  accepts it as a reply on linkedin.com does. Files, reactions, edits and
-  deletes stay off there, and Instagram and X requests stay shut. This is
-  the Owner's decision of 2026-12-11.
+  deletes nothing there, apart from the Chats `chats.create` gave above.
+  This is the Owner's decision of 2026-12-06.
+- On LinkedIn and X, sends a text message or a reply to a message request,
+  which accepts it as a reply on the site does. Files, reactions, edits and
+  deletes stay off there, and Instagram requests stay shut. This is the
+  Owner's decision of 2026-12-11 for LinkedIn, and decision 43 for X.
 - Leaves a group or a channel through `chats.leave` on WhatsApp (groups and
   Channels), Instagram and LinkedIn (groups), Slack (channels) and X (groups
   and one-to-one Chats, the Owner's decision of 2026-12-10), and keeps the
@@ -242,10 +244,10 @@ Each line is one JSON object.
 `bad_request`.
 
 Each Network in `hello` also carries `writes`, which Chats its writes may
-reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram`, `slack`,
-`roam` and `x` (any Chat the Network sent that is not a message request, with no
+reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram`, `slack`
+and `roam` (any Chat the Network sent that is not a message request, with no
 `chats.create` and no `contacts.check`), and `existing_and_created_chats` for
-`linkedin` (the same, and `chats.create` for a one-to-one Chat). A caller reads each Chat's `writable` to know
+`linkedin` and `x` (the same, and `chats.create` for a one-to-one Chat). A caller reads each Chat's `writable` to know
 whether a write may go there now.
 A caller that doesn't know a value treats it as `own_chat_only`. A Chat `chats.list` and `chats.get`
 give carries `created_chat: true` when writes reach it as one a
@@ -254,12 +256,12 @@ give carries `created_chat: true` when writes reach it as one a
 message request, `readable`: whether `markRead` may go there now, the
 same as `writable` but true for a message request the Network sent, and
 `sendable`: whether a `send` with text and no file may go there now, the
-same as `writable` but true for a LinkedIn message request, which the send
-accepts. A new Chat's `chat.changed` with the reason `created` already says
+same as `writable` but true for a LinkedIn or X message request, which the
+send accepts. A new Chat's `chat.changed` with the reason `created` already says
 `writable: true` when it is. A caller that gets no `readable` or no
 `sendable` reads `writable` in its place. When a Chat becomes a message
 request or stops being one, as when the Owner accepts it on the Network's
-own site or a LinkedIn send accepted it, `chat.changed` goes out with the
+own site or a LinkedIn or X send accepted it, `chat.changed` goes out with the
 reason `request` and the row's new `writable`, `readable` and `sendable`.
 
 Each Network in `hello` also carries `leave`: true when `chats.leave` can
@@ -821,8 +823,8 @@ write names a part as such a string, not as a number.
   the same again. Every other rule holds there as everywhere: one emoji per
   reaction, no write to a message request, `edit` and `delete` only on the
   account's own message, and a key on every write.
-- No write but `markRead`, and on LinkedIn a `send` with text and no file,
-  goes to a Chat the Network holds as a message request, since a message or
+- No write but `markRead`, and on LinkedIn and X a `send` with text and no
+  file, goes to a Chat the Network holds as a message request, since a message or
   a reaction there accepts the request. Such a Chat is not own, a message in
   it is not the account's for `react` and `unreact`, which answer
   `not_own_chat`, and `deliver` refuses any event for it but a read receipt
@@ -841,9 +843,22 @@ write names a part as such a string, not as a number.
   back from LinkedIn, or at the next sync, and `chat.changed` with the
   reason `request` says so. Until then the row reads `writable: false,
   sendable: true`, a second send goes the same way, and reactions wait. It
-  uses the same key as every write, and one key sends once. Instagram's and
-  X's connectors accept with a separate call before the message, so their
-  requests stay shut to `send`.
+  uses the same key as every write, and one key sends once.
+- An X `send` with text, with or without `reply_to`, reaches a message
+  request and accepts it too, the Owner's decision 43. X's connector
+  accepts by a separate call (its capabilities say `AcceptWithButton` only),
+  which bridgev2 would make before the message and then send the message
+  even when the accept failed. So the program makes the accept itself
+  first, through bridgev2's own accept event in the Chat's turn, and sends
+  the text only once the accept went through and the Chat is no longer a
+  request. A failed accept answers `not_done` and the Chat stays a request.
+  It needs bridgev2 to hold the Chat's portal under exactly the stored key
+  with a room, flagged as a request, and the connector to take an accept
+  and say `AcceptWithButton` fully supported. bridgev2 clears the flag on
+  the accept, so `chat.changed` with the reason `request` follows, the row
+  reads `writable: true`, and later writes go as in any Chat. An accept that
+  went through stays, even if the text then fails. Instagram's connector
+  accepts by a separate call too, but its requests stay shut to `send`.
 - `markRead` reaches a message request the Network sent (`guardRead`,
   `CanRead`), so opening a request marks it read on the Network as it does
   any other Chat. It never accepts the request: the program hands the
@@ -852,7 +867,7 @@ write names a part as such a string, not as a number.
   handlers of LinkedIn, Instagram, X, WhatsApp and Slack (checked against
   the versions in `go.mod` on 2026-12-10) mark the conversation read and
   accept nothing. Reactions, edits, deletes and leaves stay refused there,
-  and so do sends and replies but LinkedIn's text above.
+  and so do sends and replies but LinkedIn's and X's text above.
 - `send` takes an optional `reply_to` and `reply_to_part`, with the same rule.
   A reply goes out only when bridgev2 holds its target in the same Chat;
   otherwise, as for a message kept history brought back that this sign-in's
@@ -1044,8 +1059,9 @@ followers you know this way (Companion's ADR 0713, OS-4).
 
 ### New Chats
 
-Only WhatsApp answers `contacts.check`, and only WhatsApp and LinkedIn answer
-`chats.create` (LinkedIn's is below). Instagram and X answer `unsupported`.
+Only WhatsApp answers `contacts.check`, and only WhatsApp, LinkedIn and X
+answer `chats.create` (LinkedIn's is below, X's after this section's IDs).
+Instagram, Slack and Roam answer `unsupported`.
 
 `contacts.check` asks WhatsApp which phone numbers have an account, through
 whatsmeow's `IsOnWhatsApp`. It opens no Chat, stores nothing in the account's
@@ -1128,6 +1144,34 @@ IDs:
 - message: the connector's own ID, opaque, and only unique inside its Chat
 
 The error codes are the constants in `internal/protocol/protocol.go`.
+
+`chats.create` on X starts the one-to-one Chat with one person, by their X
+user ID, through the connector's own start (`CreateChatWithGhost`), the
+Owner's decision 43.
+
+    request   {"method": "chats.create", "params": {"account": "x:5550000001",
+               "key": "k-4", "members": ["5550000004"]}}
+    answer    {"method": "chats.create", "status": "done",
+               "result": {"chat": "x##5550000001##5550000001-5550000004"}}
+
+- The one member is an X user ID: 1 to 25 ASCII digits, and never the
+  account's own. A number in E.164, a `name`, two members or any other ID
+  answers `bad_request` before anything goes out. X checks no numbers, so
+  there is no `contacts.check` and no hourly count.
+- It finds the conversation the account already has with them, or names a
+  new one. The connector asks X whether the account may message the person
+  and names the conversation from the two user IDs. It sends nothing, so
+  there is no `opening`, and the person sees nothing until a `send`. The
+  Chat's details come from X as for any new Chat.
+- Since nothing was sent, every failure answers `not_done`. When X says the
+  account can't message the person, `result.refusal.reason` is `refused`,
+  and when X rate limits the call, `rate_limited`; neither carries a
+  `status`, since the connector's is its own and not X's. The same key asked
+  again gives the same answer and doesn't reach X.
+- The Chat it gives is recorded as one a `chats.create` gave, as on
+  LinkedIn, and `send`, `react`, `unreact`, `edit`, `delete` and `markRead`
+  reach it after that, unless it is a message request: then only `markRead`
+  and a text `send`, which accepts it, as for any X request.
 
 ### Leaving a Chat
 

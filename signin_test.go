@@ -537,16 +537,16 @@ func TestHelloListsTheSixNetworks(t *testing.T) {
 		n := n.(map[string]any)
 		// WhatsApp writes to any Chat, by the Owner's decision of
 		// 2026-11-22, Instagram and Slack to the Chats they sent, by his of
-		// 2026-11-26 and 2026-11-30, X too and LinkedIn also to the Chats
-		// chats.create gave, by his of 2026-12-06 and 2026-11-24. Roam
-		// writes to the Chats it sent, as Slack does.
+		// 2026-11-26 and 2026-11-30, LinkedIn and X also to the Chats
+		// chats.create gave, by his of 2026-12-06, 2026-11-24 and decision
+		// 43. Roam writes to the Chats it sent, as Slack does.
 		want := "own_chat_only"
 		switch n["id"] {
 		case "whatsapp":
 			want = "any_chat"
-		case "linkedin":
+		case "linkedin", "x":
 			want = "existing_and_created_chats"
-		case "instagram", "slack", "x", "roam":
+		case "instagram", "slack", "roam":
 			want = "existing_chats"
 		}
 		if n["writes"] != want {
