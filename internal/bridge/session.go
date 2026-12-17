@@ -1870,22 +1870,26 @@ func (s *Session) markRead(ctx context.Context, chat string, upTo *store.Message
 }
 
 // Mute implements core.Muter.
-func (s *Session) Mute(ctx context.Context, chat string, until int64) error {
-	return s.gated(chat, func() error { return s.mute(ctx, chat, until) })
+func (s *Session) Mute(ctx context.Context, chat string, until int64, took func() error) error {
+	return s.gated(chat, func() error { return s.mute(ctx, chat, until, took) })
 }
 
 // mute is Mute under the Chat's leave gate. Where the connector handles
 // mutes (WhatsApp, Instagram, LinkedIn, X), it hands it the mute as
 // bridgev2 does with Beeper's mute account data, in the Chat's turn,
-// through the sign-in bridgev2 counts in the Chat. Where it doesn't
-// (Slack, Roam), the mute is Companion's own and reaches no Network.
-func (s *Session) mute(ctx context.Context, chat string, until int64) error {
+// through the sign-in bridgev2 counts in the Chat, and runs took in that
+// turn once the connector took it. Where it doesn't (Slack, Roam), the
+// mute is Companion's own: took runs at once and no Network hears of it.
+func (s *Session) mute(ctx context.Context, chat string, until int64, took func() error) error {
 	login, err := s.ready()
 	if err != nil {
 		return err
 	}
 	mh, ok := login.Client.(bridgev2.MuteHandlingNetworkAPI)
 	if !ok {
+		if err := took(); err != nil {
+			return core.NotSent(err)
+		}
 		return nil
 	}
 	portal, err := s.portal(ctx, login, chat)
@@ -1924,16 +1928,13 @@ func (s *Session) mute(ctx context.Context, chat string, until int64) error {
 		} else {
 			up = database.UserPortalFor(login.UserLogin, portal.PortalKey)
 		}
-		switch {
-		case until == 0:
-			up.MutedUntil = bridgev2.Unmuted
-		case until < 0:
+		up.MutedUntil = bridgev2.Unmuted
+		if until != 0 {
 			up.MutedUntil = time.UnixMilli(event.MutedForever.UnixMilli())
-		default:
-			up.MutedUntil = time.UnixMilli(until)
 		}
 		s.br.DB.UserPortal.Put(ctx, up)
-		return nil
+		// The Network took it, so a failure here is no refusal.
+		return took()
 	})
 }
 

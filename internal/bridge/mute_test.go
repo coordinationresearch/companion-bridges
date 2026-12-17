@@ -169,7 +169,7 @@ func TestMuteTheConnectorFailedStoresNothing(t *testing.T) {
 	}
 }
 
-// A mute in a Chat the account left reaches nothing.
+// A mute in a Chat the account left reaches nothing and stores nothing.
 func TestMuteOfALeftChatReachesNothing(t *testing.T) {
 	h, client := waMuting(t)
 	st := h.session().st
@@ -180,10 +180,50 @@ func TestMuteOfALeftChatReachesNothing(t *testing.T) {
 	if _, err := st.ConfirmLeave(xGroup, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.session().Mute(context.Background(), xGroup, -1); !core.IsNotSent(err) {
-		t.Errorf("a mute in a left Chat: want a sure refusal, got %v", err)
+	ran := false
+	if err := h.session().Mute(context.Background(), xGroup, -1, func() error { ran = true; return nil }); !core.IsNotSent(err) || ran {
+		t.Errorf("a mute in a left Chat: want a sure refusal that stores nothing, got %v (stored: %v)", err, ran)
 	}
 	if n := len(client.handed()); n != 0 {
 		t.Errorf("the connector was handed %d mutes", n)
+	}
+}
+
+// The mute is stored in the Chat's turn, right after the connector took it,
+// so a mute the Network reports in a later turn lands after it. Where the
+// connector has none, a store that fails to record it is a sure refusal,
+// since nothing else took it.
+func TestMuteStoresInTheChatsTurn(t *testing.T) {
+	h, client := waMuting(t)
+	sess := h.session()
+	ctx := context.Background()
+	inTurn := false
+	client.mu.Lock()
+	client.err = nil
+	client.mu.Unlock()
+	err := sess.Mute(ctx, xDM, -1, func() error {
+		// A turn of the same portal queued now would run only after this
+		// one: try to take the turn and see that it waits.
+		done := make(chan struct{})
+		go func() {
+			login := sess.login()
+			portal := sess.exactPortal(ctx, xDMKey)
+			sess.inTurn(login, portal, func(context.Context, *bridgev2.Portal) error { return nil })
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+			inTurn = true
+		}
+		return nil
+	})
+	if err != nil || !inTurn {
+		t.Errorf("the mute: %v, stored in the Chat's turn: %v", err, inTurn)
+	}
+
+	plain := waSignedInWithChats(t)
+	if err := plain.session().Mute(ctx, xDM, -1, func() error { return errors.New("fixture store failure") }); !core.IsNotSent(err) {
+		t.Errorf("a mute of Companion's own the store failed: want a sure refusal, got %v", err)
 	}
 }

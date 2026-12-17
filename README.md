@@ -121,8 +121,8 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   and one-to-one Chats, the Owner's decision of 2026-12-10), and keeps the
   Chat's history (see "Leaving a Chat" below). It leaves no one-to-one Chat
   elsewhere, and nothing on Roam.
-- Mutes and unmutes any stored Chat the account hasn't left through
-  `chats.mute`, on every Network. On WhatsApp, Instagram, LinkedIn and X the
+- Mutes, with no end, and unmutes any stored Chat the account hasn't left
+  through `chats.mute`, on every Network. On WhatsApp, Instagram, LinkedIn and X the
   mute goes to the Network, so the phone's app shows it; on Slack and Roam,
   whose connectors have no mute, it is Companion's own (see "Muting a Chat"
   below).
@@ -1283,14 +1283,16 @@ leave updates it:
 ### Muting a Chat
 
 `chats.mute` mutes or unmutes a Chat for the account, under a write key like
-every write. `until` is when the mute ends, in Unix milliseconds: `-1` for
-no end and `0` to unmute, the values of Beeper's mute account data.
+every write. `until` is `-1` for a mute with no end and `0` to unmute, the
+values of Beeper's mute account data. It takes no timed mute: LinkedIn and
+X have none and would read one as an unmute, so Companion ends a timed mute
+itself.
 
     request   {"method": "chats.mute", "params": {"chat": "x##5550000001##5550000001-5550000002", "key": "k-4", "until": -1}}
     answer    {"method": "chats.mute", "status": "done"}
 
-- The order of checks: an `until` that is missing, past, or below `-1`, answers
-  `bad_request`. Then a request that names no account's Chat answers as any
+- The order of checks: an `until` that is missing, or neither `-1` nor `0`,
+  answers `bad_request`. Then a request that names no account's Chat answers as any
   write does. Then a signed-out account answers `not_signed_in`, a Session
   that doesn't mute `unsupported`, a Chat the store doesn't hold or one the
   account left `not_own_chat`, and a missing key `key_required`. None of
@@ -1300,10 +1302,13 @@ no end and `0` to unmute, the values of Beeper's mute account data.
 - `done` says the Network took the mute. The Chat's `muted_until` then
   holds it, `-1` stored as `253402300799999` (bridgev2's
   `event.MutedForever`), as when the Network reports a mute with no end, and
-  `chat.changed` goes out with the reason `mute`. A key seen before answers
-  what it did and reaches nothing.
+  `chat.changed` goes out with the reason `mute`. Both happen in the Chat's
+  turn, so a mute the Network reports afterwards lands after it. A key seen
+  before answers what it did and reaches nothing.
 - `not_done` says the Network surely refused, and `unsure` that the answer
-  was lost. Neither changes the store.
+  was lost. Neither changes the store. A mute the Network took that the
+  store then fails to record is `unsure` too; where the mute is Companion's
+  own, that failure is `not_done`.
 
 Each Network mutes through its connector's mute handling
 (`HandleMute`), called in the Chat's turn of bridgev2's queue through the
@@ -1312,11 +1317,10 @@ from Beeper's mute account data. Once the connector takes it, bridgev2's own
 record of the account in the Chat holds the new mute, as it would after the
 Network reported it, so a later change made on the phone reaches the store.
 
-- WhatsApp: an app state mute, with its end, or none for no end.
-- Instagram: the thread's mute for the time left, or with no end.
-- LinkedIn and X: a mute with no end. Both have only that, so a timed mute
-  there leaves the Chat unmuted at the Network and muted in the store, as
-  Beeper's does.
+- WhatsApp: an app state mute, with no end.
+- Instagram: the thread's mute, with no end.
+- LinkedIn: the conversation's notification status.
+- X: X's mute of the conversation.
 - Slack and Roam: their connectors have no mute, so the mute is
   Companion's own: it is stored and reaches no Network.
 

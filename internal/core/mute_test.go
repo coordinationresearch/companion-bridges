@@ -32,9 +32,18 @@ type muteSess struct {
 	err *error
 }
 
-func (s muteSess) Mute(ctx context.Context, chat string, until int64) error {
+// Mute is the Network taking the mute unless muteErr says otherwise. With
+// failStore the store closes just after the Network took it, so the mute
+// cannot be recorded.
+func (s muteSess) Mute(ctx context.Context, chat string, until int64, took func() error) error {
 	s.net.note(fmt.Sprintf("mute %s %d", chat, until))
-	return *s.err
+	if *s.err != nil {
+		return *s.err
+	}
+	if s.net.failStore {
+		s.st.Close()
+	}
+	return took()
 }
 
 // muteHarness is a signed-in fake account on a Network that mutes, whose
@@ -130,18 +139,9 @@ func TestMuteStoresWhatTheNetworkTook(t *testing.T) {
 	if n, _ := muteEvents(h, otherChatID); n != 2 {
 		t.Errorf("after the unmute: %d mute events", n)
 	}
-
-	// A time to come is stored as it is.
-	until := time.Now().Add(time.Hour).UnixMilli()
-	if res := h.ok("chats.mute", map[string]any{"chat": leaveGroupID, "key": "M3", "until": until}); res["status"] != StatusDone {
-		t.Fatalf("timed mute: %v", res)
-	}
-	if got := mutedUntil(t, st, leaveGroup); got != until {
-		t.Errorf("timed mute stored %d, want %d", got, until)
-	}
 }
 
-// No key, an until that is past or no value mute takes, a Chat the store
+// No key, an until other than -1 or 0, a Chat the store
 // does not hold, a left Chat and a Session that does not mute are each
 // refused before the key is used: nothing reaches the Session and nothing
 // is stored.
@@ -163,6 +163,8 @@ func TestMuteRefusals(t *testing.T) {
 	}{
 		"no key":       {map[string]any{"chat": otherChatID, "until": -1}, protocol.CodeKeyRequired},
 		"a past time":  {map[string]any{"chat": otherChatID, "key": "R1", "until": now - 1000}, protocol.CodeBadRequest},
+		"a timed mute": {map[string]any{"chat": otherChatID, "key": "R6", "until": now + 3600000}, protocol.CodeBadRequest},
+		"no until":     {map[string]any{"chat": otherChatID, "key": "R7"}, protocol.CodeBadRequest},
 		"below -1":     {map[string]any{"chat": otherChatID, "key": "R2", "until": -2}, protocol.CodeBadRequest},
 		"no Chat":      {map[string]any{"key": "R3", "until": -1}, protocol.CodeBadRequest},
 		"unknown Chat": {map[string]any{"chat": "fake##" + fakeAccount + "##15555550199@fake", "key": "R4", "until": -1}, protocol.CodeNotOwnChat},
@@ -219,5 +221,18 @@ func TestMuteTheNetworkDidNotTakeStoresNothing(t *testing.T) {
 	}
 	if n, _ := muteEvents(h, otherChatID); n != 0 {
 		t.Errorf("a mute the Network did not take sent %d events", n)
+	}
+}
+
+// A mute the Network took that the store then fails to record answers
+// unsure, and sends no event: the caller can't count on the row.
+func TestMuteTheStoreFailedIsUnsure(t *testing.T) {
+	h, _, _ := muteHarness(t)
+	h.fake.failStore = true
+	if res := h.ok("chats.mute", map[string]any{"chat": otherChatID, "key": "S1", "until": -1}); res["status"] != StatusUnsure {
+		t.Errorf("a mute the store could not record: %v", res)
+	}
+	if n, _ := muteEvents(h, otherChatID); n != 0 {
+		t.Errorf("a mute the store could not record sent %d events", n)
 	}
 }

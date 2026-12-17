@@ -2910,12 +2910,11 @@ func (s *Service) chatsLeave(ctx context.Context, params json.RawMessage) (any, 
 }
 
 // chatsMute mutes or unmutes a Chat for the account, under a key like every
-// write. until is Unix milliseconds, -1 for no end and 0 to unmute, the
-// values of Beeper's mute account data; a time already past is refused
-// before the key is used. The store records the mute, and chat.changed
-// with the reason mute goes out, only once the Session's Mute answers nil:
-// a mute the Network refused, or whose answer was lost, leaves the Chat as
-// it was.
+// write. until is -1 for no end and 0 to unmute, the values of Beeper's
+// mute account data; any other value is refused before the key is used.
+// The store records the mute, and chat.changed with the reason mute goes
+// out, only once the Network took it, in the Chat's turn (Muter): a mute
+// the Network refused, or whose answer was lost, leaves the Chat as it was.
 func (s *Service) chatsMute(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		Chat, Key string
@@ -2924,23 +2923,28 @@ func (s *Service) chatsMute(ctx context.Context, params json.RawMessage) (any, e
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
-	if p.Until == nil || *p.Until < -1 || (*p.Until > 0 && *p.Until <= time.Now().UnixMilli()) {
+	// Only a mute with no end and an unmute: LinkedIn and X take nothing
+	// else, and would read a timed mute as an unmute.
+	if p.Until == nil || (*p.Until != -1 && *p.Until != 0) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
 	until := *p.Until
 	return s.writeGated("chats.mute", p.Chat, p.Key, s.guardMute, nil, func(sl *slot, chat string) (any, error) {
-		if err := sl.sess.(Muter).Mute(context.WithoutCancel(ctx), chat, until); err != nil {
-			return nil, err
-		}
-		stored := until
+		stored := int64(0)
 		if until == -1 {
 			// As the stand-in stores a mute with no end the Network reports.
 			stored = store.MutedForever
 		}
-		if err := sl.st.SetChatMuted(chat, stored); err != nil {
-			s.logf("a mute was not stored")
+		took := func() error {
+			if err := sl.st.SetChatMuted(chat, stored); err != nil {
+				return err
+			}
+			sl.ChatChanged(chat, "mute")
+			return nil
 		}
-		sl.ChatChanged(chat, "mute")
+		if err := sl.sess.(Muter).Mute(context.WithoutCancel(ctx), chat, until, took); err != nil {
+			return nil, err
+		}
 		return map[string]any{}, nil
 	})
 }
