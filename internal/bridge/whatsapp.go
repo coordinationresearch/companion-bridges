@@ -24,6 +24,9 @@ import (
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 )
 
+// WhatsApp's connector handles mutes, so chats.mute reaches WhatsApp (Session.Mute).
+var _ bridgev2.MuteHandlingNetworkAPI = (*connector.WhatsAppClient)(nil)
+
 // DeviceName is what the phone shows under Linked devices: "Companion (the
 // Mac's name)", or plain "Companion" when the Mac has no name or a name
 // over 40 characters.

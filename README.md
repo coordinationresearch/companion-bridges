@@ -121,6 +121,11 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   and one-to-one Chats, the Owner's decision of 2026-12-10), and keeps the
   Chat's history (see "Leaving a Chat" below). It leaves no one-to-one Chat
   elsewhere, and nothing on Roam.
+- Mutes, with no end, and unmutes any stored Chat the account hasn't left
+  through `chats.mute`, on every Network. On WhatsApp, Instagram, LinkedIn and X the
+  mute goes to the Network, so the phone's app shows it; on Slack and Roam,
+  whose connectors have no mute, it is Companion's own (see "Muting a Chat"
+  below).
 - Passes on when someone else starts or stops typing in a stored Chat, on
   every Network, as a `typing` live line that is never stored (decision of
   2026-12-07; see "Live lines" below). It sends no typing of its own.
@@ -128,7 +133,7 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   no flag or setting opens it. `guardChange` narrows it for edits and
   deletes, and `guardReaction` also lets through a reaction, or its removal,
   on a message the account sent itself on LinkedIn and X. `chats.leave`
-  passes `guardLeave` in its place.
+  passes `guardLeave` in its place, and `chats.mute` `guardMute`.
 - Never sends the same request twice: each write carries a key, and
   `send.status` says whether a key never started, is done, is not done, or is
   unsure. Keys are kept per Network and account in `writes.db`, which signing
@@ -271,7 +276,7 @@ can leave that Chat now, so a caller tells a Network that leaves nothing from
 a Chat it may not leave. A caller that sees no `leave` treats it as false.
 It carries `custom_emoji` too: true when `react` takes a custom emoji's key
 there (`slack` and `roam`), false otherwise.
-`contacts.check`, `chats.create`, `chats.leave`, `network.read` and `delete` came after protocol 3
+`contacts.check`, `chats.create`, `chats.leave`, `chats.mute`, `network.read` and `delete` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
 no difference but the `writes`, `leave` and `custom_emoji` values, the `methods` and
@@ -279,9 +284,9 @@ no difference but the `writes`, `leave` and `custom_emoji` values, the `methods`
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
-`send.status`, `react`, `unreact`, `edit`, `delete`, `markRead`, `contacts.check`, `network.read`, `chats.create`, `chats.leave`, `file.get`,
+`send.status`, `react`, `unreact`, `edit`, `delete`, `markRead`, `contacts.check`, `network.read`, `chats.create`, `chats.leave`, `chats.mute`, `file.get`,
 `events.since`, `shutdown`. `hello` lists them in `methods`, so a caller can tell
-whether this build answers `contacts.check`, `network.read`, `chats.create`, `chats.leave` and `delete` before it asks.
+whether this build answers `contacts.check`, `network.read`, `chats.create`, `chats.leave`, `chats.mute` and `delete` before it asks.
 
 `hello` also lists `features`, what this build answers beyond its methods:
 `chats.list.left`, `chats.list`'s `left` parameter (see "Chats" below). A
@@ -1274,6 +1279,53 @@ leave updates it:
   out. A throttle, or no socket before the call is written, is
   `not_done`. Whether Roam refuses a roam's default channel or a last
   admin is not known; such a refusal reads as `unsure`.
+
+### Muting a Chat
+
+`chats.mute` mutes or unmutes a Chat for the account, under a write key like
+every write. `until` is `-1` for a mute with no end and `0` to unmute, the
+values of Beeper's mute account data. It takes no timed mute: LinkedIn and
+X have none and would read one as an unmute, so Companion ends a timed mute
+itself.
+
+    request   {"method": "chats.mute", "params": {"chat": "x##5550000001##5550000001-5550000002", "key": "k-4", "until": -1}}
+    answer    {"method": "chats.mute", "status": "done"}
+
+- The order of checks: an `until` that is missing, or neither `-1` nor `0`,
+  answers `bad_request`. Then a request that names no account's Chat answers as any
+  write does. Then a signed-out account answers `not_signed_in`, a Session
+  that doesn't mute `unsupported`, a Chat the store doesn't hold or one the
+  account left `not_own_chat`, and a missing key `key_required`. None of
+  these uses the key. `guardMute` asks no write scope: a mute reaches no one
+  but the account, so a message request and a Chat other writes can't reach
+  take one.
+- `done` says the Network took the mute. The Chat's `muted_until` then
+  holds it, `-1` stored as `253402300799999` (bridgev2's
+  `event.MutedForever`), as when the Network reports a mute with no end, and
+  `chat.changed` goes out with the reason `mute`. Both happen in the Chat's
+  turn, so a mute the Network reports afterwards lands after it. A key seen
+  before answers what it did and reaches nothing.
+- `not_done` says the Network surely refused, and `unsure` that the answer
+  was lost. Neither changes the store. A mute the Network took that the
+  store then fails to record is `unsure` too; where the mute is Companion's
+  own, that failure is `not_done`.
+
+Each Network mutes through its connector's mute handling
+(`HandleMute`), called in the Chat's turn of bridgev2's queue through the
+sign-in bridgev2 counts in the Chat, with the content bridgev2 would build
+from Beeper's mute account data. Once the connector takes it, bridgev2's own
+record of the account in the Chat holds the new mute, as it would after the
+Network reported it, so a later change made on the phone reaches the store.
+
+- WhatsApp: an app state mute, with no end.
+- Instagram: the thread's mute, with no end.
+- LinkedIn: the conversation's notification status.
+- X: X's mute of the conversation.
+- Slack and Roam: their connectors have no mute, so the mute is
+  Companion's own: it is stored and reaches no Network.
+
+The tests hand the mute to a stand-in connector, so no test reaches a real
+connector's `HandleMute`.
 
 ### LinkedIn
 

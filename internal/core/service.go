@@ -1316,7 +1316,7 @@ func decode(params json.RawMessage, into any) error {
 // account's reactions.
 var Features = []string{"chats.list.left", "react.custom", "unreact.emoji"}
 
-var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "chats.leave", "file.get", "events.since", "shutdown"}
+var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "chats.leave", "chats.mute", "file.get", "events.since", "shutdown"}
 
 // Handle answers one request.
 func (s *Service) Handle(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -1365,6 +1365,8 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 		return s.chatsCreate(ctx, params)
 	case "chats.leave":
 		return s.chatsLeave(ctx, params)
+	case "chats.mute":
+		return s.chatsMute(ctx, params)
 	case "file.get":
 		return s.fileGet(ctx, params)
 	case "events.since":
@@ -2397,6 +2399,25 @@ func (s *Service) guardLeave(sl *slot, chat string) error {
 	return nil
 }
 
+// guardMute is chats.mute's gate in place of guardChat: the Session is a
+// Muter, answered unsupported otherwise, and the store holds the Chat and
+// the account has not left it, answered not_own_chat otherwise. Like
+// guardLeave it asks no write scope: a mute reaches no one but the
+// account, so a message request, and a Chat no other write may reach, take
+// one.
+func (s *Service) guardMute(sl *slot, chat string) error {
+	if _, ok := sl.sess.(Muter); !ok {
+		return protocol.Err(protocol.CodeUnsupported)
+	}
+	if chat == "" || sl.st.MayHaveLeft(chat) {
+		return protocol.Err(protocol.CodeNotOwnChat)
+	}
+	if c, err := sl.st.GetChat(chat); err != nil || c == nil {
+		return protocol.Err(protocol.CodeNotOwnChat)
+	}
+	return nil
+}
+
 // Write statuses, as send and send.status report them.
 const (
 	StatusNeverStarted = "never_started"
@@ -2886,6 +2907,46 @@ func (s *Service) chatsLeave(ctx context.Context, params json.RawMessage) (any, 
 		return nil, protocol.Err(protocol.CodeKeyReused)
 	}
 	return writeStatus(w), nil
+}
+
+// chatsMute mutes or unmutes a Chat for the account, under a key like every
+// write. until is -1 for no end and 0 to unmute, the values of Beeper's
+// mute account data; any other value is refused before the key is used.
+// The store records the mute, and chat.changed with the reason mute goes
+// out, only once the Network took it, in the Chat's turn (Muter): a mute
+// the Network refused, or whose answer was lost, leaves the Chat as it was.
+func (s *Service) chatsMute(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		Chat, Key string
+		Until     *int64
+	}
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	// Only a mute with no end and an unmute: LinkedIn and X take nothing
+	// else, and would read a timed mute as an unmute.
+	if p.Until == nil || (*p.Until != -1 && *p.Until != 0) {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	until := *p.Until
+	return s.writeGated("chats.mute", p.Chat, p.Key, s.guardMute, nil, func(sl *slot, chat string) (any, error) {
+		stored := int64(0)
+		if until == -1 {
+			// As the stand-in stores a mute with no end the Network reports.
+			stored = store.MutedForever
+		}
+		took := func() error {
+			if err := sl.st.SetChatMuted(chat, stored); err != nil {
+				return err
+			}
+			sl.ChatChanged(chat, "mute")
+			return nil
+		}
+		if err := sl.sess.(Muter).Mute(context.WithoutCancel(ctx), chat, until, took); err != nil {
+			return nil, err
+		}
+		return map[string]any{}, nil
+	})
 }
 
 func (s *Service) markRead(ctx context.Context, params json.RawMessage) (any, error) {

@@ -15,6 +15,9 @@ import (
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 )
 
+// LinkedIn's connector handles mutes, so chats.mute reaches LinkedIn (Session.Mute).
+var _ bridgev2.MuteHandlingNetworkAPI = (*linkedin.LinkedInClient)(nil)
+
 // LinkedIn is the Adapter for mautrix-linkedin. It signs in through the
 // cookies flow only: Companion's window reads the Cookie header and two
 // LinkedIn headers from the site's own page.
