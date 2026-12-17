@@ -376,10 +376,18 @@ func (s *Store) SetChatUnread(id string, unread int) error {
 // the Network reports such a mute.
 const MutedForever int64 = 253402300799999
 
-// SetChatMuted records until when a Chat is muted, in Unix milliseconds.
+// SetChatMuted records until when a Chat is muted, in Unix milliseconds. A
+// Chat the store doesn't hold is an error, so a mute is never taken with no
+// row to hold it.
 func (s *Store) SetChatMuted(id string, until int64) error {
-	_, err := s.db.Exec(`UPDATE chats SET muted_until = ? WHERE id = ?`, until, id)
-	return err
+	res, err := s.db.Exec(`UPDATE chats SET muted_until = ? WHERE id = ?`, until, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return errors.New("the Chat is not stored")
+	}
+	return nil
 }
 
 // SetChatTag records a Chat's tag, such as pinned or archived.

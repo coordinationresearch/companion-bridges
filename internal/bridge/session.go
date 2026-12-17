@@ -1919,6 +1919,12 @@ func (s *Session) mute(ctx context.Context, chat string, until int64, took func(
 		if err := mh.HandleMute(ctx, msg); err != nil {
 			return networkError(err)
 		}
+		// The Network took it, so a failure from here on is no refusal.
+		if err := took(); err != nil {
+			// bridgev2's record stays as it was, so the Network's next
+			// report of this mute differs from it and reaches the store.
+			return err
+		}
 		// bridgev2 passes on a mute the Network reports only when it
 		// differs from its record of the account in the Chat, so the record
 		// takes the mute the Network now holds: a later change made on the
@@ -1932,9 +1938,7 @@ func (s *Session) mute(ctx context.Context, chat string, until int64, took func(
 		if until != 0 {
 			up.MutedUntil = time.UnixMilli(event.MutedForever.UnixMilli())
 		}
-		s.br.DB.UserPortal.Put(ctx, up)
-		// The Network took it, so a failure here is no refusal.
-		return took()
+		return s.br.DB.UserPortal.Put(ctx, up)
 	})
 }
 

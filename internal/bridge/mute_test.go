@@ -227,3 +227,25 @@ func TestMuteStoresInTheChatsTurn(t *testing.T) {
 		t.Errorf("a mute of Companion's own the store failed: want a sure refusal, got %v", err)
 	}
 }
+
+// A mute the connector took that the store then fails to record is unsure,
+// and bridgev2's record of the account in the Chat stays as it was, so the
+// Network's next report of the mute differs from it and reaches the store.
+func TestMuteTheStoreFailedLeavesBridgev2sRecord(t *testing.T) {
+	h, client := waMuting(t)
+	sess := h.session()
+	ctx := context.Background()
+	err := sess.Mute(ctx, xDM, -1, func() error { return errors.New("fixture store failure") })
+	if err == nil || core.IsNotSent(err) {
+		t.Errorf("want an unsure answer, got %v", err)
+	}
+	if n := len(client.handed()); n != 1 {
+		t.Errorf("the connector was handed %d mutes", n)
+	}
+	login := sess.login()
+	portal := sess.exactPortal(ctx, xDMKey)
+	up, err := sess.br.DB.UserPortal.Get(ctx, login.UserLogin, portal.PortalKey)
+	if err != nil || (up != nil && !up.MutedUntil.IsZero()) {
+		t.Errorf("bridgev2's record took a mute the store didn't: %+v %v", up, err)
+	}
+}
