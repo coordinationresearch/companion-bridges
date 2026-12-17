@@ -17,6 +17,9 @@ import (
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 )
 
+// X's connector handles mutes, so chats.mute reaches X (Session.Mute).
+var _ bridgev2.MuteHandlingNetworkAPI = (*twitter.TwitterClient)(nil)
+
 // X is the Adapter for mautrix-twitter. It signs in through the cookies flow
 // only. After the cookies the connector asks for the X Chat passcode as an
 // input step, which Companion asks the Owner for once and keeps nowhere.

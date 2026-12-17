@@ -710,3 +710,17 @@ func LeavesOf(n Network) bool {
 	ls, ok := n.(LeaveScope)
 	return ok && ls.Leaves()
 }
+
+// Muter is a Session that may mute a Chat for the account (chats.mute). A
+// Session that is not one answers chats.mute with unsupported before the
+// key is used.
+type Muter interface {
+	// Mute mutes chat until until, in Unix milliseconds: -1 for no end and
+	// 0 to unmute. It reaches the Network where the Network has a mute of
+	// its own, and answers nil without asking anyone where it has none, so
+	// the mute is Companion's own. A NotSent error says the Network surely
+	// did not take it; any other error leaves the outcome unsure. The
+	// Session stores nothing: the service stores the mute once Mute
+	// answers nil.
+	Mute(ctx context.Context, chat string, until int64) error
+}

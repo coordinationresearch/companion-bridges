@@ -1869,6 +1869,74 @@ func (s *Session) markRead(ctx context.Context, chat string, upTo *store.Message
 	})
 }
 
+// Mute implements core.Muter.
+func (s *Session) Mute(ctx context.Context, chat string, until int64) error {
+	return s.gated(chat, func() error { return s.mute(ctx, chat, until) })
+}
+
+// mute is Mute under the Chat's leave gate. Where the connector handles
+// mutes (WhatsApp, Instagram, LinkedIn, X), it hands it the mute as
+// bridgev2 does with Beeper's mute account data, in the Chat's turn,
+// through the sign-in bridgev2 counts in the Chat. Where it doesn't
+// (Slack, Roam), the mute is Companion's own and reaches no Network.
+func (s *Session) mute(ctx context.Context, chat string, until int64) error {
+	login, err := s.ready()
+	if err != nil {
+		return err
+	}
+	mh, ok := login.Client.(bridgev2.MuteHandlingNetworkAPI)
+	if !ok {
+		return nil
+	}
+	portal, err := s.portal(ctx, login, chat)
+	if err != nil {
+		return core.NotSent(err)
+	}
+	// Checked before the turn too, as markRead does: queueing the turn
+	// records the sign-in in the portal, which is what this check reads.
+	if _, err := s.readLogin(ctx, login, portal); err != nil {
+		return core.NotSent(err)
+	}
+	return s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
+		up, err := s.readLogin(ctx, login, portal)
+		if err != nil {
+			return core.NotSent(err)
+		}
+		content := &event.BeeperMuteEventContent{MutedUntil: until}
+		// What handleMatrixAccountData hands the connector.
+		evt := &event.Event{
+			Type: event.AccountDataBeeperMute, RoomID: portal.MXID, Sender: ownerMXID,
+			Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
+		}
+		evt.Mautrix.EventSource = event.SourceAccountData
+		msg := &bridgev2.MatrixMute{MatrixEventBase: bridgev2.MatrixEventBase[*event.BeeperMuteEventContent]{
+			Event: evt, Content: content, Portal: portal,
+		}}
+		if err := mh.HandleMute(ctx, msg); err != nil {
+			return networkError(err)
+		}
+		// bridgev2 passes on a mute the Network reports only when it
+		// differs from its record of the account in the Chat, so the record
+		// takes the mute the Network now holds: a later change made on the
+		// phone, back to what the record held before, then reaches the store.
+		if up != nil {
+			up = up.CopyWithoutValues()
+		} else {
+			up = database.UserPortalFor(login.UserLogin, portal.PortalKey)
+		}
+		switch {
+		case until == 0:
+			up.MutedUntil = bridgev2.Unmuted
+		case until < 0:
+			up.MutedUntil = time.UnixMilli(event.MutedForever.UnixMilli())
+		default:
+			up.MutedUntil = time.UnixMilli(until)
+		}
+		s.br.DB.UserPortal.Put(ctx, up)
+		return nil
+	})
+}
+
 // readLogin is bridgev2's check before it hands the connector a receipt:
 // the sign-in it prefers for the portal, which must be this one. In a Chat
 // keyed to an account that is the account; in one shared by sign-ins, such
