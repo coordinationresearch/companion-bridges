@@ -19,26 +19,43 @@ import (
 // An answer is right for as long as nothing is written, and every write to
 // the file goes through this process: the data folder has one holder
 // (LockDir), and the store reaches its database only through handle, which
-// counts every Exec, Commit and onConn, and every query that isn't a SELECT.
-// So an answer is kept under the count it was read at, and the first read
-// after a write drops them all.
+// marks every Exec, transaction, join and query that isn't a SELECT as a
+// write. A write drops every kept answer before it starts, and nothing is
+// served from memory or kept until it has ended: a commit makes the write
+// seen by the next read of the file, so a kept answer from before it must
+// already be gone by then.
 
 // handle is the store's database. Only this file uses db, so a write added
-// to the store can't miss the count.
+// to the store can't miss being marked.
 type handle struct {
-	db   *sql.DB
-	mu   sync.Mutex
-	gen  uint64
-	kept map[memoKey]any
+	db *sql.DB
+	mu sync.Mutex
+	// gen moves at each write's start and end, so an answer read across
+	// either is never kept.
+	gen uint64
+	// writing counts the writes started and not ended.
+	writing int
+	kept    map[memoKey]any
 }
 
 // maxKept bounds the answers held for one account. A list of 200 Chats keeps
 // about 1,800.
 const maxKept = 20_000
 
-func (h *handle) wrote() {
+// begin marks a write as started, before anything of it reaches the file.
+func (h *handle) begin() {
 	h.mu.Lock()
 	h.gen++
+	h.writing++
+	h.kept = nil
+	h.mu.Unlock()
+}
+
+// end marks a write begin started as ended, once it is committed or undone.
+func (h *handle) end() {
+	h.mu.Lock()
+	h.gen++
+	h.writing--
 	h.kept = nil
 	h.mu.Unlock()
 }
@@ -46,25 +63,28 @@ func (h *handle) wrote() {
 // Close drops the kept answers, so a closed store fails every read, as a
 // write's gate expects.
 func (h *handle) Close() error {
-	defer h.wrote()
+	h.begin()
+	defer h.end()
 	return h.db.Close()
 }
 
-// Query counts a write too when q is not a SELECT, as an UPDATE that returns
-// its rows is (MarkGoneByID). The count moves while the rows are still open,
-// and they hold the store's one connection until the write is committed, so
-// a read under the new count waits for it.
+// Query marks a write when q is not a SELECT, as an UPDATE that returns its
+// rows is (MarkGoneByID). The write ends while the rows are still open, but
+// they hold the store's one connection until the statement is done, and with
+// nothing kept any read after it waits for that connection.
 func (h *handle) Query(q string, args ...any) (*sql.Rows, error) {
 	if !selects(q) {
-		defer h.wrote()
+		h.begin()
+		defer h.end()
 	}
 	return h.db.Query(q, args...)
 }
 
-// QueryRow counts a write as Query does.
+// QueryRow marks a write as Query does.
 func (h *handle) QueryRow(q string, args ...any) *sql.Row {
 	if !selects(q) {
-		defer h.wrote()
+		h.begin()
+		defer h.end()
 	}
 	return h.db.QueryRow(q, args...)
 }
@@ -74,43 +94,55 @@ func selects(q string) bool {
 	return len(q) > 6 && strings.EqualFold(q[:6], "SELECT")
 }
 
-// Exec counts a write even when it fails, since what a failed statement left
-// is not worth reasoning about.
+// Exec marks a write, failed or not, since what a failed statement left is
+// not worth reasoning about.
 func (h *handle) Exec(q string, args ...any) (sql.Result, error) {
-	defer h.wrote()
+	h.begin()
+	defer h.end()
 	return h.db.Exec(q, args...)
 }
 
+// Begin starts a transaction, marked as a write until its Commit or Rollback.
 func (h *handle) Begin() (*writeTx, error) {
+	h.begin()
 	tx, err := h.db.Begin()
 	if err != nil {
+		h.end()
 		return nil, err
 	}
 	return &writeTx{Tx: tx, h: h}, nil
 }
 
 // onConn runs fn on the store's one connection, for a join that attaches
-// another file, and counts a write after it.
+// another file, marked as a write throughout.
 func (h *handle) onConn(ctx context.Context, fn func(*sql.Conn) error) error {
+	h.begin()
+	defer h.end()
 	conn, err := h.db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer h.wrote()
 	defer conn.Close()
 	return fn(conn)
 }
 
-// writeTx is a transaction whose commit counts as a write. Until then no
-// other read sees what it did, so nothing kept is wrong.
+// writeTx is a transaction marked as a write from its start until the first
+// Commit or Rollback returns. Each store write defers a Rollback after its
+// Commit, so the mark ends once.
 type writeTx struct {
 	*sql.Tx
-	h *handle
+	h    *handle
+	done sync.Once
 }
 
 func (t *writeTx) Commit() error {
-	defer t.h.wrote()
+	defer t.done.Do(t.h.end)
 	return t.Tx.Commit()
+}
+
+func (t *writeTx) Rollback() error {
+	defer t.done.Do(t.h.end)
+	return t.Tx.Rollback()
 }
 
 type memoKind uint8
@@ -134,7 +166,7 @@ type memoKey struct {
 }
 
 // kept answers key from memory, or runs read and keeps its answer unless it
-// failed or something was written meanwhile. The answer is shared: a caller
+// failed, a write was open, or one started or ended meanwhile. The answer is shared: a caller
 // that gives out a pointer or a slice gives a copy.
 func kept[T any](h *handle, key memoKey, read func() (T, error)) (T, error) {
 	h.mu.Lock()
@@ -150,7 +182,7 @@ func kept[T any](h *handle, key memoKey, read func() (T, error)) (T, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.gen == gen {
+	if h.gen == gen && h.writing == 0 {
 		if h.kept == nil || len(h.kept) >= maxKept {
 			h.kept = map[memoKey]any{}
 		}

@@ -114,7 +114,8 @@ func TestKeptReadsFollowEveryWrite(t *testing.T) {
 			t.Fatalf("%s: %v", w.name, err)
 		}
 		got := readRow(t, s, "c", "ann")
-		s.db.wrote()
+		s.db.begin()
+		s.db.end()
 		if fresh := readRow(t, s, "c", "ann"); !reflect.DeepEqual(got, fresh) {
 			t.Errorf("after %s the kept row is\n%+v\nand the file holds\n%+v", w.name, got, fresh)
 		}
@@ -163,6 +164,42 @@ func TestKeptReadsTouchNoFile(t *testing.T) {
 	s.Close()
 	if !s.MayHaveLeft("c") {
 		t.Error("a closed store still says its Chat takes writes")
+	}
+}
+
+// While a write is open, from its start until its commit returns, no answer
+// comes from memory and none read then is kept: a commit shows the write to
+// the next read of the file, and a kept answer from before it would not.
+func TestNothingKeptWhileAWriteIsOpen(t *testing.T) {
+	s := memoStore(t)
+	s.EnsureChat("c", "me", "group")
+	key := memoKey{kind: memoChat, id: "kept-test"}
+	reads := 0
+	read := func() (int, error) { reads++; return reads, nil }
+	kept(s.db, key, read)
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept(s.db, key, read)
+	kept(s.db, key, read)
+	if reads != 3 {
+		t.Fatalf("an open transaction answered from memory: %d reads", reads)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	tx.Rollback()
+	kept(s.db, key, read)
+	if reads != 4 {
+		t.Fatalf("an answer read inside the transaction was kept: %d reads", reads)
+	}
+	kept(s.db, key, read)
+	if reads != 4 {
+		t.Fatalf("an answer read after the commit wasn't kept: %d reads", reads)
+	}
+	if s.db.writing != 0 {
+		t.Fatalf("%d writes still open after Commit and Rollback", s.db.writing)
 	}
 }
 
