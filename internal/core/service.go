@@ -2542,7 +2542,7 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 			if out.FileName == "" {
 				out.FileName = filepath.Base(p.File.Path)
 			}
-			kind = "file"
+			kind = fileKind(out.Mime)
 			file = &store.File{Name: out.FileName, Mime: out.Mime, Size: info.Size()}
 		}
 		if p.ReplyTo != "" {
@@ -2557,6 +2557,9 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 		sent, err := sl.sess.Send(context.WithoutCancel(ctx), chat, out)
 		if err != nil {
 			return nil, err
+		}
+		if file != nil {
+			file.URI, file.Width, file.Height = sent.FileURI, sent.Width, sent.Height
 		}
 		// The sending device gets no echo of its own message, so record it
 		// here, under the message the Network put the reply under: on Slack
@@ -3227,4 +3230,18 @@ func (s *Service) eventsSince(params json.RawMessage) (any, error) {
 	// the same moment.
 	more := len(events) > 0 && events[len(events)-1].Seq < latest
 	return map[string]any{"events": events, "latest": latest, "gap": gap, "more": more, "instance": s.journal.Instance()}, nil
+}
+
+// fileKind is a sent file's kind as a received one's reads: an image, video
+// or audio by its MIME type, so his own photo shows as a photo.
+func fileKind(mime string) string {
+	switch {
+	case strings.HasPrefix(mime, "image/"):
+		return "image"
+	case strings.HasPrefix(mime, "video/"):
+		return "video"
+	case strings.HasPrefix(mime, "audio/"):
+		return "audio"
+	}
+	return "file"
 }

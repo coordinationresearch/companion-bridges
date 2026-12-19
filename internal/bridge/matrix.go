@@ -1401,6 +1401,50 @@ func (m *matrix) localPath(uri id.ContentURIString) string {
 	return ""
 }
 
+// keptFile is the program's copy of a file the Owner sends: its path and the
+// URI localPath resolves it by. A send that fails leaves it: another message
+// with the same bytes may use it, and it is named by them, so it never grows.
+type keptFile struct {
+	path, uri string
+}
+
+// keep copies a file the Owner is sending into files, under the "u" ID of
+// its bytes that localPath resolves, as UploadMedia keeps one the Network
+// gave, so file.get serves his own photo as it does one he received. It
+// streams the copy and its hash, and renames it over that ID, so a partial
+// file left there before is replaced.
+func (m *matrix) keep(path string) (keptFile, error) {
+	dir, err := m.filesDir()
+	if err != nil {
+		return keptFile{}, err
+	}
+	src, err := os.Open(path)
+	if err != nil {
+		return keptFile{}, err
+	}
+	defer src.Close()
+	tmp, err := os.CreateTemp(dir, "tmp-*")
+	if err != nil {
+		return keptFile{}, err
+	}
+	sum := sha256.New()
+	_, err = io.Copy(io.MultiWriter(tmp, sum), src)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return keptFile{}, err
+	}
+	fileID := "u" + hex.EncodeToString(sum.Sum(nil)[:16])
+	dest := filepath.Join(dir, fileID)
+	if err := os.Rename(tmp.Name(), dest); err != nil {
+		os.Remove(tmp.Name())
+		return keptFile{}, err
+	}
+	return keptFile{path: dest, uri: "mxc://" + serverName + "/" + fileID}, nil
+}
+
 // offer registers a file the Owner is sending and returns the URI the
 // connector will ask for.
 func (m *matrix) offer(path string) (id.ContentURIString, func()) {
