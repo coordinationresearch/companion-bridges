@@ -194,6 +194,10 @@ type Sent struct {
 	// NoReply says the Network sent the message as no reply, though one was
 	// asked for: bridgev2 lost the target between the check and the send.
 	NoReply bool
+	// FileURI is the program's own copy of a file the Owner sent, which
+	// file.get serves: the sending device gets no echo carrying the
+	// Network's copy, so without it his own photo could not be shown.
+	FileURI string
 }
 
 // SeveralReactions is a Session whose Network keeps every reaction the

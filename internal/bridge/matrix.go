@@ -1401,6 +1401,41 @@ func (m *matrix) localPath(uri id.ContentURIString) string {
 	return ""
 }
 
+// keep copies a file the Owner sent into files, under the "u" ID localPath
+// resolves, as UploadMedia keeps one the Network gave, so file.get serves his
+// own photo as it does one he received.
+func (m *matrix) keep(path string) (id.ContentURIString, error) {
+	dir, err := m.filesDir()
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	fileID := "u" + hex.EncodeToString(sum[:16])
+	dest := filepath.Join(dir, fileID)
+	if _, err := os.Stat(dest); err != nil {
+		tmp, err := os.CreateTemp(dir, "tmp-*")
+		if err != nil {
+			return "", err
+		}
+		_, werr := tmp.Write(data)
+		if cerr := tmp.Close(); werr == nil {
+			werr = cerr
+		}
+		if werr == nil {
+			werr = os.Rename(tmp.Name(), dest)
+		}
+		if werr != nil {
+			os.Remove(tmp.Name())
+			return "", werr
+		}
+	}
+	return id.ContentURIString("mxc://" + serverName + "/" + fileID), nil
+}
+
 // offer registers a file the Owner is sending and returns the URI the
 // connector will ask for.
 func (m *matrix) offer(path string) (id.ContentURIString, func()) {

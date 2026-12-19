@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -236,6 +238,9 @@ func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, 
 	sent := &Sent{ID: chat + ":" + fakeAccount + ":3EB0FAKE", Ref: "$ref-1", Sender: fakeAccount, TS: time.Now().UnixMilli()}
 	if out.ReplyTo != nil {
 		sent.ReplyTo, sent.NoReply = s.net.replyRoot, s.net.noReply
+	}
+	if out.FilePath != "" {
+		sent.FileURI = "fixture:sent"
 	}
 	return sent, nil
 }
@@ -1416,5 +1421,41 @@ func TestReadyComesWhenANetworkFolderCannotBeListed(t *testing.T) {
 	}
 	if after := h.ok("accounts", nil); after["ready"] != true {
 		t.Errorf("ready is %v", after["ready"])
+	}
+}
+
+// A photo the Owner sends is stored as a photo, with its size and the
+// program's own copy, so it shows as one: the Network sends no echo of it.
+// Any other file stays a file.
+func TestOwnPhotoSendIsStoredAsAPhoto(t *testing.T) {
+	dir, fake := signedIn(t)
+	h := start(t, dir, fake)
+	defer h.svc.Close()
+	photo := filepath.Join(t.TempDir(), "plan.png")
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 3, 2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(photo, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.ok("send", map[string]any{"chat": ownChatID, "key": "photo", "file": map[string]any{"path": photo, "name": "plan.png", "mime": "image/png"}})
+	page := h.ok("messages.page", map[string]any{"chat": ownChatID})["messages"].([]any)
+	if len(page) != 1 {
+		t.Fatalf("own photo send stored %d times: %v", len(page), page)
+	}
+	m := page[0].(map[string]any)
+	f, _ := m["file"].(map[string]any)
+	if m["kind"] != "image" || f == nil || f["width"] != float64(3) || f["height"] != float64(2) {
+		t.Errorf("own photo send is not stored as a 3x2 photo: %v", m)
+	}
+	if got := h.ok("file.get", map[string]any{"chat": ownChatID, "id": m["id"]}); got["path"] == "" {
+		t.Errorf("file.get serves no copy of his own photo: %v", got)
+	}
+	// The fake gives every send one message ID, so the rest read fileKind.
+	for mime, want := range map[string]string{"application/pdf": "file", "video/mp4": "video", "audio/mpeg": "audio", "": "file"} {
+		if got := fileKind(mime); got != want {
+			t.Errorf("fileKind(%q) = %q, want %q", mime, got, want)
+		}
 	}
 }

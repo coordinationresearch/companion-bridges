@@ -9,6 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"os"
@@ -2542,8 +2546,11 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 			if out.FileName == "" {
 				out.FileName = filepath.Base(p.File.Path)
 			}
-			kind = "file"
+			kind = fileKind(out.Mime)
 			file = &store.File{Name: out.FileName, Mime: out.Mime, Size: info.Size()}
+			if kind == "image" {
+				file.Width, file.Height = imageSize(p.File.Path)
+			}
 		}
 		if p.ReplyTo != "" {
 			target, err := sl.part(chat, p.ReplyTo, p.ReplyToPart)
@@ -2557,6 +2564,9 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 		sent, err := sl.sess.Send(context.WithoutCancel(ctx), chat, out)
 		if err != nil {
 			return nil, err
+		}
+		if file != nil {
+			file.URI = sent.FileURI
 		}
 		// The sending device gets no echo of its own message, so record it
 		// here, under the message the Network put the reply under: on Slack
@@ -3227,4 +3237,32 @@ func (s *Service) eventsSince(params json.RawMessage) (any, error) {
 	// the same moment.
 	more := len(events) > 0 && events[len(events)-1].Seq < latest
 	return map[string]any{"events": events, "latest": latest, "gap": gap, "more": more, "instance": s.journal.Instance()}, nil
+}
+
+// fileKind is a sent file's kind as a received one's reads: an image, video
+// or audio by its MIME type, so his own photo shows as a photo.
+func fileKind(mime string) string {
+	switch {
+	case strings.HasPrefix(mime, "image/"):
+		return "image"
+	case strings.HasPrefix(mime, "video/"):
+		return "video"
+	case strings.HasPrefix(mime, "audio/"):
+		return "audio"
+	}
+	return "file"
+}
+
+// imageSize reads a PNG, JPEG or GIF's size from its header, or 0, 0.
+func imageSize(path string) (int, int) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0
+	}
+	defer f.Close()
+	c, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return 0, 0
+	}
+	return c.Width, c.Height
 }

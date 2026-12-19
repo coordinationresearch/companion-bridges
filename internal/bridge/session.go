@@ -1327,6 +1327,12 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		// Sent, but the bridge kept no row. The event ID still names it here.
 		sent.ID = string(evt.ID)
 	}
+	if out.FilePath != "" {
+		// It went, so a copy that can't be kept only leaves it without a preview.
+		if uri, err := s.mx.keep(out.FilePath); err == nil {
+			sent.FileURI = string(uri)
+		}
+	}
 	return sent, nil
 }
 
