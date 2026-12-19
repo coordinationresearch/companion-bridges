@@ -1401,19 +1401,11 @@ func (m *matrix) localPath(uri id.ContentURIString) string {
 	return ""
 }
 
-// keptFile is the program's copy of a file the Owner sends: its path, the
-// URI localPath resolves it by, and whether this send made it, so a send
-// that fails takes back only a copy it made.
+// keptFile is the program's copy of a file the Owner sends: its path and the
+// URI localPath resolves it by. A send that fails leaves it: another message
+// with the same bytes may use it, and it is named by them, so it never grows.
 type keptFile struct {
 	path, uri string
-	fresh     bool
-}
-
-// drop removes a copy this send made, after the send failed.
-func (k keptFile) drop() {
-	if k.fresh && k.path != "" {
-		os.Remove(k.path)
-	}
 }
 
 // keep copies a file the Owner is sending into files, under the "u" ID of
@@ -1446,12 +1438,11 @@ func (m *matrix) keep(path string) (keptFile, error) {
 	}
 	fileID := "u" + hex.EncodeToString(sum.Sum(nil)[:16])
 	dest := filepath.Join(dir, fileID)
-	_, before := os.Stat(dest)
 	if err := os.Rename(tmp.Name(), dest); err != nil {
 		os.Remove(tmp.Name())
 		return keptFile{}, err
 	}
-	return keptFile{path: dest, uri: "mxc://" + serverName + "/" + fileID, fresh: before != nil}, nil
+	return keptFile{path: dest, uri: "mxc://" + serverName + "/" + fileID}, nil
 }
 
 // offer registers a file the Owner is sending and returns the URI the

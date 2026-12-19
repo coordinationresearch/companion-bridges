@@ -198,6 +198,8 @@ type Sent struct {
 	// file.get serves: the sending device gets no echo carrying the
 	// Network's copy, so without it his own photo could not be shown.
 	FileURI string
+	// Width and Height are a sent image's, read from that copy.
+	Width, Height int
 }
 
 // SeveralReactions is a Session whose Network keeps every reaction the

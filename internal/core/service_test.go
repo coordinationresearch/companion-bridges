@@ -240,7 +240,7 @@ func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, 
 		sent.ReplyTo, sent.NoReply = s.net.replyRoot, s.net.noReply
 	}
 	if out.FilePath != "" {
-		sent.FileURI = "fixture:sent"
+		sent.FileURI, sent.Width, sent.Height = "fixture:sent", 3, 2
 	}
 	return sent, nil
 }

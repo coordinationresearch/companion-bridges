@@ -6,6 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"net/url"
@@ -1286,7 +1290,6 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			kept.drop()
 			return nil, core.NotSent(err)
 		}
 		uri, done := id.ContentURIString(kept.uri), func() {}
@@ -1315,10 +1318,13 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
 	}
 	if err := s.deliver(ctx, login, evt); err != nil {
-		kept.drop()
 		return nil, err
 	}
 	sent := &core.Sent{Ref: string(evt.ID), TS: evt.Timestamp, Sender: string(login.ID), ReplyTo: string(root), FileURI: kept.uri}
+	if kept.path != "" && msgTypeFor(out.Mime) == event.MsgImage {
+		// From the copy that went, so the size is that image's.
+		sent.Width, sent.Height = imageSize(kept.path)
+	}
 	if row, err := s.br.DB.Message.GetPartByMXID(ctx, evt.ID); err == nil && row != nil {
 		sent.ID, sent.Part, sent.Sender = string(row.ID), string(row.PartID), string(row.SenderID)
 		if !row.Timestamp.IsZero() {
@@ -2452,4 +2458,18 @@ func (s *Session) clearOpening(ctx context.Context, login *bridgev2.UserLogin, p
 	}
 	opening.Deleted = s.deliver(ctx, login, evt) == nil
 	return opening
+}
+
+// imageSize reads a PNG, JPEG or GIF's size from its header, or 0, 0.
+func imageSize(path string) (int, int) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0
+	}
+	defer f.Close()
+	c, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return 0, 0
+	}
+	return c.Width, c.Height
 }

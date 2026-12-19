@@ -9,10 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	_ "image/gif"
-	_ "image/jpeg"
-	_ "image/png"
 	"io"
 	"net/http"
 	"os"
@@ -2548,9 +2544,6 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 			}
 			kind = fileKind(out.Mime)
 			file = &store.File{Name: out.FileName, Mime: out.Mime, Size: info.Size()}
-			if kind == "image" {
-				file.Width, file.Height = imageSize(p.File.Path)
-			}
 		}
 		if p.ReplyTo != "" {
 			target, err := sl.part(chat, p.ReplyTo, p.ReplyToPart)
@@ -2566,7 +2559,7 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 			return nil, err
 		}
 		if file != nil {
-			file.URI = sent.FileURI
+			file.URI, file.Width, file.Height = sent.FileURI, sent.Width, sent.Height
 		}
 		// The sending device gets no echo of its own message, so record it
 		// here, under the message the Network put the reply under: on Slack
@@ -3251,18 +3244,4 @@ func fileKind(mime string) string {
 		return "audio"
 	}
 	return "file"
-}
-
-// imageSize reads a PNG, JPEG or GIF's size from its header, or 0, 0.
-func imageSize(path string) (int, int) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, 0
-	}
-	defer f.Close()
-	c, _, err := image.DecodeConfig(f)
-	if err != nil {
-		return 0, 0
-	}
-	return c.Width, c.Height
 }
