@@ -1401,39 +1401,57 @@ func (m *matrix) localPath(uri id.ContentURIString) string {
 	return ""
 }
 
-// keep copies a file the Owner sent into files, under the "u" ID localPath
-// resolves, as UploadMedia keeps one the Network gave, so file.get serves his
-// own photo as it does one he received.
-func (m *matrix) keep(path string) (id.ContentURIString, error) {
+// keptFile is the program's copy of a file the Owner sends: its path, the
+// URI localPath resolves it by, and whether this send made it, so a send
+// that fails takes back only a copy it made.
+type keptFile struct {
+	path, uri string
+	fresh     bool
+}
+
+// drop removes a copy this send made, after the send failed.
+func (k keptFile) drop() {
+	if k.fresh && k.path != "" {
+		os.Remove(k.path)
+	}
+}
+
+// keep copies a file the Owner is sending into files, under the "u" ID of
+// its bytes that localPath resolves, as UploadMedia keeps one the Network
+// gave, so file.get serves his own photo as it does one he received. It
+// streams the copy and its hash, and renames it over that ID, so a partial
+// file left there before is replaced.
+func (m *matrix) keep(path string) (keptFile, error) {
 	dir, err := m.filesDir()
 	if err != nil {
-		return "", err
+		return keptFile{}, err
 	}
-	data, err := os.ReadFile(path)
+	src, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return keptFile{}, err
 	}
-	sum := sha256.Sum256(data)
-	fileID := "u" + hex.EncodeToString(sum[:16])
+	defer src.Close()
+	tmp, err := os.CreateTemp(dir, "tmp-*")
+	if err != nil {
+		return keptFile{}, err
+	}
+	sum := sha256.New()
+	_, err = io.Copy(io.MultiWriter(tmp, sum), src)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return keptFile{}, err
+	}
+	fileID := "u" + hex.EncodeToString(sum.Sum(nil)[:16])
 	dest := filepath.Join(dir, fileID)
-	if _, err := os.Stat(dest); err != nil {
-		tmp, err := os.CreateTemp(dir, "tmp-*")
-		if err != nil {
-			return "", err
-		}
-		_, werr := tmp.Write(data)
-		if cerr := tmp.Close(); werr == nil {
-			werr = cerr
-		}
-		if werr == nil {
-			werr = os.Rename(tmp.Name(), dest)
-		}
-		if werr != nil {
-			os.Remove(tmp.Name())
-			return "", werr
-		}
+	_, before := os.Stat(dest)
+	if err := os.Rename(tmp.Name(), dest); err != nil {
+		os.Remove(tmp.Name())
+		return keptFile{}, err
 	}
-	return id.ContentURIString("mxc://" + serverName + "/" + fileID), nil
+	return keptFile{path: dest, uri: "mxc://" + serverName + "/" + fileID, fresh: before != nil}, nil
 }
 
 // offer registers a file the Owner is sending and returns the URI the

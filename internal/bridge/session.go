@@ -1275,12 +1275,24 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		return nil, core.NotSent(err)
 	}
 	content := &event.MessageEventContent{MsgType: event.MsgText, Body: out.Text}
+	// kept is the program's own copy of the file, taken before the send and
+	// the one the connector uploads, so what file.get serves later is what
+	// went. A copy that can't be taken sends the caller's file, with no copy.
+	var kept keptFile
 	if out.FilePath != "" {
-		info, err := os.Stat(out.FilePath)
+		path := out.FilePath
+		if k, err := s.mx.keep(out.FilePath); err == nil {
+			kept, path = k, k.path
+		}
+		info, err := os.Stat(path)
 		if err != nil {
+			kept.drop()
 			return nil, core.NotSent(err)
 		}
-		uri, done := s.mx.offer(out.FilePath)
+		uri, done := id.ContentURIString(kept.uri), func() {}
+		if kept.uri == "" {
+			uri, done = s.mx.offer(path)
+		}
 		defer done()
 		content.MsgType = msgTypeFor(out.Mime)
 		content.URL = uri
@@ -1303,9 +1315,10 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
 	}
 	if err := s.deliver(ctx, login, evt); err != nil {
+		kept.drop()
 		return nil, err
 	}
-	sent := &core.Sent{Ref: string(evt.ID), TS: evt.Timestamp, Sender: string(login.ID), ReplyTo: string(root)}
+	sent := &core.Sent{Ref: string(evt.ID), TS: evt.Timestamp, Sender: string(login.ID), ReplyTo: string(root), FileURI: kept.uri}
 	if row, err := s.br.DB.Message.GetPartByMXID(ctx, evt.ID); err == nil && row != nil {
 		sent.ID, sent.Part, sent.Sender = string(row.ID), string(row.PartID), string(row.SenderID)
 		if !row.Timestamp.IsZero() {
@@ -1326,12 +1339,6 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 	} else {
 		// Sent, but the bridge kept no row. The event ID still names it here.
 		sent.ID = string(evt.ID)
-	}
-	if out.FilePath != "" {
-		// It went, so a copy that can't be kept only leaves it without a preview.
-		if uri, err := s.mx.keep(out.FilePath); err == nil {
-			sent.FileURI = string(uri)
-		}
 	}
 	return sent, nil
 }
