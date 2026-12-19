@@ -60,11 +60,11 @@ func (s *Store) JoinHistory(path string) error {
 	}
 	ctx := context.Background()
 	// ATTACH holds for one connection only, so every step runs on this one.
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
+	return s.db.onConn(ctx, func(conn *sql.Conn) error { return joinOn(ctx, conn, path) })
+}
+
+// joinOn is JoinHistory's steps, on the store's connection.
+func joinOn(ctx context.Context, conn *sql.Conn, path string) error {
 	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS kept`, path); err != nil {
 		return err
 	}

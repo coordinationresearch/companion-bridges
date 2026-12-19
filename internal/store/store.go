@@ -228,7 +228,7 @@ type Message struct {
 }
 
 // Store is one account's messages.db.
-type Store struct{ db *sql.DB }
+type Store struct{ db *handle }
 
 // Open opens or creates messages.db at path with mode 600.
 func Open(path string) (*Store, error) {
@@ -301,7 +301,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{db: &handle{db: db}}, nil
 }
 
 // addHTMLColumn adds messages.html when the file lacks it, and drops the
@@ -426,11 +426,12 @@ func (s *Store) MarkCreated(chat string, ts int64) error {
 // IsCreated reports whether a chats.create on the account gave chat. A
 // failed read answers false.
 func (s *Store) IsCreated(chat string) bool {
-	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM created_chats WHERE chat = ?`, chat).Scan(&n); err != nil {
-		return false
-	}
-	return n > 0
+	created, err := kept(s.db, memoKey{kind: memoCreated, id: chat}, func() (bool, error) {
+		var n int
+		err := s.db.QueryRow(`SELECT COUNT(*) FROM created_chats WHERE chat = ?`, chat).Scan(&n)
+		return n > 0, err
+	})
+	return err == nil && created
 }
 
 // What a Chat's leave mark says (LeaveMark). The mark's whole life runs in
@@ -539,16 +540,23 @@ func (s *Store) Return(chat string, self Member, ts int64) (string, error) {
 	return was, tx.Commit()
 }
 
+type leaveMark struct {
+	state string
+	ts    int64
+}
+
 // LeaveMark is chat's leave mark, LeaveNone, Leaving or Left, and its time
 // in milliseconds, or the error that kept it from being read.
 func (s *Store) LeaveMark(chat string) (string, int64, error) {
-	var state string
-	var ts int64
-	err := s.db.QueryRow(`SELECT state, ts FROM left_chats WHERE chat = ?`, chat).Scan(&state, &ts)
-	if err == sql.ErrNoRows {
-		return LeaveNone, 0, nil
-	}
-	return state, ts, err
+	m, err := kept(s.db, memoKey{kind: memoLeave, id: chat}, func() (leaveMark, error) {
+		var m leaveMark
+		err := s.db.QueryRow(`SELECT state, ts FROM left_chats WHERE chat = ?`, chat).Scan(&m.state, &m.ts)
+		if err == sql.ErrNoRows {
+			return leaveMark{state: LeaveNone}, nil
+		}
+		return m, err
+	})
+	return m.state, m.ts, err
 }
 
 // LeaveState is LeaveMark's state for what only shows a Chat: a failed read
@@ -586,7 +594,10 @@ func scanChat(row interface{ Scan(...any) error }) (*Chat, error) {
 
 // GetChat returns a Chat, or nil when there is none.
 func (s *Store) GetChat(id string) (*Chat, error) {
-	return scanChat(s.db.QueryRow(`SELECT `+chatRead+` FROM chats WHERE id = ?`, id))
+	c, err := kept(s.db, memoKey{kind: memoChat, id: id}, func() (*Chat, error) {
+		return scanChat(s.db.QueryRow(`SELECT `+chatRead+` FROM chats WHERE id = ?`, id))
+	})
+	return c.copied(), err
 }
 
 // ChatCursor names the last Chat of a page. The next page starts after it.
@@ -809,7 +820,10 @@ func (s *Store) MessageByRef(ref string) (*Message, error) {
 // Page lists first, or nil. A removed message still counts: it is the
 // newest thing that happened in the Chat.
 func (s *Store) NewestMessage(chat string) (*Message, error) {
-	return scanMessage(s.db.QueryRow(`SELECT `+msgRead+` FROM messages WHERE chat = ? ORDER BY ts DESC, id DESC, part LIMIT 1`, chat))
+	m, err := kept(s.db, memoKey{kind: memoNewest, id: chat}, func() (*Message, error) {
+		return scanMessage(s.db.QueryRow(`SELECT `+msgRead+` FROM messages WHERE chat = ? ORDER BY ts DESC, id DESC, part LIMIT 1`, chat))
+	})
+	return m.copied(), err
 }
 
 // LatestMessage returns a Chat's newest message, or nil.
@@ -826,8 +840,9 @@ func (s *Store) LatestMessage(chat string) (*Message, error) {
 // A reply kept in its thread is not unread, as in UnreadAfter. A Chat with
 // nothing unread costs no read of its messages.
 func (s *Store) UnreadMentions(chat string) (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM (
+	return kept(s.db, memoKey{kind: memoMentions, id: chat}, func() (int, error) {
+		var n int
+		err := s.db.QueryRow(`SELECT COUNT(*) FROM (
 			SELECT id, MAX(ts) AS ts FROM messages
 			WHERE chat = ?1 AND from_me = 0 AND gone = 0
 				AND (SELECT unread FROM chats WHERE id = ?1) > 0
@@ -836,7 +851,8 @@ func (s *Store) UnreadMentions(chat string) (int, error) {
 			GROUP BY id ORDER BY ts DESC, id DESC LIMIT COALESCE((SELECT unread FROM chats WHERE id = ?1), 0)
 		) u
 		WHERE EXISTS (SELECT 1 FROM mentions WHERE chat = ?1 AND message = u.id)`, chat).Scan(&n)
-	return n, err
+		return n, err
+	})
 }
 
 // MarkChannel records whether a stored Chat is a channel, on a Network that
@@ -1064,6 +1080,11 @@ func (s *Store) SetReactionRef(chat, message string, r Reaction, ref string) err
 
 // Members lists a Chat's members by ID, with the account itself last.
 func (s *Store) Members(chat string) ([]Member, error) {
+	out, err := kept(s.db, memoKey{kind: memoMembers, id: chat}, func() ([]Member, error) { return s.readMembers(chat) })
+	return slices.Clone(out), err
+}
+
+func (s *Store) readMembers(chat string) ([]Member, error) {
 	rows, err := s.db.Query(`SELECT member, is_self FROM members WHERE chat = ? ORDER BY is_self, member`, chat)
 	if err != nil {
 		return nil, err
@@ -1086,6 +1107,11 @@ func (s *Store) Members(chat string) ([]Member, error) {
 // account itself, in the order Members lists them. A member with no name is
 // left out: a name is never made from an ID.
 func (s *Store) MemberNames(chat string, limit int) ([]string, error) {
+	out, err := kept(s.db, memoKey{kind: memoMemberNames, id: chat, n: limit}, func() ([]string, error) { return s.readMemberNames(chat, limit) })
+	return slices.Clone(out), err
+}
+
+func (s *Store) readMemberNames(chat string, limit int) ([]string, error) {
 	rows, err := s.db.Query(`SELECT c.name FROM members m JOIN contacts c ON c.id = m.member
 		WHERE m.chat = ? AND m.is_self = 0 AND c.name != '' ORDER BY m.member LIMIT ?`, chat, limit)
 	if err != nil {
@@ -1105,12 +1131,14 @@ func (s *Store) MemberNames(chat string, limit int) ([]string, error) {
 
 // MemberCount returns how many members a Chat has stored.
 func (s *Store) MemberCount(chat string) (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM members WHERE chat = ?`, chat).Scan(&n)
-	return n, err
+	return kept(s.db, memoKey{kind: memoMemberCount, id: chat}, func() (int, error) {
+		var n int
+		err := s.db.QueryRow(`SELECT COUNT(*) FROM members WHERE chat = ?`, chat).Scan(&n)
+		return n, err
+	})
 }
 
-func putMember(tx *sql.Tx, chat string, m Member) error {
+func putMember(tx *writeTx, chat string, m Member) error {
 	if m.Self {
 		// One row for the account itself, whichever of its IDs came last.
 		if _, err := tx.Exec(`DELETE FROM members WHERE chat = ? AND is_self = 1 AND member != ?`, chat, m.ID); err != nil {
@@ -1315,8 +1343,14 @@ func (s *Store) RenameContact(id, name string) ([]string, error) {
 
 // ContactName returns a person's name, or "".
 func (s *Store) ContactName(id string) string {
-	var name string
-	s.db.QueryRow(`SELECT name FROM contacts WHERE id = ?`, id).Scan(&name)
+	name, _ := kept(s.db, memoKey{kind: memoContact, id: id}, func() (string, error) {
+		var name string
+		err := s.db.QueryRow(`SELECT name FROM contacts WHERE id = ?`, id).Scan(&name)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil
+		}
+		return name, err
+	})
 	return name
 }
 
