@@ -2334,30 +2334,35 @@ func (s *Service) guardRead(sl *slot, chat string) error {
 // or X, which the send then accepts. A Chat the account left stays shut, and
 // so does every Network whose writes don't reach the Chats it sent.
 func (s *Service) guardSend(sl *slot, chat string) error {
-	if s.guardChat(sl, chat) == nil {
+	if s.guardChat(sl, chat) == nil || s.requestTakesText(sl, chat) {
 		return nil
 	}
-	if chat == "" || sl.st.LeaveState(chat) == store.Left {
-		return protocol.Err(protocol.CodeNotOwnChat)
-	}
-	if reachesSentChats(WritesOf(s.networks[sl.network])) {
-		if rs, ok := sl.sess.(RequestSender); ok && rs.CanSendToRequest(chat) {
-			return nil
-		}
-	}
 	return protocol.Err(protocol.CodeNotOwnChat)
+}
+
+// requestTakesText is guardSend's half past guardChat: a Chat the account
+// hasn't left, on a Network whose writes reach the Chats it sent, that the
+// Session's CanSendToRequest says a pressed text may go to.
+func (s *Service) requestTakesText(sl *slot, chat string) bool {
+	if chat == "" || sl.st.LeaveState(chat) == store.Left || !reachesSentChats(WritesOf(s.networks[sl.network])) {
+		return false
+	}
+	rs, ok := sl.sess.(RequestSender)
+	return ok && rs.CanSendToRequest(chat)
 }
 
 // guardUnpressedSend is guardChat for a send with no file that nobody
 // pressed: Auto, an Ask, the Terminal, or a Companion that predates the
 // flag. Only the Owner's own press may accept a message request, so where
 // guardSend would let a pressed send into one it refuses with
-// message_request, and elsewhere it answers as guardChat. Both read the
+// message_request, and elsewhere it answers as guardChat. It asks guardChat
+// once: a request that ends between its reads fails closed, never into
+// message_request by a second guardChat that let it through. Both read the
 // request state bridgev2 holds for the portal now (CanWrite, IsCreatedChat,
 // CanSendToRequest), never a kept flag.
 func (s *Service) guardUnpressedSend(sl *slot, chat string) error {
 	err := s.guardChat(sl, chat)
-	if err != nil && s.guardSend(sl, chat) == nil {
+	if err != nil && s.requestTakesText(sl, chat) {
 		return protocol.Err(protocol.CodeMessageRequest)
 	}
 	return err
