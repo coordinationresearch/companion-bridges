@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	slackgo "github.com/slack-go/slack"
 	"go.mau.fi/mautrix-meta/pkg/messagix/graphql"
@@ -16,6 +17,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/event"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
@@ -105,12 +107,21 @@ func (c *igFakeClient) CreateGroup(_ context.Context, params *bridgev2.GroupCrea
 	}, nil
 }
 
-// HandleMatrixRoomName takes any name but "Refused". No notice of the rename
-// follows it.
+// HandleMatrixRoomName takes any name but "Refused" and "Ignored", and "Raced"
+// comes back with someone else's newer name already in. No notice of the
+// rename follows the others.
 func (c *igFakeClient) HandleMatrixRoomName(_ context.Context, msg *bridgev2.MatrixRoomName) (bool, error) {
 	c.f.note("name " + string(msg.Portal.ID))
-	if msg.Content.Name == "Refused" {
+	switch msg.Content.Name {
+	case "Refused":
 		return false, errors.New("fixture refusal")
+	case "Ignored":
+		return false, nil
+	case "Raced":
+		c.login.QueueRemoteEvent(&simplevent.ChatInfoChange{
+			EventMeta:      simplevent.EventMeta{Type: bridgev2.RemoteEventChatInfoChange, PortalKey: msg.Portal.PortalKey, Timestamp: time.Now()},
+			ChatInfoChange: &bridgev2.ChatInfoChange{ChatInfo: &bridgev2.ChatInfo{Name: ptr.Ptr("Newer Name")}},
+		})
 	}
 	return true, nil
 }
@@ -122,7 +133,7 @@ func TestInstagramNamesAGroupOnceItIsMade(t *testing.T) {
 		name, stored string
 		unnamed      bool
 		calls        int
-	}{{"Test Group", "Test Group", false, 2}, {"Refused", "", true, 2}, {"", "", false, 1}} {
+	}{{"Test Group", "Test Group", false, 2}, {"Refused", "", true, 2}, {"Ignored", "", true, 2}, {"Raced", "Newer Name", false, 2}, {"", "", false, 1}} {
 		t.Run("name "+tc.name, func(t *testing.T) {
 			f := newIGFake()
 			sess, st := openIG(t, igAdapter{Instagram: NewInstagram(), f: f}, filepath.Join(t.TempDir(), igMain), igMain)

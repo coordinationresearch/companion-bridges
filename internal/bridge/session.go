@@ -2588,14 +2588,21 @@ func (s *Session) nameGroup(ctx context.Context, login *bridgev2.UserLogin, port
 	if !ok {
 		return errors.New("the connector names no group")
 	}
-	_, err := api.HandleMatrixRoomName(ctx, &bridgev2.MatrixRoomName{
+	before := portal.Name
+	took, err := api.HandleMatrixRoomName(ctx, &bridgev2.MatrixRoomName{
 		MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{Content: &event.RoomNameEventContent{Name: name}, Portal: portal},
 	})
 	if err != nil {
 		return err
 	}
+	if !took {
+		return errors.New("the connector didn't apply the name")
+	}
 	if err := s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
-		portal.UpdateInfo(ctx, &bridgev2.ChatInfo{Name: &name}, login, nil, time.Now())
+		// A name the Network sent meanwhile is at least as new as this one.
+		if portal.Name == before {
+			portal.UpdateInfo(ctx, &bridgev2.ChatInfo{Name: &name}, login, nil, time.Now())
+		}
 		return nil
 	}); err != nil {
 		login.Log.Warn().Err(err).Msg("A new group was named, but the name wasn't stored yet")
