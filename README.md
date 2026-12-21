@@ -1365,6 +1365,8 @@ gives a pinned Chat, which is also the one `tag` holds in `chats.list` and
   the store doesn't hold or one the account left `not_own_chat`, and a
   missing key `key_required`. None of these uses the key. `guardTag`, like
   `guardMute`, asks no write scope: a pin reaches no one but the account.
+  A leave still unsure lets a pin through, and the pin's turn reads the
+  leave mark again, so one the Network confirmed meanwhile refuses it.
 - `done` says the Network took the pin. The Chat's one `tag` then holds it,
   replacing any other, and `chat.changed` goes out with the reason `tag`,
   both in the Chat's turn. A key seen before answers what it did and

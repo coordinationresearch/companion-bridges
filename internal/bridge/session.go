@@ -2024,6 +2024,11 @@ func (s *Session) tag(ctx context.Context, chat, tag string, took func() error) 
 		if _, err := s.readLogin(ctx, login, portal); err != nil {
 			return core.NotSent(err)
 		}
+		// A leave still unsure passed the gate, and the Network's word that
+		// it went may have come in an earlier turn: read the mark again.
+		if s.st != nil && s.st.MayHaveLeft(chat) {
+			return core.NotSent(errNotOwnChat)
+		}
 		content := &event.TagEventContent{Tags: event.Tags{}}
 		if tag != "" {
 			content.Tags[event.RoomTag(tag)] = event.TagMetadata{}

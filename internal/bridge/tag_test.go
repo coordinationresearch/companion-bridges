@@ -183,6 +183,39 @@ func TestTagOfALeftChatReachesNothing(t *testing.T) {
 	}
 }
 
+// A leave still unsure lets a tag through the gate. When the Network's
+// word that the leave went comes in a turn ahead of the tag's, the tag's
+// own turn reads the mark again and reaches nothing.
+func TestTagAfterALeaveConfirmedInAnEarlierTurnReachesNothing(t *testing.T) {
+	h, client := waTagging(t)
+	sess := h.session()
+	st := sess.st
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	if _, err := st.MarkLeaving(xGroup, now); err != nil {
+		t.Fatal(err)
+	}
+	held, release := make(chan struct{}), make(chan struct{})
+	go sess.inTurn(sess.login(), sess.exactPortal(ctx, xGroupKey), func(context.Context, *bridgev2.Portal) error {
+		close(held)
+		<-release
+		_, err := st.ConfirmLeave(xGroup, now)
+		return err
+	})
+	<-held
+	ran := false
+	answer := make(chan error, 1)
+	go func() { answer <- sess.Tag(ctx, xGroup, store.TagPinned, func() error { ran = true; return nil }) }()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	if err := <-answer; !core.IsNotSent(err) || ran {
+		t.Errorf("a pin queued behind the leave's confirmation: want a sure refusal that stores nothing, got %v (stored: %v)", err, ran)
+	}
+	if n := len(client.handed()); n != 0 {
+		t.Errorf("the connector was handed %d tags", n)
+	}
+}
+
 // The tag is stored in the Chat's turn, right after the connector took it,
 // so a change the Network reports in a later turn lands after it. A tag the
 // connector took that the store then fails to record is unsure.
