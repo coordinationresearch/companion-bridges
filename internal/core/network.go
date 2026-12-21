@@ -738,3 +738,14 @@ type Muter interface {
 	// either, unless its own failure is the error.
 	Mute(ctx context.Context, chat string, until int64, took func() error) error
 }
+
+// Tagger is a Session that may pin and unpin a Chat for the account
+// (chats.tag). A Session that is not one answers chats.tag with unsupported
+// before the key is used.
+type Tagger interface {
+	// Tag gives chat the one tag tag, store.TagPinned to pin it, or none
+	// when tag is empty. It reaches the Network where the Network has a pin
+	// (or a star) of its own; where it has none, the pin is Companion's own
+	// and asks no one. took, its answer and its errors read as Muter.Mute's.
+	Tag(ctx context.Context, chat, tag string, took func() error) error
+}

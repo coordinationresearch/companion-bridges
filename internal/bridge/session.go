@@ -1986,6 +1986,65 @@ func (s *Session) mute(ctx context.Context, chat string, until int64, took func(
 	})
 }
 
+// Tag implements core.Tagger.
+func (s *Session) Tag(ctx context.Context, chat, tag string, took func() error) error {
+	return s.gated(chat, func() error { return s.tag(ctx, chat, tag, took) })
+}
+
+// tag is Tag under the Chat's leave gate, mute's twin for a pin. Where the
+// connector handles room tags (WhatsApp, Instagram, LinkedIn, X, Slack), it
+// hands it the tags bridgev2 builds from Beeper's room tags account data,
+// the favourite tag alone for a pin and no tag for an unpin, in the Chat's
+// turn, through the sign-in bridgev2 counts in the Chat, and runs took in
+// that turn once the connector took it. Each connector reads the favourite
+// tag as its own: a pin on WhatsApp, Instagram and X, a star on LinkedIn
+// and Slack. Where the connector has none (Roam), the pin is Companion's
+// own: took runs at once and no Network hears of it.
+func (s *Session) tag(ctx context.Context, chat, tag string, took func() error) error {
+	login, err := s.ready()
+	if err != nil {
+		return err
+	}
+	th, ok := login.Client.(bridgev2.TagHandlingNetworkAPI)
+	if !ok {
+		if err := took(); err != nil {
+			return core.NotSent(err)
+		}
+		return nil
+	}
+	portal, err := s.portal(ctx, login, chat)
+	if err != nil {
+		return core.NotSent(err)
+	}
+	// Checked before the turn too, as mute does.
+	if _, err := s.readLogin(ctx, login, portal); err != nil {
+		return core.NotSent(err)
+	}
+	return s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
+		if _, err := s.readLogin(ctx, login, portal); err != nil {
+			return core.NotSent(err)
+		}
+		content := &event.TagEventContent{Tags: event.Tags{}}
+		if tag != "" {
+			content.Tags[event.RoomTag(tag)] = event.TagMetadata{}
+		}
+		// What handleMatrixAccountData hands the connector.
+		evt := &event.Event{
+			Type: event.AccountDataRoomTags, RoomID: portal.MXID, Sender: ownerMXID,
+			Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
+		}
+		evt.Mautrix.EventSource = event.SourceAccountData
+		msg := &bridgev2.MatrixRoomTag{MatrixEventBase: bridgev2.MatrixEventBase[*event.TagEventContent]{
+			Event: evt, Content: content, Portal: portal,
+		}}
+		if err := th.HandleRoomTag(ctx, msg); err != nil {
+			return networkError(err)
+		}
+		// The Network took it, so a failure from here on is no refusal.
+		return took()
+	})
+}
+
 // readLogin is bridgev2's check before it hands the connector a receipt:
 // the sign-in it prefers for the portal, which must be this one. In a Chat
 // keyed to an account that is the account; in one shared by sign-ins, such
