@@ -18,7 +18,8 @@ connector connects, and the Chats and history it brings in are stored in the
 account's folder as WhatsApp's are. Instagram has the own Chat it defines
 below. LinkedIn and X have none, and write in any Chat the Network has sent.
 They also start one-to-one Chats with `chats.create`. Slack writes in any
-Chat Slack has sent and starts none (see Slack below).
+Chat Slack has sent and starts no one-to-one Chat (see Slack below).
+`chats.create` makes groups on LinkedIn, Instagram and Slack too.
 
 Roam has no mautrix connector. The program carries its own,
 `internal/roam/connector`, a `bridgev2` connector on the client protocol
@@ -91,17 +92,20 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   sends, reacts, sends files, marks read, and edits and deletes the
   account's own messages in a Chat it gave. This is the Owner's decision of
   2026-11-24.
+- On LinkedIn, Instagram and Slack, makes a group with `chats.create`. This
+  is the Owner's decision of 2026-12-17, which widened decisions 39 and 43.
+  On X it makes none yet.
 - On X, starts a one-to-one Chat by X user ID (`chats.create`), which sends
   nothing, and writes in a Chat it gave as LinkedIn does. This is the
   Owner's decision 43, as decision 39 was for LinkedIn.
 - On Instagram, sends, replies, reacts, sends files, marks read, and edits
   and deletes the account's own messages in any Chat Instagram sent that
-  isn't a message request, and starts none. This is the Owner's decision of
-  2026-11-26.
+  isn't a message request, and starts no one-to-one Chat. This is the
+  Owner's decision of 2026-11-26.
 - On Slack, sends, replies, reacts, sends files, marks read, and edits and
   deletes the account's own messages in any Chat Slack sent, DMs, group DMs
-  and channels, and starts none. This is the Owner's decision of
-  2026-11-30.
+  and channels, and starts no one-to-one Chat. This is the Owner's decision
+  of 2026-11-30.
 - Signs in to Roam through the window on Roam's own sign-in page. It brings
   in every DM, group DM, channel and meeting Chat, with history (decision 51
   of 2026-12-07; see Roam below). It sends, replies, reacts, sends files and
@@ -258,7 +262,7 @@ Each line is one JSON object.
 Each Network in `hello` also carries `writes`, which Chats its writes may
 reach: `any_chat` for `whatsapp`, `existing_chats` for `instagram`, `slack`
 and `roam` (any Chat the Network sent that is not a message request, with no
-`chats.create` and no `contacts.check`), and `existing_and_created_chats` for
+`chats.create` for a one-to-one Chat and no `contacts.check`), and `existing_and_created_chats` for
 `linkedin` and `x` (the same, and `chats.create` for a one-to-one Chat). A caller reads each Chat's `writable` to know
 whether a write may go there now.
 A caller that doesn't know a value treats it as `own_chat_only`. A Chat `chats.list` and `chats.get`
@@ -284,10 +288,28 @@ can leave that Chat now, so a caller tells a Network that leaves nothing from
 a Chat it may not leave. A caller that sees no `leave` treats it as false.
 It carries `custom_emoji` too: true when `react` takes a custom emoji's key
 there (`slack` and `roam`), false otherwise.
+
+Each Network in `hello` carries `groups` as well: what a new group needs
+there, or null when `chats.create` makes none (`x` and `roam`).
+
+    "groups": {"name": "required", "least": 2, "most": 20}
+
+`name` is `required`, `optional`, or `none` when the Network's groups take no
+name. `least` and `most` count the members besides the account.
+
+| Network     | `name`     | `least` | `most` |
+|-------------|------------|---------|--------|
+| `whatsapp`  | `required` | 1       | 20     |
+| `linkedin`  | `required` | 2       | 20     |
+| `instagram` | `optional` | 2       | 20     |
+| `slack`     | `none`     | 2       | 8      |
+
+A caller that sees no `groups` asks for a group on WhatsApp alone.
+
 `contacts.check`, `chats.create`, `chats.leave`, `chats.mute`, `chats.tag`, `network.read` and `delete` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
-no difference but the `writes`, `leave` and `custom_emoji` values, the `methods` and
+no difference but the `writes`, `leave`, `custom_emoji` and `groups` values, the `methods` and
 `features` lists, and Chats that leave `chats.list` after a `chats.leave`.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
@@ -1147,6 +1169,15 @@ folder, and sends nothing anyone sees.
   connector moves to the hidden ID at start when it knows that ID, or on
   that Chat's next message, is a second Chat until then, by either input.
 - `result.chat` is the Chat ID every other method takes, so `send` can follow.
+- A group on LinkedIn, Instagram or Slack follows the `groups` rule `hello`
+  gives for it. Its members are user IDs in the Network's own shape, never
+  the account's own and never a number. Anything else answers `bad_request`
+  before anything goes out. The create sends one request and never sends it
+  again. The Network's own refusal answers `not_done` with `result.refusal`,
+  as LinkedIn's below. Any other failure from the call on is `unsure`: the
+  group may exist, so a caller doesn't try again under a new key.
+- `result.unnamed` is true when the group was made but couldn't be given its
+  name.
 - The key answers as `send`'s does in `send.status`. A key seen before
   answers what it did and checks and makes nothing, so a retry never makes
   a second group. A key used by another method, or by a `chats.create` with
@@ -1415,7 +1446,8 @@ next activity.
 
 `chats.create` on LinkedIn starts the one-to-one Chat with one person, by
 their profile ID, through the connector's own start (`CreateChatWithGhost`),
-the Owner's decision of 2026-11-24.
+the Owner's decision of 2026-11-24. With a `name` and 2 to 20 profile IDs it
+makes a group (`CreateGroup`), the Owner's decision of 2026-12-17.
 
     request   {"method": "chats.create", "params": {"account": "linkedin:ACoAA...",
                "key": "k-3", "members": ["ACoAA..."]}}
@@ -1425,11 +1457,12 @@ the Owner's decision of 2026-11-24.
 
 - The one member is a profile ID in the connector's shape: `ACoAA` and 39
   characters in all, letters, digits, `-` and `_`, and never the account's
-  own. A number, a `name`, two members or any other ID answers `bad_request`
-  before anything goes out. LinkedIn checks no numbers, so there is no
+  own. A group takes the same IDs, and needs its `name`. A number, a `name`
+  with one member, two members with no `name` or any other ID answers
+  `bad_request` before anything goes out. LinkedIn checks no numbers, so there is no
   `contacts.check` and no hourly count.
-- It finds the conversation the account already has with them, or makes
-  one. LinkedIn makes a conversation only by sending into it, so the
+- It finds the conversation the account already has with one person, or
+  makes one. A group is always a new one, and gets the same opening message. LinkedIn makes a conversation only by sending into it, so the
   connector then sends "New chat" as the account. The program waits up to 6
   seconds for that message, deletes it for everyone as soon as it arrives,
   and names it in `result.opening`: its `message` and `part`, and `deleted`,
@@ -1528,7 +1561,10 @@ and removal from the workspace.
 Writes reach any Chat Slack has sent: DMs, group DMs and channels, as on
 Instagram (`existing_chats`, the Owner's decision of 2026-11-30). `hello`
 says `existing_chats` for `slack`, and each Chat's `writable` says whether a
-write may go there now. The program starts no Slack Chat. The own Chat is
+write may go there now. The program starts no Slack DM. `chats.create` with
+2 to 8 of the workspace's people and no `name` opens a group DM, the Owner's
+decision of 2026-12-17. When the same people already share one, Slack gives
+that one back. It tells nobody until a message goes in. The own Chat is
 the DM with yourself, Slack's "message yourself"; the connector makes it
 only once Slack has a message in it.
 

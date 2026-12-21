@@ -66,7 +66,7 @@ type ChatCreator interface {
 	CreatesChats() bool
 	// CreateChat makes or finds a Chat with members, Network user IDs. With
 	// name "" and one member it is the one-to-one Chat with that member;
-	// otherwise it is a new group named name. It returns the Network's ID of
+	// otherwise it is a group, named name unless that is "". It returns the Network's ID of
 	// the Chat, which the store holds by then, so a write can follow. An
 	// error that is not NotSent leaves the outcome unsure.
 	CreateChat(ctx context.Context, members []string, name string) (Created, error)
@@ -80,6 +80,9 @@ type Created struct {
 	// Chat, on a Network that makes a conversation only by sending into it
 	// (LinkedIn's "New chat"), or nil when none showed.
 	Opening *Opening
+	// Unnamed is true when a group was made and the Network then did not
+	// take the name asked for.
+	Unnamed bool
 }
 
 // Opening is the connector's own message that opened a new Chat.
@@ -348,10 +351,11 @@ func createRequest(members []string, name *string) string {
 // new group with a name, under a write key. On a Network whose writes reach
 // any Chat (WhatsApp), each member is a user ID a contacts.check answered or
 // a member of a stored Chat holds, or a number in E.164 that a check answers
-// now. On one whose writes reach the
-// Chats chats.create gave (LinkedIn), it is the one-to-one Chat alone, with
-// one user ID the Session's ValidMember takes, and the answer names the
-// connector's opening message when one showed.
+// now. On any other, each is a user ID the Session's ValidMember takes: the
+// one-to-one Chat needs a Network whose writes reach the Chats chats.create
+// gave (LinkedIn, X), and a group one that says what its groups need
+// (GroupsOf). The answer names the connector's opening message when one
+// showed.
 func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		Account, Key string
@@ -369,8 +373,9 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 			return nil, protocol.Err(protocol.CodeBadRequest)
 		}
 	}
-	// One member and no name is the one-to-one Chat; a name makes a group.
-	if len(members) == 0 || len(members) > MaxGroupMembers || (p.Name == nil && len(members) != 1) {
+	// One member and no name is the one-to-one Chat; anything else is a group.
+	group := p.Name != nil || len(members) != 1
+	if len(members) == 0 || len(members) > MaxGroupMembers {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
 	var phones []string
@@ -401,23 +406,37 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 	if !ok || !creator.CreatesChats() {
 		return nil, protocol.Err(protocol.CodeUnsupported)
 	}
+	writes, rule := WritesOf(s.networks[sl.network]), GroupsOf(s.networks[sl.network])
+	if group {
+		if rule == nil {
+			return nil, protocol.Err(protocol.CodeUnsupported)
+		}
+		if len(members) < rule.Least || len(members) > rule.Most ||
+			(p.Name == nil && rule.Name == GroupNameRequired) || (p.Name != nil && rule.Name == GroupNameNone) {
+			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+	}
 	var checker ContactChecker
-	switch WritesOf(s.networks[sl.network]) {
-	case WritesAnyChat:
+	switch {
+	case writes == WritesAnyChat:
 		c, ok := sl.sess.(ContactChecker)
 		if !ok || !c.ChecksPhones() {
 			return nil, protocol.Err(protocol.CodeUnsupported)
 		}
 		checker = c
-	case WritesCreatedChats, WritesExistingAndCreatedChats:
-		// One person by their user ID: such a Network checks no numbers, and
-		// the program makes no group on it.
+	case group || reachesCreatedChats(writes):
+		// People by their user IDs: such a Network checks no numbers.
 		mc, ok := sl.sess.(MemberChecker)
 		if !ok {
 			return nil, protocol.Err(protocol.CodeUnsupported)
 		}
-		if p.Name != nil || len(phones) > 0 || !mc.ValidMember(members[0]) {
+		if len(phones) > 0 {
 			return nil, protocol.Err(protocol.CodeBadRequest)
+		}
+		for _, m := range members {
+			if !mc.ValidMember(m) {
+				return nil, protocol.Err(protocol.CodeBadRequest)
+			}
 		}
 	default:
 		return nil, protocol.Err(protocol.CodeUnsupported)
@@ -474,7 +493,7 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 		users = append(users, m)
 	}
 	users = uniqueStrings(users)
-	if p.Name == nil && len(users) != 1 {
+	if !group && len(users) != 1 {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
 	w, started, err := s.writes.BeginRequest(sl.network, account, p.Key, "chats.create", "", request)
@@ -493,6 +512,10 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 	switch {
 	case runErr == nil:
 		result := map[string]any{"chat": chatID(sl.network, account, made.Chat)}
+		if made.Unnamed {
+			result["unnamed"] = true
+			s.logf(sl.network + " made a group and didn't take its name")
+		}
 		if o := made.Opening; o != nil {
 			opening := map[string]any{"message": o.ID, "deleted": o.Deleted}
 			if o.Part != "" {

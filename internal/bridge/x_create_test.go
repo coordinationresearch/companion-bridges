@@ -129,7 +129,11 @@ func TestXChatsCreate(t *testing.T) {
 		if c.name != nil {
 			params["name"] = c.name
 		}
-		if _, code := h.call("chats.create", params); code != protocol.CodeBadRequest {
+		want := protocol.CodeBadRequest
+		if c.name != nil || len(c.members) > 1 {
+			want = protocol.CodeUnsupported
+		}
+		if _, code := h.call("chats.create", params); code != want {
 			t.Errorf("%q %v answered %q", c.members, c.name, code)
 		}
 	}

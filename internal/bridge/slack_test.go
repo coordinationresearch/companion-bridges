@@ -257,8 +257,9 @@ func TestSlackWritesInEveryChatItSent(t *testing.T) {
 	if (Slack{}).IsOwnChat(&bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: slTeam + "-U0ELSE"}, Bridge: sess.br}, slSelfDM) {
 		t.Error("another account owns no Chat of this one")
 	}
-	if (&Session{ad: Slack{}}).CreatesChats() {
-		t.Error("Slack starts Chats")
+	// It makes group DMs and starts no one-to-one Chat.
+	if _, err := sess.CreateChat(ctx, []string{"t0fixture-u0other"}, ""); !core.IsNotSent(err) {
+		t.Errorf("a one-to-one Chat: want a sure refusal, got %v", err)
 	}
 	msg := func(room id.RoomID) *event.Event {
 		return &event.Event{Type: event.EventMessage, ID: sess.mx.newEventID(), RoomID: room, Sender: ownerMXID, Timestamp: time.Now().UnixMilli(),

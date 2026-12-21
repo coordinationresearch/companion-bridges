@@ -20,9 +20,19 @@ type anyChatNet struct {
 	// chatWriter gives the Session CanWrite, true for every stored Chat.
 	chatWriter bool
 	maker      *fakeMaker
+	// groups is what the Network says its new groups need. Unset, a Network
+	// whose writes reach any Chat says what WhatsApp does.
+	groups *GroupRule
 }
 
 func (n anyChatNet) Writes() string { return n.writes }
+
+func (n anyChatNet) Groups() *GroupRule {
+	if n.groups == nil && n.writes == WritesAnyChat {
+		return &GroupRule{Name: GroupNameRequired, Least: 1, Most: MaxGroupMembers}
+	}
+	return n.groups
+}
 
 func (n anyChatNet) Open(ctx context.Context, dir string, st *store.Store, sink Sink) (Session, error) {
 	s, err := n.fakeNet.Open(ctx, dir, st, sink)
@@ -183,6 +193,74 @@ func TestExistingChatsStartNoChat(t *testing.T) {
 	}
 	if m.made != 0 || m.asked != 0 {
 		t.Errorf("the Network was asked to make %d Chats and check %d numbers", m.made, m.asked)
+	}
+}
+
+// memberSess is makerSess on a Network that checks members by their user IDs.
+type memberSess struct{ makerSess }
+
+func (s memberSess) ValidMember(user string) bool { return user != "" && user[0] == 'u' }
+
+type memberNet struct{ anyChatNet }
+
+func (n memberNet) Open(ctx context.Context, dir string, st *store.Store, sink Sink) (Session, error) {
+	s, err := n.anyChatNet.Open(ctx, dir, st, sink)
+	if err != nil {
+		return nil, err
+	}
+	return memberSess{s.(makerSess)}, nil
+}
+
+// A Network that says what its groups need makes one under that rule, though
+// its writes start no one-to-one Chat. hello carries the rule.
+func TestChatsCreateGroupRule(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		rule  *GroupRule
+		group any
+		ids   []string
+		want  string
+	}{
+		{"no rule", nil, "Test Group", []string{"u1", "u2"}, protocol.CodeUnsupported},
+		{"name required", &GroupRule{GroupNameRequired, 2, 3}, "Test Group", []string{"u1", "u2"}, ""},
+		{"name missing", &GroupRule{GroupNameRequired, 2, 3}, nil, []string{"u1", "u2"}, protocol.CodeBadRequest},
+		{"name left out", &GroupRule{GroupNameOptional, 2, 3}, nil, []string{"u1", "u2", "u3"}, ""},
+		{"name given", &GroupRule{GroupNameOptional, 2, 3}, "Test Group", []string{"u1", "u2"}, ""},
+		{"no name taken", &GroupRule{GroupNameNone, 2, 3}, "Test Group", []string{"u1", "u2"}, protocol.CodeBadRequest},
+		{"no name", &GroupRule{GroupNameNone, 2, 3}, nil, []string{"u1", "u2"}, ""},
+		{"too many", &GroupRule{GroupNameOptional, 2, 3}, nil, []string{"u1", "u2", "u3", "u4"}, protocol.CodeBadRequest},
+		{"too few", &GroupRule{GroupNameOptional, 2, 3}, "Test Group", []string{"u1"}, protocol.CodeBadRequest},
+		{"the same one twice", &GroupRule{GroupNameOptional, 2, 3}, "Test Group", []string{"u1", "u1"}, protocol.CodeBadRequest},
+		{"a bad member", &GroupRule{GroupNameOptional, 2, 3}, nil, []string{"u1", "x2"}, protocol.CodeBadRequest},
+		{"a number", &GroupRule{GroupNameOptional, 2, 3}, nil, []string{"u1", "+15555550124"}, protocol.CodeBadRequest},
+		{"one person", &GroupRule{GroupNameOptional, 2, 3}, nil, []string{"u1"}, protocol.CodeUnsupported},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := &fakeMaker{}
+			dir, fake := signedIn(t)
+			h, _ := otherChatWithOwnMessage(t, memberNet{anyChatNet{fakeNet: fake, writes: WritesExistingChats, maker: m, groups: c.rule}}, fake, dir)
+			said := h.ok("hello", nil)["networks"].([]any)[0].(map[string]any)["groups"]
+			if c.rule == nil && said != nil {
+				t.Errorf("hello says groups %v", said)
+			}
+			if got, _ := said.(map[string]any); c.rule != nil && (got["name"] != c.rule.Name || got["least"] != float64(c.rule.Least) || got["most"] != float64(c.rule.Most)) {
+				t.Errorf("hello says groups %v, want %v", said, c.rule)
+			}
+			params := map[string]any{"account": "fake:" + fakeAccount, "key": "k", "members": c.ids}
+			if c.group != nil {
+				params["name"] = c.group
+			}
+			res, code := h.call("chats.create", params)
+			if code != c.want || (c.want == "" && res["status"] != StatusDone) {
+				t.Fatalf("answered %v %q, want %q", res, code, c.want)
+			}
+			if made := m.made; (c.want == "") != (made == 1) || m.asked != 0 {
+				t.Errorf("the Network was asked to make %d and check %d", made, m.asked)
+			}
+			if want, _ := c.group.(string); c.want == "" && (m.name != want || len(m.members) != len(c.ids)) {
+				t.Errorf("asked for %q with %v", m.name, m.members)
+			}
+		})
 	}
 }
 

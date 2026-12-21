@@ -31,7 +31,7 @@ var _ bridgev2.TagHandlingNetworkAPI = (*linkedin.LinkedInClient)(nil)
 //
 // LinkedIn has no Chat of the account with itself, so no Chat is own. The
 // gate lets writes into any Chat LinkedIn has sent (WritesExistingChats) and
-// a one-to-one Chat chats.create gave (decision 39, WritesCreatedChats). A
+// a Chat chats.create gave (decision 39, WritesCreatedChats). A
 // message request takes a read mark and a text send, which accepts it
 // (SendsIntoRequests). Every other write stays shut there.
 type LinkedIn struct{}
@@ -81,8 +81,19 @@ func (LinkedIn) ReactsOnOwnMessages() bool { return true }
 
 // WritesCreatedChats is the Owner's decision of 2026-11-24 (decision 39): on
 // LinkedIn the program may start a one-to-one Chat (chats.create) and send,
-// react and mark read in a Chat it gave.
+// react and mark read in a Chat it gave. The Owner widened it to groups on
+// 2026-12-17 (GroupRule).
 func (LinkedIn) WritesCreatedChats() bool { return true }
+
+// GroupRule implements GroupMaker. The connector says LinkedIn's groups need
+// a name. It makes one as it makes a one-to-one Chat, by sending its "New
+// chat" into it, which the program deletes (OpeningText).
+func (LinkedIn) GroupRule() core.GroupRule {
+	return core.GroupRule{Name: core.GroupNameRequired, Least: 2, Most: core.MaxGroupMembers}
+}
+
+// GroupType implements GroupMaker.
+func (LinkedIn) GroupType() string { return "group" }
 
 // WritesExistingChats is the Owner's decision of 2026-12-06: on LinkedIn the
 // program may send, reply, react and mark read in any Chat LinkedIn has sent

@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/instameow"
 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
 	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
+	"go.mau.fi/mautrix-meta/pkg/messagix/graphql"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	metatypes "go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/mautrix-meta/pkg/metaid"
@@ -208,8 +210,64 @@ func (a Instagram) Forget(login *bridgev2.UserLogin) { a.peers.remove(login) }
 // WritesExistingChats is the Owner's decision of 2026-11-26: on Instagram
 // the program may send, reply, react, edit, delete and mark read in any
 // Chat the Network has sent that is not a message request. It starts no
-// Chat, so New chat stays on Beeper's Instagram.
+// one-to-one Chat, and makes groups (GroupRule).
 func (Instagram) WritesExistingChats() bool { return true }
+
+// instagramCreateGroup is the GraphQL document the connector makes a group
+// with.
+const instagramCreateGroup = "useCreateOpenGroupThreadOffMsysMutation"
+
+// The connector sends a document again after a 5xx or a dropped connection,
+// up to five times, so one create could make several groups. This one goes
+// once: its outcome is then unsure, and the caller asks.
+func init() {
+	doc := graphql.GraphQLDocs[instagramCreateGroup]
+	doc.NoRetry = true
+	graphql.GraphQLDocs[instagramCreateGroup] = doc
+}
+
+// GroupRule implements GroupMaker (the Owner's decision of 2026-12-17). The
+// most is the connector's own figure or the program's, whichever is less.
+func (Instagram) GroupRule() core.GroupRule {
+	return core.GroupRule{Name: core.GroupNameOptional, Least: 2, Most: core.MaxGroupMembers}
+}
+
+// GroupType implements GroupMaker.
+func (Instagram) GroupType() string { return "group" }
+
+// NamesGroupsLate implements LateGroupNamer: the connector's create sends
+// only the members.
+func (Instagram) NamesGroupsLate() bool { return true }
+
+// ValidMember takes the number the connector keys people by: 1 to 19 ASCII
+// digits with no leading zero, since it reads them as an int64.
+func (Instagram) ValidMember(user networkid.UserID) bool {
+	n, err := strconv.ParseInt(string(user), 10, 64)
+	return err == nil && n > 0 && strconv.FormatInt(n, 10) == string(user)
+}
+
+// CreateRefused reads a group create's error. Only an answer to the create
+// itself counts: the connector wraps that one in a RespError, and reads the
+// new thread after it, whose own rate limit or sign-out comes unwrapped and
+// means the group was made. A GraphQL error can come with a group made, and
+// so can any code not named here, so those stay unsure.
+func (Instagram) CreateRefused(err error) (core.Refusal, bool) {
+	var re bridgev2.RespError
+	if !errors.As(err, &re) {
+		return core.Refusal{}, false
+	}
+	switch {
+	case errors.Is(err, httpclient.ErrRateLimited):
+		return core.Refusal{Reason: core.RefusalRateLimited, Status: http.StatusTooManyRequests}, true
+	case errors.Is(err, httpclient.ErrTokenInvalidatedRedirect), errors.Is(err, metatypes.ErrPleaseLogIn):
+		return core.Refusal{Reason: core.RefusalSignedOut}, true
+	case errors.Is(err, httpclient.ErrChallengeRequired), errors.Is(err, httpclient.ErrCheckpointRequired):
+		return core.Refusal{Reason: core.RefusalBlocked}, true
+	case errors.Is(err, metatypes.ErrContentUnavailable), errors.Is(err, metatypes.ErrPleaseReloadPage):
+		return core.Refusal{Reason: core.RefusalRefused}, true
+	}
+	return core.Refusal{}, false
+}
 
 // Leavable implements ChatLeaver: a group. The Session has already refused
 // a one-to-one Chat, which Instagram has no leave for.

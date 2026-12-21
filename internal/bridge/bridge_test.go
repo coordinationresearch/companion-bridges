@@ -30,12 +30,12 @@ func TestOwnChatIsOnlyTheAccountItself(t *testing.T) {
 	ownLID := types.NewJID("155555501009999", types.HiddenUserServer)
 	yes := []types.JID{ownPN, ownLID}
 	no := []types.JID{
-		types.NewJID("15555550123", types.DefaultUserServer),     // another person
-		types.NewJID("155555501239999", types.HiddenUserServer),  // another person's hidden ID
-		types.NewJID("15555550100", types.GroupServer),           // a group named like the number
+		types.NewJID("15555550123", types.DefaultUserServer),      // another person
+		types.NewJID("155555501239999", types.HiddenUserServer),   // another person's hidden ID
+		types.NewJID("15555550100", types.GroupServer),            // a group named like the number
 		types.NewJID("15555550100-1600000000", types.GroupServer), // a group the account made
-		types.NewJID("15555550100", types.HiddenUserServer),      // the phone number on the hidden server
-		types.NewJID("155555501009999", types.DefaultUserServer), // the hidden ID on the phone server
+		types.NewJID("15555550100", types.HiddenUserServer),       // the phone number on the hidden server
+		types.NewJID("155555501009999", types.DefaultUserServer),  // the hidden ID on the phone server
 		types.NewJID("15555550100", types.BroadcastServer),
 		types.NewJID("15555550100", types.NewsletterServer),
 		types.NewJID("status", types.BroadcastServer),
