@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -97,12 +98,12 @@ func TestSendGateAsksTheSessionForARequest(t *testing.T) {
 			} else if _, ok := row["sendable"]; ok {
 				t.Errorf("sendable on a Network whose writes don't reach the Chats it sent: %v", row["sendable"])
 			}
-			res, code := h.call("send", map[string]any{"chat": otherChatID, "key": "req-1", "text": "fixture"})
+			res, code := h.call("send", map[string]any{"chat": otherChatID, "key": "req-1", "text": "fixture", "pressed": true})
 			if c.open {
 				if code != "" || res["status"] != StatusDone {
 					t.Fatalf("send: %v %q", res, code)
 				}
-				again := h.ok("send", map[string]any{"chat": otherChatID, "key": "req-1", "text": "fixture"})
+				again := h.ok("send", map[string]any{"chat": otherChatID, "key": "req-1", "text": "fixture", "pressed": true})
 				if again["status"] != StatusDone {
 					t.Errorf("the key again: %v", again)
 				}
@@ -131,7 +132,7 @@ func TestSendGateAsksTheSessionForARequest(t *testing.T) {
 				{"edit", map[string]any{"message": "mine", "text": "fixture changed"}},
 				{"delete", map[string]any{"message": "mine"}},
 			} {
-				w.params["chat"], w.params["key"] = otherChatID, "shut-"+w.method
+				w.params["chat"], w.params["key"], w.params["pressed"] = otherChatID, "shut-"+w.method, true
 				if _, code := h.call(w.method, w.params); code != protocol.CodeNotOwnChat {
 					t.Errorf("%s answered %q, want not_own_chat", w.method, code)
 				}
@@ -145,4 +146,64 @@ func TestSendGateAsksTheSessionForARequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A text send nobody pressed never goes into a message request: where a
+// pressed one would accept it, the send answers message_request, uses no
+// key, and nothing reaches the Session; pressed false reads as no flag.
+// Where no send may go, it answers not_own_chat as before. In a Chat that is
+// no request it sends as any write does.
+func TestUnpressedSendStaysOutOfARequest(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		sender bool
+		want   string
+	}{
+		{"a request a pressed send takes", true, protocol.CodeMessageRequest},
+		{"a request no send takes", false, protocol.CodeNotOwnChat},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir, fake := signedIn(t)
+			h, _ := otherChatWithOwnMessage(t, requestNet{fakeNet: fake, writes: WritesExistingAndCreatedChats, sender: c.sender}, fake, dir)
+			for i, params := range []map[string]any{
+				{"text": "fixture"},
+				{"text": "fixture", "pressed": false},
+				{"text": "fixture", "reply_to": "theirs"},
+			} {
+				key := fmt.Sprint("unpressed-", i)
+				params["chat"], params["key"] = otherChatID, key
+				if _, code := h.call("send", params); code != c.want {
+					t.Errorf("send %v answered %q, want %q", params, code, c.want)
+				}
+				if st := h.ok("send.status", map[string]any{"account": accountKey, "key": key}); st["status"] != StatusNeverStarted {
+					t.Errorf("a refused send's key reads %v", st["status"])
+				}
+			}
+			if n := fake.count("send " + fakeOtherChat); n != 0 {
+				t.Errorf("the Session sent %d times", n)
+			}
+		})
+	}
+}
+
+// An unpressed send into a Chat that is no request goes, and the Session
+// is told whether it was pressed.
+func TestUnpressedSendReachesAnAcceptedChat(t *testing.T) {
+	dir, fake := signedIn(t)
+	h, _ := otherChatWithOwnMessage(t, anyChatNet{fakeNet: fake, writes: WritesExistingChats, chatWriter: true}, fake, dir)
+	if res := h.ok("send", map[string]any{"chat": otherChatID, "key": "plain", "text": "fixture"}); res["status"] != StatusDone {
+		t.Fatalf("an unpressed send into an accepted Chat: %v", res)
+	}
+	if res := h.ok("send", map[string]any{"chat": otherChatID, "key": "pressed", "text": "fixture", "pressed": true}); res["status"] != StatusDone {
+		t.Fatalf("a pressed send into an accepted Chat: %v", res)
+	}
+	if got := fake.pressedSends(); len(got) != 2 || got[0] || !got[1] {
+		t.Errorf("the Session was told pressed %v, want [false true]", got)
+	}
+}
+
+func (f *fakeNet) pressedSends() []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]bool(nil), f.pressed...)
 }

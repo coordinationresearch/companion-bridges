@@ -1317,6 +1317,12 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 		Type: event.EventMessage, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
 		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
 	}
+	// core's gate let a text nobody pressed through only to a Chat that was
+	// no request when it asked. One that became a request since stays shut:
+	// only the Owner's press accepts a request.
+	if !out.Pressed && s.messageRequest(ctx, portal.PortalKey) {
+		return nil, core.NotSent(errors.New("a message request takes only a pressed send"))
+	}
 	if err := s.deliver(ctx, login, evt); err != nil {
 		return nil, err
 	}

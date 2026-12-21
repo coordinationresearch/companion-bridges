@@ -178,6 +178,9 @@ type Outgoing struct {
 	FileName string
 	Mime     string
 	ReplyTo  *store.Message
+	// Pressed is send's pressed: the Owner pressed this send himself. Only a
+	// pressed text may go into a message request, which it accepts.
+	Pressed bool
 }
 
 // Sent is what the Network reports about a message it accepted.

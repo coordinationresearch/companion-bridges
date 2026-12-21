@@ -966,9 +966,10 @@ type chatOut struct {
 	// LinkedIn a text send, may reach. Absent on a Network whose writes
 	// reach only the own Chat or created Chats.
 	Writable *bool `json:"writable,omitempty"`
-	// Sendable is whether guardSend lets a text send through to this Chat
-	// now: Writable's answer, and true for a LinkedIn message request too,
-	// which the send accepts. Absent where Writable is.
+	// Sendable is whether guardSend lets a text send the Owner pressed
+	// through to this Chat now: Writable's answer, and true for a LinkedIn
+	// message request too, which the send accepts. A send nobody pressed
+	// reads Writable. Absent where Writable is.
 	Sendable *bool `json:"sendable,omitempty"`
 	// Readable is whether guardRead lets markRead through to this Chat now:
 	// Writable's answer, and true for a message request the Network sent
@@ -1314,7 +1315,9 @@ func decode(params json.RawMessage, into any) error {
 // custom emoji keys, and "unreact.emoji" unreact's emoji parameter: an
 // older program ignores the parameter and takes back any one of the
 // account's reactions.
-var Features = []string{"chats.list.left", "react.custom", "unreact.emoji"}
+// "send.pressed" is send's pressed parameter: an older program ignores it
+// and lets a text send nobody pressed into a message request too.
+var Features = []string{"chats.list.left", "react.custom", "unreact.emoji", "send.pressed"}
 
 var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "chats.leave", "chats.mute", "file.get", "events.since", "shutdown"}
 
@@ -2325,11 +2328,11 @@ func (s *Service) guardRead(sl *slot, chat string) error {
 	return protocol.Err(protocol.CodeNotOwnChat)
 }
 
-// guardSend is guardChat for a send with no file. Where guardChat refuses,
-// it lets the send through to a Chat the Session's CanSendToRequest allows:
-// a message request on LinkedIn or X, which the send then accepts. A Chat the account left
-// stays shut, and so does every Network whose writes don't reach the Chats
-// it sent.
+// guardSend is guardChat for a send with no file that the Owner pressed
+// (send's pressed). Where guardChat refuses, it lets the send through to a
+// Chat the Session's CanSendToRequest allows: a message request on LinkedIn
+// or X, which the send then accepts. A Chat the account left stays shut, and
+// so does every Network whose writes don't reach the Chats it sent.
 func (s *Service) guardSend(sl *slot, chat string) error {
 	if s.guardChat(sl, chat) == nil {
 		return nil
@@ -2343,6 +2346,21 @@ func (s *Service) guardSend(sl *slot, chat string) error {
 		}
 	}
 	return protocol.Err(protocol.CodeNotOwnChat)
+}
+
+// guardUnpressedSend is guardChat for a send with no file that nobody
+// pressed: Auto, an Ask, the Terminal, or a Companion that predates the
+// flag. Only the Owner's own press may accept a message request, so where
+// guardSend would let a pressed send into one it refuses with
+// message_request, and elsewhere it answers as guardChat. Both read the
+// request state bridgev2 holds for the portal now (CanWrite, IsCreatedChat,
+// CanSendToRequest), never a kept flag.
+func (s *Service) guardUnpressedSend(sl *slot, chat string) error {
+	err := s.guardChat(sl, chat)
+	if err != nil && s.guardSend(sl, chat) == nil {
+		return protocol.Err(protocol.CodeMessageRequest)
+	}
+	return err
 }
 
 // guardChange is guardChat for edit and delete. On a Network that keeps the
@@ -2516,6 +2534,9 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 		ReplyTo         string  `json:"reply_to"`
 		ReplyToPart     *string `json:"reply_to_part"`
 		File            *struct{ Path, Name, Mime string }
+		// Pressed says the Owner pressed this send himself. Absent reads
+		// false: Companion sends it only for his press.
+		Pressed bool
 	}
 	if err := decode(params, &p); err != nil {
 		return nil, err
@@ -2523,14 +2544,18 @@ func (s *Service) send(ctx context.Context, params json.RawMessage) (any, error)
 	if p.Text == "" && p.File == nil {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	// A text send may reach a LinkedIn message request, which it accepts. A
-	// send with a file keeps every write's gate.
-	gate := s.guardSend
-	if p.File != nil {
+	// A text send the Owner pressed may reach a LinkedIn or X message
+	// request, which it accepts. One nobody pressed may not, and a send with
+	// a file keeps every write's gate.
+	gate := s.guardUnpressedSend
+	switch {
+	case p.File != nil:
 		gate = s.guardChat
+	case p.Pressed:
+		gate = s.guardSend
 	}
 	return s.writeGated("send", p.Chat, p.Key, gate, nil, func(sl *slot, chat string) (any, error) {
-		out := Outgoing{Text: p.Text}
+		out := Outgoing{Text: p.Text, Pressed: p.Pressed}
 		kind := "text"
 		var file *store.File
 		if p.File != nil {

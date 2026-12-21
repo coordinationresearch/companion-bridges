@@ -301,11 +301,15 @@ func TestXSendAcceptsAMessageRequest(t *testing.T) {
 			t.Errorf("%s %v in a message request answered %q", c.method, c.params, code)
 		}
 	}
+	// A text nobody pressed accepts nothing.
+	if _, code := h.call("send", map[string]any{"chat": xDMChat, "key": "unpressed", "text": "fixture"}); code != protocol.CodeMessageRequest {
+		t.Errorf("an unpressed send into the request answered %q", code)
+	}
 	if got := h.conn.written(); len(got) != len(before) {
 		t.Fatalf("refused writes reached X: %v", got[len(before):])
 	}
 
-	if res := h.ok("send", map[string]any{"chat": xDMChat, "key": "req-reply", "text": "fixture", "reply_to": "x-dm-1"}); res["status"] != core.StatusDone {
+	if res := h.ok("send", map[string]any{"chat": xDMChat, "key": "req-reply", "text": "fixture", "reply_to": "x-dm-1", "pressed": true}); res["status"] != core.StatusDone {
 		t.Fatalf("reply into the request: %v", res)
 	}
 	requests, accepts := rc.seen()
@@ -325,7 +329,7 @@ func TestXSendAcceptsAMessageRequest(t *testing.T) {
 		t.Errorf("after the accept the row reads writable %v, sendable %v", row["writable"], row["sendable"])
 	}
 	// The same key sends once, and a later send asks for no accept.
-	if res := h.ok("send", map[string]any{"chat": xDMChat, "key": "req-reply", "text": "fixture", "reply_to": "x-dm-1"}); res["status"] != core.StatusDone {
+	if res := h.ok("send", map[string]any{"chat": xDMChat, "key": "req-reply", "text": "fixture", "reply_to": "x-dm-1", "pressed": true}); res["status"] != core.StatusDone {
 		t.Fatalf("the send's key again: %v", res)
 	}
 	if res := h.ok("send", map[string]any{"chat": xDMChat, "key": "after", "text": "fixture"}); res["status"] != core.StatusDone {
@@ -350,7 +354,7 @@ func TestXRequestSendStopsWhenTheAcceptFails(t *testing.T) {
 	rc.mu.Lock()
 	rc.acceptErr = errors.New("fixture: accept refused")
 	rc.mu.Unlock()
-	if res := h.ok("send", map[string]any{"chat": xDMChat, "key": "req-fail", "text": "fixture"}); res["status"] != core.StatusNotDone {
+	if res := h.ok("send", map[string]any{"chat": xDMChat, "key": "req-fail", "text": "fixture", "pressed": true}); res["status"] != core.StatusNotDone {
 		t.Fatalf("a send whose accept failed: %v", res)
 	}
 	requests, accepts := rc.seen()
@@ -385,7 +389,7 @@ func TestXRequestSendNeedsTheConnectorsWord(t *testing.T) {
 			if h.session().CanSendToRequest(xDM) {
 				t.Error("CanSendToRequest is true")
 			}
-			if _, code := h.call("send", map[string]any{"chat": xDMChat, "key": "k", "text": "fixture"}); code != protocol.CodeNotOwnChat {
+			if _, code := h.call("send", map[string]any{"chat": xDMChat, "key": "k", "text": "fixture", "pressed": true}); code != protocol.CodeNotOwnChat {
 				t.Errorf("send answered %q", code)
 			}
 			sess := h.session()

@@ -152,14 +152,14 @@ func TestLinkedInSendAcceptsAMessageRequest(t *testing.T) {
 	if row["writable"] != false || row["readable"] != true || row["sendable"] != true {
 		t.Fatalf("a LinkedIn message request reads writable %v, readable %v, sendable %v", row["writable"], row["readable"], row["sendable"])
 	}
-	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "req-text", "text": "fixture"}); res["status"] != core.StatusDone {
+	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "req-text", "text": "fixture", "pressed": true}); res["status"] != core.StatusDone {
 		t.Fatalf("send into the request: %v", res)
 	}
-	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "req-reply", "text": "fixture", "reply_to": "li-dm-1"}); res["status"] != core.StatusDone {
+	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "req-reply", "text": "fixture", "reply_to": "li-dm-1", "pressed": true}); res["status"] != core.StatusDone {
 		t.Fatalf("reply into the request: %v", res)
 	}
 	// The same key sends once.
-	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "req-text", "text": "fixture"}); res["status"] != core.StatusDone {
+	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "req-text", "text": "fixture", "pressed": true}); res["status"] != core.StatusDone {
 		t.Fatalf("the send's key again: %v", res)
 	}
 	requests, accepts := rc.seen()
@@ -201,6 +201,81 @@ func TestLinkedInSendAcceptsAMessageRequest(t *testing.T) {
 	}
 }
 
+// Only a text the Owner pressed goes into a LinkedIn message request. One
+// nobody pressed, with no flag or with pressed false, a reply among them, is
+// refused with message_request, uses no key, and nothing reaches LinkedIn,
+// while the row still reads sendable for a pressed one. A pressed one sends
+// and accepts it. Once LinkedIn's echo says the conversation is accepted, a
+// text nobody pressed sends, and once the portal is a request again it is
+// refused again: the gate reads the portal's request state each time.
+func TestLinkedInRequestTakesOnlyAPressedText(t *testing.T) {
+	h, rc := liRequest(t, acceptWithMessage)
+	for i, params := range []map[string]any{
+		{"text": "fixture"},
+		{"text": "fixture", "pressed": false},
+		{"text": "fixture", "reply_to": "li-dm-1"},
+	} {
+		key := fmt.Sprint("unpressed-", i)
+		params["chat"], params["key"] = liDMChat, key
+		if _, code := h.call("send", params); code != protocol.CodeMessageRequest {
+			t.Errorf("send %v into the request answered %q, want %s", params, code, protocol.CodeMessageRequest)
+		}
+		if st := h.ok("send.status", map[string]any{"account": liAccountID, "key": key}); st["status"] != core.StatusNeverStarted {
+			t.Errorf("a refused send's key reads %v", st["status"])
+		}
+	}
+	if requests, accepts := rc.seen(); len(requests) != 0 || len(accepts) != 0 {
+		t.Fatalf("the connector got messages %v and accepts %v", requests, accepts)
+	}
+	if w := h.conn.written(); len(w) != 0 {
+		t.Fatalf("an unpressed send reached LinkedIn: %v", w)
+	}
+	if row := h.chatRow(liDMChat); row["writable"] != false || row["sendable"] != true {
+		t.Errorf("the request reads writable %v, sendable %v", row["writable"], row["sendable"])
+	}
+	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "pressed", "text": "fixture", "pressed": true}); res["status"] != core.StatusDone {
+		t.Fatalf("a pressed send into the request: %v", res)
+	}
+	if n := h.countWritten("send "); n != 1 {
+		t.Fatalf("LinkedIn got %d sends, want 1: %v", n, h.conn.written())
+	}
+	h.resync(xDMKey, &bridgev2.ChatInfo{MessageRequest: ptr.Ptr(false)})
+	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "accepted", "text": "fixture"}); res["status"] != core.StatusDone {
+		t.Fatalf("an unpressed send into the accepted conversation: %v", res)
+	}
+	if n := h.countWritten("send "); n != 2 {
+		t.Fatalf("LinkedIn got %d sends, want 2: %v", n, h.conn.written())
+	}
+	markMessageRequest(t, h.session().br, xDMKey)
+	if _, code := h.call("send", map[string]any{"chat": liDMChat, "key": "request-again", "text": "fixture"}); code != protocol.CodeMessageRequest {
+		t.Errorf("an unpressed send once the Chat is a request again answered %q", code)
+	}
+	if n := h.countWritten("send "); n != 2 {
+		t.Errorf("LinkedIn got %d sends, want 2: %v", n, h.conn.written())
+	}
+}
+
+// Session.Send holds the rule without core's gate: a text nobody pressed
+// into a LinkedIn message request is a sure refusal that reaches nothing,
+// and a pressed one goes.
+func TestLinkedInSessionSendNeedsThePressInARequest(t *testing.T) {
+	h, rc := liRequest(t, acceptWithMessage)
+	sess := h.session()
+	ctx := context.Background()
+	if _, err := sess.Send(ctx, xDM, core.Outgoing{Text: "fixture"}); !core.IsNotSent(err) {
+		t.Fatalf("an unpressed Send into the request: want a sure refusal, got %v", err)
+	}
+	if requests, _ := rc.seen(); len(requests) != 0 {
+		t.Fatalf("the connector got messages %v", requests)
+	}
+	if _, err := sess.Send(ctx, xDM, core.Outgoing{Text: "fixture", Pressed: true}); err != nil {
+		t.Fatalf("a pressed Send into the request: %v", err)
+	}
+	if n := h.countWritten("send "); n != 1 {
+		t.Errorf("LinkedIn got %d sends, want 1: %v", n, h.conn.written())
+	}
+}
+
 // A LinkedIn message request takes no send unless the connector says it
 // accepts a request with the message: with no word, or with a separate
 // accept only, bridgev2 would take another path, and nothing goes.
@@ -216,7 +291,7 @@ func TestLinkedInRequestSendNeedsTheConnectorsWord(t *testing.T) {
 			if row := h.chatRow(liDMChat); row["sendable"] != false || row["writable"] != false {
 				t.Errorf("the request reads sendable %v, writable %v", row["sendable"], row["writable"])
 			}
-			if _, code := h.call("send", map[string]any{"chat": liDMChat, "key": "k", "text": "fixture"}); code != protocol.CodeNotOwnChat {
+			if _, code := h.call("send", map[string]any{"chat": liDMChat, "key": "k", "text": "fixture", "pressed": true}); code != protocol.CodeNotOwnChat {
 				t.Errorf("send answered %q", code)
 			}
 			sess := h.session()
@@ -354,7 +429,7 @@ func TestRequestSendNeedsAPortalItRead(t *testing.T) {
 		if sess.CanSendToRequest(chat) {
 			t.Errorf("%s: CanSendToRequest is true", chat)
 		}
-		if _, code := h.call("send", map[string]any{"chat": full, "key": "k-" + chat, "text": "fixture"}); code != protocol.CodeNotOwnChat {
+		if _, code := h.call("send", map[string]any{"chat": full, "key": "k-" + chat, "text": "fixture", "pressed": true}); code != protocol.CodeNotOwnChat {
 			t.Errorf("%s: send answered %q", chat, code)
 		}
 	}
@@ -517,7 +592,7 @@ func TestLinkedInRequestOpensAfterItsEcho(t *testing.T) {
 	if _, code := h.call("react", map[string]any{"chat": liDMChat, "key": "early", "message": "li-dm-1", "emoji": "👍"}); code != protocol.CodeNotOwnChat {
 		t.Fatalf("a reaction in the request answered %q", code)
 	}
-	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "accept", "text": "fixture"}); res["status"] != core.StatusDone {
+	if res := h.ok("send", map[string]any{"chat": liDMChat, "key": "accept", "text": "fixture", "pressed": true}); res["status"] != core.StatusDone {
 		t.Fatalf("send into the request: %v", res)
 	}
 	h.resync(xDMKey, &bridgev2.ChatInfo{MessageRequest: ptr.Ptr(false)})

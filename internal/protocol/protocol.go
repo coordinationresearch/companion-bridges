@@ -48,6 +48,11 @@ const (
 	CodeInternal        = "internal"
 	CodeShuttingDown    = "shutting_down"
 	CodeAccountConflict = "account_conflict"
+	// CodeMessageRequest refuses a text send nobody pressed into a message
+	// request a pressed one could accept (send's pressed): only the Owner's
+	// own press may accept a request. Companion's own refusal before it asks
+	// uses the same word.
+	CodeMessageRequest = "message_request"
 	// CodeFolderDidNotOpen refuses a sign-in to an account whose folder is
 	// not open, so that folder is never joined, moved or removed.
 	CodeFolderDidNotOpen = "folder_did_not_open"
