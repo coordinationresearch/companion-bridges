@@ -29,6 +29,7 @@ const (
 	liFailing   = "ACoAAInventedFail0000000000000000000000"
 	liDMChat    = "linkedin##" + xAccount + "##" + xDM
 	liAccountID = "linkedin:" + xAccount
+	liNewGroup  = "urn:li:msg_conversation:invented-group"
 )
 
 // liFake is the LinkedIn Adapter on the fake X connector: every rule the
@@ -118,9 +119,35 @@ var liRefusals = map[string]error{
 	liRefused("Wire"): liCreateError(&url.Error{Op: "Post", URL: "https://fixture.invalid", Err: errors.New("fixture reset")}),
 }
 
+// CreateGroup makes a group as LinkedIn's connector does: the info names only
+// the members it was given, and its "New chat" arrives a moment later. A
+// member liRefusals names fails it.
 func (c *liMaker) CreateGroup(ctx context.Context, params *bridgev2.GroupCreateParams) (*bridgev2.CreateChatResponse, error) {
 	c.conn.wrote("group " + params.Name.Name)
-	return nil, errors.New("the test makes no group")
+	members := bridgev2.ChatMemberMap{}
+	for _, p := range params.Participants {
+		if err, ok := liRefusals[string(p)]; ok {
+			return nil, err
+		}
+		members[p] = c.member(p)
+	}
+	key := networkid.PortalKey{ID: liNewGroup, Receiver: xAccount}
+	c.conn.mu.Lock()
+	login := c.conn.login
+	c.conn.mu.Unlock()
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		login.QueueRemoteEvent(&simplevent.Message[*bridgev2.ConvertedMessage]{
+			EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventMessage, PortalKey: key, Sender: c.sender(xAccount), Timestamp: time.Now()},
+			ID:        "li-opening-g", Data: textMessage("New chat"),
+			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data *bridgev2.ConvertedMessage) (*bridgev2.ConvertedMessage, error) {
+				return data, nil
+			},
+		})
+	}()
+	return &bridgev2.CreateChatResponse{PortalKey: key, PortalInfo: &bridgev2.ChatInfo{
+		Type: ptr.Ptr(database.RoomTypeDefault), Name: ptr.Ptr(params.Name.Name), Members: &bridgev2.ChatMemberList{MemberMap: members},
+	}}, nil
 }
 
 func liSignedIn(t *testing.T) *xHarness {
@@ -164,7 +191,7 @@ func TestLinkedInChatsCreate(t *testing.T) {
 		t.Fatalf("a delete before any create answered %q", code)
 	}
 
-	// Numbers, groups, two people, a malformed ID and the account itself are
+	// Numbers, a group of one, a group with no name, a malformed ID and the account itself are
 	// refused before anything reaches LinkedIn.
 	for _, c := range []struct {
 		members []string
@@ -262,6 +289,62 @@ func TestLinkedInChatsCreate(t *testing.T) {
 	}
 	if h.countWritten("group ") != 0 {
 		t.Fatalf("a group was asked for: %v", h.conn.written())
+	}
+}
+
+// LinkedIn's chats.create makes a group with a name and two people or more,
+// deletes the connector's "New chat", and opens the gate for the group. The
+// account is in the member list, though the connector's answer leaves it out.
+func TestLinkedInMakesAGroup(t *testing.T) {
+	h := liSignedIn(t)
+	oldWait := openingWait
+	openingWait = 2 * time.Second
+	t.Cleanup(func() { openingWait = oldWait })
+
+	params := map[string]any{"account": liAccountID, "key": "group", "members": []string{liNew, liExisting}, "name": "Test Group"}
+	res := h.ok("chats.create", params)
+	if res["status"] != core.StatusDone {
+		t.Fatalf("create: %v", res)
+	}
+	result := res["result"].(map[string]any)
+	chat := result["chat"].(string)
+	if chat != "linkedin##"+xAccount+"##"+liNewGroup {
+		t.Fatalf("new group %q", chat)
+	}
+	if opening, _ := result["opening"].(map[string]any); opening == nil || opening["deleted"] != true {
+		t.Fatalf("opening %v", result["opening"])
+	}
+	row := h.ok("chats.get", map[string]any{"chat": chat})["chat"].(map[string]any)
+	if row["name"] != "Test Group" || row["created_chat"] != true || row["writable"] != true {
+		t.Errorf("the group's row: %v", row)
+	}
+	ids := map[string]bool{}
+	for _, m := range row["members"].([]any) {
+		ids[m.(map[string]any)["id"].(string)] = true
+	}
+	if len(ids) != 3 || !ids[xAccount] || !ids[liNew] || !ids[liExisting] {
+		t.Errorf("members %v", ids)
+	}
+	if res := h.ok("send", map[string]any{"chat": chat, "key": "group-send", "text": "fixture"}); res["status"] != core.StatusDone {
+		t.Fatalf("send to the new group: %v", res)
+	}
+	if again := h.ok("chats.create", params); again["result"].(map[string]any)["chat"] != chat || h.countWritten("group ") != 1 {
+		t.Fatalf("the retried key: %v, %v", again, h.conn.written())
+	}
+
+	// LinkedIn's own refusal is sure. Anything else leaves the group unsure,
+	// and the same key never asks for a second one.
+	for tag, want := range map[string]string{"R403": core.StatusNotDone, "R429": core.StatusNotDone, "R500": core.StatusUnsure, "Late": core.StatusUnsure} {
+		params := map[string]any{"account": liAccountID, "key": "group-" + tag, "members": []string{liNew, liRefused(tag)}, "name": "Test Group"}
+		before := h.countWritten("group ")
+		for range 2 {
+			if res := h.ok("chats.create", params); res["status"] != want {
+				t.Errorf("%s answered %v, want %s", tag, res, want)
+			}
+		}
+		if n := h.countWritten("group ") - before; n != 1 {
+			t.Errorf("%s asked LinkedIn %d times", tag, n)
+		}
 	}
 }
 

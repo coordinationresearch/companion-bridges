@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -465,15 +466,22 @@ func TestHelloSaysWhatEachNetworkWrites(t *testing.T) {
 			t.Errorf("%s writes %q, want %q", c.ad.Name(), got, c.want)
 		}
 	}
-	// Instagram and Slack write to the Chats they sent and start none.
-	for _, ad := range []Adapter{NewInstagram(), Slack{}} {
-		if (&Session{ad: ad}).CreatesChats() {
-			t.Errorf("%s starts Chats", ad.Name())
-		}
-	}
-	for _, ad := range []Adapter{LinkedIn{}, X{}} {
+	// Instagram and Slack start no one-to-one Chat, and make groups.
+	for _, ad := range []Adapter{WhatsApp{}, LinkedIn{}, X{}, NewInstagram(), Slack{}} {
 		if !(&Session{ad: ad}).CreatesChats() {
 			t.Errorf("%s starts no Chats", ad.Name())
+		}
+	}
+	for _, c := range []struct {
+		ad   Adapter
+		want *core.GroupRule
+	}{
+		{WhatsApp{}, &core.GroupRule{Name: "required", Least: 1, Most: 20}}, {LinkedIn{}, &core.GroupRule{Name: "required", Least: 2, Most: 20}},
+		{NewInstagram(), &core.GroupRule{Name: "optional", Least: 2, Most: 20}}, {Slack{}, &core.GroupRule{Name: "none", Least: 2, Most: 8}},
+		{X{}, nil},
+	} {
+		if got := core.GroupsOf(&Network{Adapter: c.ad}); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s groups %v, want %v", c.ad.Name(), got, c.want)
 		}
 	}
 }

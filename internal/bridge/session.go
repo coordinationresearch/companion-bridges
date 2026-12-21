@@ -140,7 +140,7 @@ func writesAnyChat(ad Adapter) bool {
 // the Network has sent, as AnyChatWriter's do, but starts no Chat and checks
 // no numbers (decision of 2026-11-26). Instagram and Slack are two.
 // LinkedIn and X are ones too, and CreatedChatWriters, so they also start
-// Chats.
+// one-to-one Chats.
 type ExistingChatWriter interface {
 	WritesExistingChats() bool
 }
@@ -180,7 +180,7 @@ func acceptsRequestsFirst(ad Adapter) bool {
 	return ok && r.AcceptsRequestsFirst() && sendsIntoRequests(ad)
 }
 
-// CreateRefuser is a CreatedChatWriter that can tell, from the error its
+// CreateRefuser is a CreatedChatWriter or a GroupMaker that can tell, from the error its
 // connector's create gave, that the Network answered the one request that
 // could have sent anything with a refusal, so nothing was sent. It answers
 // false for anything else, which stays unsure.
@@ -208,6 +208,49 @@ func writesCreatedChats(ad Adapter) (CreatedChatWriter, bool) {
 		return nil, false
 	}
 	return w, true
+}
+
+// GroupMaker is an Adapter, other than an AnyChatWriter, whose program makes
+// groups (the Owner's decision of 2026-12-17, which widened decisions 39 and
+// 43). Its create sends one request, and an error its CreateRefused doesn't
+// read as the Network's refusal leaves the group unsure: it may exist.
+type GroupMaker interface {
+	GroupRule() core.GroupRule
+	CreateRefuser
+	// ValidMember reports whether a group may take user: a user ID in the
+	// Network's own shape.
+	ValidMember(user networkid.UserID) bool
+	// GroupType is the connector's own name for the kind of group made.
+	GroupType() string
+}
+
+func groupMaker(ad Adapter) (GroupMaker, bool) {
+	g, ok := ad.(GroupMaker)
+	return g, ok && !writesAnyChat(ad)
+}
+
+// LateGroupNamer is a GroupMaker whose connector drops the name a create
+// gives, so the program names the group once it is made. Instagram is one.
+type LateGroupNamer interface {
+	NamesGroupsLate() bool
+}
+
+// LoginMember is a GroupMaker whose user IDs belong to one login's
+// workspace. Slack is one.
+type LoginMember interface {
+	MemberOf(login *bridgev2.UserLogin, user networkid.UserID) bool
+}
+
+// Groups implements core.GroupScope.
+func (n *Network) Groups() *core.GroupRule {
+	if writesAnyChat(n.Adapter) {
+		return &core.GroupRule{Name: core.GroupNameRequired, Least: 1, Most: core.MaxGroupMembers}
+	}
+	if g, ok := groupMaker(n.Adapter); ok {
+		rule := g.GroupRule()
+		return &rule
+	}
+	return nil
 }
 
 // WorkspaceNetwork is an Adapter whose Network is Slack's shape: one
@@ -751,8 +794,13 @@ func (s *Session) createdChat(login *bridgev2.UserLogin, key networkid.PortalKey
 // ValidMember implements core.MemberChecker: a user ID the Adapter takes,
 // never the account's own.
 func (s *Session) ValidMember(user string) bool {
-	w, ok := writesCreatedChats(s.ad)
-	return ok && user != "" && w.ValidMember(networkid.UserID(user)) && !s.isOwnUser(networkid.UserID(user))
+	id := networkid.UserID(user)
+	w, ok := s.ad.(interface{ ValidMember(networkid.UserID) bool })
+	if !ok || !s.CreatesChats() || user == "" || !w.ValidMember(id) || s.isOwnUser(id) {
+		return false
+	}
+	lm, ok := s.ad.(LoginMember)
+	return !ok || lm.MemberOf(s.login(), id)
 }
 
 // storedKey is the portal key of a Chat the store holds.
@@ -2382,11 +2430,13 @@ func (s *Session) CheckPhones(ctx context.Context, phones []string) ([]core.Cont
 	return pc.CheckPhones(ctx, login, phones)
 }
 
-// CreatesChats implements core.ChatCreator: only a Network whose writes
-// reach any Chat, or the Chats chats.create gave, starts new ones.
+// CreatesChats implements core.ChatCreator: a Network whose writes reach any
+// Chat, or the Chats chats.create gave, starts new ones, and so does one the
+// program makes groups on.
 func (s *Session) CreatesChats() bool {
 	_, created := writesCreatedChats(s.ad)
-	return writesAnyChat(s.ad) || created
+	_, groups := groupMaker(s.ad)
+	return writesAnyChat(s.ad) || created || groups
 }
 
 // CreateChat implements core.ChatCreator through the connector's own calls
@@ -2394,10 +2444,14 @@ func (s *Session) CreatesChats() bool {
 // for the one-to-one Chat, which sends nothing anyone sees, and CreateGroup
 // for a group. The portal gets its room, which puts the Chat in the store.
 //
+// A group's failure from the call on is unsure on every Network, since the
+// group may exist, but a refusal the Adapter's CreateRefuser reads.
+//
 // On a Network whose writes reach the Chats chats.create gave (LinkedIn, X)
-// it makes only the one-to-one Chat. LinkedIn's connector may send a message
+// LinkedIn's connector may send a message
 // as the account to open the conversation, so every failure from the call on
-// is unsure there, but a refusal its CreateRefuser reads. X's sends nothing
+// is unsure there too, but a refusal its CreateRefuser reads. X's start of a
+// one-to-one Chat sends nothing
 // (OpeningText ""): it asks X whether the account may message the person and
 // names the conversation, so every failure there is sure, and its
 // CreateRefuser says why. Once the store holds the Chat it is recorded as
@@ -2405,15 +2459,13 @@ func (s *Session) CreatesChats() bool {
 // deleted for everyone (clearOpening).
 func (s *Session) CreateChat(ctx context.Context, members []string, name string) (core.Created, error) {
 	created, onCreated := writesCreatedChats(s.ad)
-	if !writesAnyChat(s.ad) && !onCreated {
+	maker, makes := groupMaker(s.ad)
+	group := name != "" || len(members) != 1
+	if !writesAnyChat(s.ad) && !(group && makes) && !(!group && onCreated) {
 		return core.Created{}, core.NotSent(errNotOwnChat)
 	}
-	group := name != "" || len(members) != 1
 	// sends is whether the connector's create may have sent a message.
 	sends := onCreated && created.OpeningText() != ""
-	if onCreated && group {
-		return core.Created{}, core.NotSent(errors.New("the program makes no group on this Network"))
-	}
 	login, err := s.ready()
 	if err != nil {
 		return core.Created{}, err
@@ -2454,10 +2506,22 @@ func (s *Session) CreateChat(ctx context.Context, members []string, name string)
 		for i, m := range members {
 			ids[i] = networkid.UserID(m)
 		}
-		resp, err = api.CreateGroup(ctx, &bridgev2.GroupCreateParams{Name: &event.RoomNameEventContent{Name: name}, Participants: ids})
+		params := &bridgev2.GroupCreateParams{Name: &event.RoomNameEventContent{Name: name}, Participants: ids}
+		if makes {
+			params.Type = maker.GroupType()
+		}
+		resp, err = api.CreateGroup(ctx, params)
 		if err != nil {
+			if makes {
+				if refusal, sure := maker.CreateRefused(err); sure {
+					return core.Created{}, core.NotSentFor(err, refusal)
+				}
+			}
 			// The Network may have made the group before it failed.
 			return core.Created{}, err
+		}
+		if resp != nil {
+			s.addSelf(login, resp.PortalInfo)
 		}
 	}
 	// Past a group's making, a failure leaves a group that exists, so it is
@@ -2494,7 +2558,56 @@ func (s *Session) CreateChat(ctx context.Context, members []string, name string)
 		}
 		out.Opening = s.clearOpening(ctx, login, portal, created.OpeningText(), began)
 	}
+	if late, ok := s.ad.(LateGroupNamer); ok && group && name != "" && late.NamesGroupsLate() {
+		out.Unnamed = s.nameGroup(ctx, login, portal, name) != nil
+	}
 	return out, nil
+}
+
+// addSelf puts the account in a new group's member list when the connector
+// listed only the people it was given, as LinkedIn's does.
+func (s *Session) addSelf(login *bridgev2.UserLogin, info *bridgev2.ChatInfo) {
+	self := s.selfUser()
+	if info == nil || info.Members == nil || info.Members.MemberMap == nil || self == "" {
+		return
+	}
+	if _, ok := info.Members.MemberMap[self]; !ok {
+		info.Members.MemberMap[self] = bridgev2.ChatMember{
+			EventSender: bridgev2.EventSender{IsFromMe: true, SenderLogin: login.ID, Sender: self}, Membership: event.MembershipJoin,
+		}
+	}
+}
+
+// nameGroup names a group the account just made, at the Network and then in
+// the store. bridgev2 saves a name only for a rename it handed the connector
+// itself, and the Network's own notice of this one may come late or never. The
+// group stands whatever this answers, and an error says the Network didn't
+// take the name.
+func (s *Session) nameGroup(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, name string) error {
+	api, ok := login.Client.(bridgev2.RoomNameHandlingNetworkAPI)
+	if !ok {
+		return errors.New("the connector names no group")
+	}
+	before := portal.Name
+	took, err := api.HandleMatrixRoomName(ctx, &bridgev2.MatrixRoomName{
+		MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{Content: &event.RoomNameEventContent{Name: name}, Portal: portal},
+	})
+	if err != nil {
+		return err
+	}
+	if !took {
+		return errors.New("the connector didn't apply the name")
+	}
+	if err := s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
+		// A name the Network sent meanwhile is at least as new as this one.
+		if portal.Name == before {
+			portal.UpdateInfo(ctx, &bridgev2.ChatInfo{Name: &name}, login, nil, time.Now())
+		}
+		return nil
+	}); err != nil {
+		login.Log.Warn().Err(err).Msg("A new group was named, but the name wasn't stored yet")
+	}
+	return nil
 }
 
 // How long clearOpening waits for the connector's opening message to reach

@@ -450,6 +450,38 @@ func WritesOf(n Network) string {
 	return WritesOwnChatOnly
 }
 
+// Whether a new group on a Network takes a name.
+const (
+	GroupNameRequired = "required"
+	GroupNameOptional = "optional"
+	// GroupNameNone: the Network's groups have no name of their own, so
+	// chats.create takes none (Slack's group DMs).
+	GroupNameNone = "none"
+)
+
+// GroupRule is what a Network's new groups need. hello carries it per
+// Network as groups, so a caller knows before it asks.
+type GroupRule struct {
+	Name string `json:"name"`
+	// Least and Most count the members besides the account.
+	Least int `json:"least"`
+	Most  int `json:"most"`
+}
+
+// GroupScope is a Network that says whether chats.create makes a group.
+type GroupScope interface {
+	Groups() *GroupRule
+}
+
+// GroupsOf is what hello says about n's new groups: nil when the program
+// makes none there.
+func GroupsOf(n Network) *GroupRule {
+	if gs, ok := n.(GroupScope); ok {
+		return gs.Groups()
+	}
+	return nil
+}
+
 // SentKeeper is a Network whose edit and delete reach only the own Chat and
 // the Chats chats.create gave, though its other writes reach every Chat it
 // sent.
@@ -467,7 +499,7 @@ type CreatedChats interface {
 }
 
 // MemberChecker is a Session that says which user IDs chats.create may take
-// on a Network whose writes reach the Chats it gave. Those Networks check no
+// on a Network whose writes don't reach any Chat. Those Networks check no
 // phone numbers, so this is the only check on a member before the Network
 // is asked. A Session that is not one answers chats.create there with
 // unsupported.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -146,8 +147,78 @@ func (Slack) IsOwnChat(login *bridgev2.UserLogin, portal networkid.PortalID) boo
 
 // WritesExistingChats is the Owner's decision of 2026-11-30: on Slack the
 // program may send, reply, react and mark read in any Chat Slack has sent,
-// DMs, group DMs and channels alike, as on Instagram. It starts no Chat.
+// DMs, group DMs and channels alike, as on Instagram. It starts no
+// one-to-one Chat, and makes group DMs (GroupRule).
 func (Slack) WritesExistingChats() bool { return true }
+
+// GroupRule implements GroupMaker (the Owner's decision of 2026-12-17): a
+// group DM, which has no name and takes eight people besides the account.
+// Slack opens the one that exists when the same people share one, and tells
+// nobody until a message goes in.
+func (Slack) GroupRule() core.GroupRule {
+	return core.GroupRule{Name: core.GroupNameNone, Least: 2, Most: 8}
+}
+
+// GroupType implements GroupMaker: the connector's other types are channels.
+func (Slack) GroupType() string { return "group" }
+
+// ValidMember takes a user ID as the connector writes one: "<team>-<user>"
+// in lower case.
+func (Slack) ValidMember(user networkid.UserID) bool {
+	team, id, ok := strings.Cut(string(user), "-")
+	if !ok || !strings.HasPrefix(team, "t") && !strings.HasPrefix(team, "e") || !strings.HasPrefix(id, "u") && !strings.HasPrefix(id, "w") {
+		return false
+	}
+	for _, r := range team + id {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// MemberOf implements LoginMember: the connector takes only its own
+// workspace's people.
+func (Slack) MemberOf(login *bridgev2.UserLogin, user networkid.UserID) bool {
+	if login == nil {
+		return false
+	}
+	team, _ := slackid.ParseUserLoginID(login.ID)
+	theirs, _ := slackid.ParseUserID(user)
+	return team != "" && team == theirs
+}
+
+// slackUnsureErrors are the answers Slack gives when it failed partway, so
+// the group DM may be open.
+var slackUnsureErrors = map[string]bool{
+	"internal_error": true, "fatal_error": true, "service_unavailable": true, "request_timeout": true,
+}
+
+// CreateRefused reads a group DM's error: Slack's own answer is a refusal,
+// but one it gives when it failed partway. A timeout or a dropped connection
+// stays unsure, and so does an error the connector did not wrap in a
+// RespError, which comes from reading the group DM once it is open.
+func (Slack) CreateRefused(err error) (core.Refusal, bool) {
+	var re bridgev2.RespError
+	if !errors.As(err, &re) {
+		return core.Refusal{}, false
+	}
+	var limited *slackgo.RateLimitedError
+	if errors.As(err, &limited) {
+		return core.Refusal{Reason: core.RefusalRateLimited, Status: http.StatusTooManyRequests}, true
+	}
+	var answered slackgo.SlackErrorResponse
+	if !errors.As(err, &answered) || slackUnsureErrors[answered.Err] {
+		return core.Refusal{}, false
+	}
+	switch answered.Err {
+	case "ratelimited", "rate_limited":
+		return core.Refusal{Reason: core.RefusalRateLimited}, true
+	case "invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive":
+		return core.Refusal{Reason: core.RefusalSignedOut}, true
+	}
+	return core.Refusal{Reason: core.RefusalRefused}, true
+}
 
 // KeepsSeveralReactions implements core.SeveralReactions: Slack keeps every
 // reaction the account adds to a message, and its connector sets no limit

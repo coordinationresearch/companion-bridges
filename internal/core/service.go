@@ -1394,11 +1394,14 @@ func (s *Service) hello() (any, error) {
 		// CustomEmoji says whether react takes a custom emoji's key on the
 		// Network (Slack).
 		CustomEmoji bool `json:"custom_emoji"`
+		// Groups is what a new group needs on the Network, or null when
+		// chats.create makes none there.
+		Groups *GroupRule `json:"groups"`
 	}
 	var nets []networkOut
 	for _, name := range s.order {
 		n := s.networks[name]
-		nets = append(nets, networkOut{ID: name, Flows: n.Flows(), Writes: WritesOf(n), Leave: LeavesOf(n), CustomEmoji: CustomEmojiOf(n)})
+		nets = append(nets, networkOut{ID: name, Flows: n.Flows(), Writes: WritesOf(n), Leave: LeavesOf(n), CustomEmoji: CustomEmojiOf(n), Groups: GroupsOf(n)})
 	}
 	latest, err := s.journal.Latest()
 	if err != nil {
