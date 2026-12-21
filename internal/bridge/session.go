@@ -1999,35 +1999,39 @@ func (s *Session) Tag(ctx context.Context, chat, tag string, took func() error) 
 // that turn once the connector took it. Each connector reads the favourite
 // tag as its own: a pin on WhatsApp, Instagram and X, a star on LinkedIn
 // and Slack. Where the connector has none (Roam), the pin is Companion's
-// own: took runs at once and no Network hears of it.
+// own: took runs in the turn and no Network hears of it.
 func (s *Session) tag(ctx context.Context, chat, tag string, took func() error) error {
 	login, err := s.ready()
 	if err != nil {
 		return err
 	}
-	th, ok := login.Client.(bridgev2.TagHandlingNetworkAPI)
-	if !ok {
-		if err := took(); err != nil {
-			return core.NotSent(err)
-		}
-		return nil
-	}
+	th, handles := login.Client.(bridgev2.TagHandlingNetworkAPI)
 	portal, err := s.portal(ctx, login, chat)
 	if err != nil {
 		return core.NotSent(err)
 	}
 	// Checked before the turn too, as mute does.
-	if _, err := s.readLogin(ctx, login, portal); err != nil {
-		return core.NotSent(err)
-	}
-	return s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
+	if handles {
 		if _, err := s.readLogin(ctx, login, portal); err != nil {
 			return core.NotSent(err)
+		}
+	}
+	return s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
+		if handles {
+			if _, err := s.readLogin(ctx, login, portal); err != nil {
+				return core.NotSent(err)
+			}
 		}
 		// A leave still unsure passed the gate, and the Network's word that
 		// it went may have come in an earlier turn: read the mark again.
 		if s.st != nil && s.st.MayHaveLeft(chat) {
 			return core.NotSent(errNotOwnChat)
+		}
+		if !handles {
+			if err := took(); err != nil {
+				return core.NotSent(err)
+			}
+			return nil
 		}
 		content := &event.TagEventContent{Tags: event.Tags{}}
 		if tag != "" {

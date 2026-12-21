@@ -186,8 +186,18 @@ func TestTagOfALeftChatReachesNothing(t *testing.T) {
 // A leave still unsure lets a tag through the gate. When the Network's
 // word that the leave went comes in a turn ahead of the tag's, the tag's
 // own turn reads the mark again and reaches nothing.
+// Where the pin is Companion's own (Roam), it is stored in the turn too.
 func TestTagAfterALeaveConfirmedInAnEarlierTurnReachesNothing(t *testing.T) {
 	h, client := waTagging(t)
+	pinBehindAConfirmedLeave(t, h)
+	if n := len(client.handed()); n != 0 {
+		t.Errorf("the connector was handed %d tags", n)
+	}
+	pinBehindAConfirmedLeave(t, waSignedInWithChats(t))
+}
+
+func pinBehindAConfirmedLeave(t *testing.T, h *xHarness) {
+	t.Helper()
 	sess := h.session()
 	st := sess.st
 	ctx := context.Background()
@@ -210,9 +220,6 @@ func TestTagAfterALeaveConfirmedInAnEarlierTurnReachesNothing(t *testing.T) {
 	close(release)
 	if err := <-answer; !core.IsNotSent(err) || ran {
 		t.Errorf("a pin queued behind the leave's confirmation: want a sure refusal that stores nothing, got %v (stored: %v)", err, ran)
-	}
-	if n := len(client.handed()); n != 0 {
-		t.Errorf("the connector was handed %d tags", n)
 	}
 }
 
