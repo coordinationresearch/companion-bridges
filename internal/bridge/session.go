@@ -1234,12 +1234,15 @@ func (s *Session) chatLock(chat string) *sync.RWMutex {
 
 // allows is deliver's gate, which MarkRead's direct call to the connector
 // passes too. A message request takes no event but a read receipt, which
-// never accepts it (CanRead), and a text message where requestTakesText
-// says the connector accepts the request with it. A file, an edit, a
-// reaction and a removal stay shut there.
+// never accepts it (CanRead), and a text message the Owner pressed
+// (withPressed) where requestTakesText says the connector accepts the
+// request with it. A file, an edit, a reaction, a removal and a text nobody
+// pressed stay shut there. It reads the portal's request flag as bridgev2
+// holds it now, so a Chat that became a request after core's gate passed is
+// shut too.
 func (s *Session) allows(ctx context.Context, login *bridgev2.UserLogin, evt *event.Event) bool {
 	key, ok := portalKeyFor(evt.RoomID)
-	return ok && (evt.Type == event.EphemeralEventReceipt || !s.messageRequest(ctx, key) || (plainText(evt) && s.requestTakesText(ctx, login, key))) && (s.ad.IsOwnChat(login, key.ID) || (s.anyChat(login, key) && s.fitsSentChat(ctx, login, key, evt)) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt))
+	return ok && (evt.Type == event.EphemeralEventReceipt || !s.messageRequest(ctx, key) || (plainText(evt) && pressed(ctx) && s.requestTakesText(ctx, login, key))) && (s.ad.IsOwnChat(login, key.ID) || (s.anyChat(login, key) && s.fitsSentChat(ctx, login, key, evt)) || s.createdChat(login, key) || s.reactionOnOwnMessage(ctx, login, key, evt))
 }
 
 // networkError is a write's failure as the connector gave it: a sure
@@ -1261,6 +1264,22 @@ func (s *Session) ready() (*bridgev2.UserLogin, error) {
 }
 
 var errNotOwnChat = errors.New("not the account's own Chat")
+
+// pressedKey marks a context whose write the Owner pressed himself (send's
+// pressed), which deliver's gate needs before a text may accept a message
+// request.
+type pressedKey struct{}
+
+// withPressed is ctx for a send the Owner pressed.
+func withPressed(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pressedKey{}, true)
+}
+
+// pressed reports whether ctx carries the Owner's press (withPressed).
+func pressed(ctx context.Context) bool {
+	p, _ := ctx.Value(pressedKey{}).(bool)
+	return p
+}
 
 // commandPrefix starts with a control character, which no typed message does.
 const commandPrefix = "\x01companion-bridges-no-commands\x01"
@@ -1316,6 +1335,12 @@ func (s *Session) Send(ctx context.Context, chat string, out core.Outgoing) (*co
 	evt := &event.Event{
 		Type: event.EventMessage, ID: s.mx.newEventID(), RoomID: portal.MXID, Sender: ownerMXID,
 		Timestamp: time.Now().UnixMilli(), Content: event.Content{Parsed: content},
+	}
+	// Only the Owner's press accepts a request: deliver's gate (allows)
+	// reads it, so a Chat that became a request after core's gate passed
+	// still takes no text nobody pressed.
+	if out.Pressed {
+		ctx = withPressed(ctx)
 	}
 	if err := s.deliver(ctx, login, evt); err != nil {
 		return nil, err

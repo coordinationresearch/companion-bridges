@@ -28,8 +28,10 @@ const (
 
 // fakeNet is a Network with no network behind it.
 type fakeNet struct {
-	mu       sync.Mutex
-	calls    []string
+	mu    sync.Mutex
+	calls []string
+	// pressed is each Send's Outgoing.Pressed, in order.
+	pressed  []bool
 	sendErr  error
 	panicNow bool
 	// blockMarker makes the write of a finished sign-in's marker file fail.
@@ -225,6 +227,9 @@ func (s *fakeSess) Logout(ctx context.Context) error {
 
 func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, error) {
 	s.net.note("send " + chat)
+	s.net.mu.Lock()
+	s.net.pressed = append(s.net.pressed, out.Pressed)
+	s.net.mu.Unlock()
 	s.net.target("reply", out.ReplyTo)
 	if s.net.panicNow {
 		panic("the process died here")

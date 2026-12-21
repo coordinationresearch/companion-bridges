@@ -112,10 +112,12 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   any Chat the Network sent that isn't a message request, and edits and
   deletes nothing there, apart from the Chats `chats.create` gave above.
   This is the Owner's decision of 2026-12-06.
-- On LinkedIn and X, sends a text message or a reply to a message request,
-  which accepts it as a reply on the site does. Files, reactions, edits and
-  deletes stay off there, and Instagram requests stay shut. This is the
-  Owner's decision of 2026-12-11 for LinkedIn, and decision 43 for X.
+- On LinkedIn and X, sends a text message or a reply the Owner pressed
+  (`send`'s `pressed: true`) to a message request, which accepts it as a
+  reply on the site does. One nobody pressed answers `message_request`.
+  Files, reactions, edits and deletes stay off there, and Instagram requests
+  stay shut. This is the Owner's decision of 2026-12-11 for LinkedIn, and
+  decision 43 for X.
 - Leaves a group or a channel through `chats.leave` on WhatsApp (groups and
   Channels), Instagram and LinkedIn (groups), Slack (channels) and X (groups
   and one-to-one Chats, the Owner's decision of 2026-12-10), and keeps the
@@ -260,9 +262,10 @@ give carries `created_chat: true` when writes reach it as one a
 `existing_chats` or `existing_and_created_chats`, `writable`: whether a write may go there now, false for a
 message request, `readable`: whether `markRead` may go there now, the
 same as `writable` but true for a message request the Network sent, and
-`sendable`: whether a `send` with text and no file may go there now, the
-same as `writable` but true for a LinkedIn or X message request, which the
-send accepts. A new Chat's `chat.changed` with the reason `created` already says
+`sendable`: whether a `send` with text, no file and `pressed: true` may go
+there now, the same as `writable` but true for a LinkedIn or X message
+request, which the send accepts. A `send` without `pressed` reads
+`writable`. A new Chat's `chat.changed` with the reason `created` already says
 `writable: true` when it is. A caller that gets no `readable` or no
 `sendable` reads `writable` in its place. When a Chat becomes a message
 request or stops being one, as when the Owner accepts it on the Network's
@@ -295,7 +298,9 @@ never lists a left Chat. `react.custom` is `react`'s custom emoji keys, and
 `unreact.emoji` is `unreact`'s `emoji` (see "Writes" below). A build
 without `unreact.emoji` ignores `emoji` and takes back any one of the
 account's reactions on the message, so a caller sends it only to a build
-that lists it.
+that lists it. `send.pressed` is `send`'s `pressed`: a build without it
+ignores the parameter and lets a text send nobody pressed into a message
+request too.
 
 Events: `accounts.ready`, `account.state`, `login.step`, `chat.changed`,
 `message.new`, `message.changed`, `message.gone`, `sync.progress`,
@@ -835,7 +840,7 @@ write names a part as such a string, not as a number.
   `not_own_chat`, and `deliver` refuses any event for it but a read receipt
   and that text message. LinkedIn, Instagram and X all mark message
   requests.
-- A LinkedIn `send` with text, with or without `reply_to`, reaches a
+- A LinkedIn `send` with text and `pressed`, with or without `reply_to`, reaches a
   message request (`guardSend`, `CanSendToRequest`) and accepts it, the
   Owner's decision of 2026-12-11. It needs all of these: bridgev2 holds the
   Chat's portal under exactly the stored key with a room, flags it as a
@@ -849,6 +854,17 @@ write names a part as such a string, not as a number.
   reason `request` says so. Until then the row reads `writable: false,
   sendable: true`, a second send goes the same way, and reactions wait. It
   uses the same key as every write, and one key sends once.
+- A `send` into a LinkedIn or X message request needs `pressed: true`:
+  the Owner pressed it himself, as Companion says only for his own press
+  (never for Auto, an Ask or the Terminal). One without it, or with
+  `pressed: false`, answers `message_request` where a pressed one would go
+  (`guardUnpressedSend`), stores no key and reaches nothing, and
+  `not_own_chat` where none would. In a Chat that is no request, `pressed`
+  changes nothing. The gate reads the request state bridgev2 holds for the
+  portal at that moment, as `writable` does, and `deliver`'s own gate
+  (`allows`) lets a text into a request only when the send carries the
+  press, so a Chat that became a request since answers `not_done` with
+  nothing sent.
 - An X `send` with text, with or without `reply_to`, reaches a message
   request and accepts it too, the Owner's decision 43. X's connector
   accepts by a separate call (its capabilities say `AcceptWithButton` only),
