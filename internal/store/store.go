@@ -390,10 +390,23 @@ func (s *Store) SetChatMuted(id string, until int64) error {
 	return nil
 }
 
-// SetChatTag records a Chat's tag, such as pinned or archived.
+// TagPinned is the tag of a pinned Chat: bridgev2's favourite room tag,
+// which each connector reads as its own pin, or its star where the Network
+// has no pin.
+const TagPinned = "m.favourite"
+
+// SetChatTag records a Chat's one tag, such as TagPinned, or none when tag
+// is empty. A Chat the store doesn't hold is an error, so a tag is never
+// taken with no row to hold it.
 func (s *Store) SetChatTag(id, tag string) error {
-	_, err := s.db.Exec(`UPDATE chats SET tag = ? WHERE id = ?`, tag, id)
-	return err
+	res, err := s.db.Exec(`UPDATE chats SET tag = ? WHERE id = ?`, tag, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return errors.New("the Chat is not stored")
+	}
+	return nil
 }
 
 // DeleteChat removes a Chat and everything in it, its members included, in

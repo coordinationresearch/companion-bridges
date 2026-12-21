@@ -1319,7 +1319,7 @@ func decode(params json.RawMessage, into any) error {
 // and lets a text send nobody pressed into a message request too.
 var Features = []string{"chats.list.left", "react.custom", "unreact.emoji", "send.pressed"}
 
-var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "chats.leave", "chats.mute", "file.get", "events.since", "shutdown"}
+var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "chats.leave", "chats.mute", "chats.tag", "file.get", "events.since", "shutdown"}
 
 // Handle answers one request.
 func (s *Service) Handle(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -1370,6 +1370,8 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 		return s.chatsLeave(ctx, params)
 	case "chats.mute":
 		return s.chatsMute(ctx, params)
+	case "chats.tag":
+		return s.chatsTag(ctx, params)
 	case "file.get":
 		return s.fileGet(ctx, params)
 	case "events.since":
@@ -2432,6 +2434,22 @@ func (s *Service) guardMute(sl *slot, chat string) error {
 	if _, ok := sl.sess.(Muter); !ok {
 		return protocol.Err(protocol.CodeUnsupported)
 	}
+	return guardAccountOnly(sl, chat)
+}
+
+// guardTag is chats.tag's gate, guardMute's for a Tagger: a pin, like a
+// mute, reaches no one but the account, so it asks no write scope.
+func (s *Service) guardTag(sl *slot, chat string) error {
+	if _, ok := sl.sess.(Tagger); !ok {
+		return protocol.Err(protocol.CodeUnsupported)
+	}
+	return guardAccountOnly(sl, chat)
+}
+
+// guardAccountOnly passes a write that reaches only the account to a Chat
+// the store holds and the account has not left, and answers not_own_chat
+// otherwise.
+func guardAccountOnly(sl *slot, chat string) error {
 	if chat == "" || sl.st.MayHaveLeft(chat) {
 		return protocol.Err(protocol.CodeNotOwnChat)
 	}
@@ -2948,6 +2966,39 @@ func (s *Service) chatsLeave(ctx context.Context, params json.RawMessage) (any, 
 // The store records the mute, and chat.changed with the reason mute goes
 // out, only once the Network took it, in the Chat's turn (Muter): a mute
 // the Network refused, or whose answer was lost, leaves the Chat as it was.
+// chatsTag pins or unpins a Chat for the account, under a key like every
+// write. tag is store.TagPinned to pin and "" to unpin; any other value,
+// Low Priority among them, is refused before the key is used. The store
+// keeps one tag per Chat, so a pin replaces whatever tag it held. As for a
+// mute, the store records the tag, and chat.changed with the reason tag
+// goes out, only once the Network took it, in the Chat's turn (Tagger).
+func (s *Service) chatsTag(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		Chat, Key string
+		Tag       *string
+	}
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	if p.Tag == nil || (*p.Tag != store.TagPinned && *p.Tag != "") {
+		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	tag := *p.Tag
+	return s.writeGated("chats.tag", p.Chat, p.Key, s.guardTag, nil, func(sl *slot, chat string) (any, error) {
+		took := func() error {
+			if err := sl.st.SetChatTag(chat, tag); err != nil {
+				return err
+			}
+			sl.ChatChanged(chat, "tag")
+			return nil
+		}
+		if err := sl.sess.(Tagger).Tag(context.WithoutCancel(ctx), chat, tag, took); err != nil {
+			return nil, err
+		}
+		return map[string]any{}, nil
+	})
+}
+
 func (s *Service) chatsMute(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		Chat, Key string

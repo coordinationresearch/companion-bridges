@@ -21,6 +21,10 @@ import (
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 )
 
+// Slack's connector handles room tags, so chats.tag's pin reaches Slack as
+// its star (Session.Tag).
+var _ bridgev2.TagHandlingNetworkAPI = (*slack.SlackClient)(nil)
+
 // Slack is the Adapter for mautrix-slack. It signs in through the token
 // flow only, which is a cookies step: Companion's window opens
 // slack.com/signin and reads the xoxc- token from the page's local storage

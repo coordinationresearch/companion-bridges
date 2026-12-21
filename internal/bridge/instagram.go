@@ -24,6 +24,9 @@ import (
 // Instagram's connector handles mutes, so chats.mute reaches Instagram (Session.Mute).
 var _ bridgev2.MuteHandlingNetworkAPI = (*igconnector.IGClient)(nil)
 
+// Instagram's connector handles room tags, so chats.tag's pin reaches Instagram as its pin (Session.Tag).
+var _ bridgev2.TagHandlingNetworkAPI = (*igconnector.IGClient)(nil)
+
 // Instagram is the Adapter for mautrix-meta's Instagram connector, and no
 // other mode of mautrix-meta. It signs in through the cookies flow only:
 // Companion's window reads Instagram's cookies from the site's own page.
