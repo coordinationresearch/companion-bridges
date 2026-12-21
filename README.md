@@ -861,9 +861,10 @@ write names a part as such a string, not as a number.
   (`guardUnpressedSend`), stores no key and reaches nothing, and
   `not_own_chat` where none would. In a Chat that is no request, `pressed`
   changes nothing. The gate reads the request state bridgev2 holds for the
-  portal at that moment, as `writable` does, and `Session.Send` reads it
-  again right before `deliver`, so a Chat that became a request since
-  answers `not_done` with nothing sent.
+  portal at that moment, as `writable` does, and `deliver`'s own gate
+  (`allows`) lets a text into a request only when the send carries the
+  press, so a Chat that became a request since answers `not_done` with
+  nothing sent.
 - An X `send` with text, with or without `reply_to`, reaches a message
   request and accepts it too, the Owner's decision 43. X's connector
   accepts by a separate call (its capabilities say `AcceptWithButton` only),

@@ -295,7 +295,7 @@ func TestLinkedInRequestSendNeedsTheConnectorsWord(t *testing.T) {
 				t.Errorf("send answered %q", code)
 			}
 			sess := h.session()
-			if err := sess.deliver(context.Background(), sess.login(), ownerMessage(sess, roomIDFor(xDMKey), &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture"})); !core.IsNotSent(err) {
+			if err := sess.deliver(withPressed(context.Background()), sess.login(), ownerMessage(sess, roomIDFor(xDMKey), &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture"})); !core.IsNotSent(err) {
 				t.Errorf("deliver of text: want a sure refusal, got %v", err)
 			}
 			if requests, accepts := rc.seen(); len(requests) != 0 || len(accepts) != 0 {
@@ -331,14 +331,18 @@ func TestLinkedInDeliverTakesOnlyTextInAMessageRequest(t *testing.T) {
 		"a message removal": {Type: event.EventRedaction, ID: sess.mx.newEventID(), RoomID: room, Sender: ownerMXID, Redacts: id.EventID(mine.Ref), Content: event.Content{Parsed: &event.RedactionEventContent{Redacts: id.EventID(mine.Ref)}}},
 	}
 	for name, evt := range refused {
-		if err := sess.deliver(ctx, login, evt); !core.IsNotSent(err) {
+		if err := sess.deliver(withPressed(ctx), login, evt); !core.IsNotSent(err) {
 			t.Errorf("%s: want a sure refusal, got %v", name, err)
 		}
+	}
+	// A text nobody pressed accepts no request either.
+	if err := sess.deliver(ctx, login, ownerMessage(sess, room, &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture"})); !core.IsNotSent(err) {
+		t.Errorf("an unpressed text: want a sure refusal, got %v", err)
 	}
 	if requests, accepts := rc.seen(); len(requests) != 0 || len(accepts) != 0 {
 		t.Fatalf("refused events reached the connector: messages %v, accepts %v", requests, accepts)
 	}
-	if err := sess.deliver(ctx, login, ownerMessage(sess, room, &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture"})); err != nil {
+	if err := sess.deliver(withPressed(ctx), login, ownerMessage(sess, room, &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture"})); err != nil {
 		t.Fatalf("a text message: %v", err)
 	}
 	if requests, accepts := rc.seen(); len(requests) != 1 || !requests[0] || len(accepts) != 0 {
@@ -387,7 +391,7 @@ func TestRequestSendStaysShutOnInstagram(t *testing.T) {
 					t.Errorf("send %v answered %q", params, code)
 				}
 			}
-			if err := sess.deliver(context.Background(), sess.login(), ownerMessage(sess, roomIDFor(xDMKey), &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture"})); !core.IsNotSent(err) {
+			if err := sess.deliver(withPressed(context.Background()), sess.login(), ownerMessage(sess, roomIDFor(xDMKey), &event.MessageEventContent{MsgType: event.MsgText, Body: "fixture"})); !core.IsNotSent(err) {
 				t.Errorf("deliver of text: want a sure refusal, got %v", err)
 			}
 			if requests, accepts := rc.seen(); len(requests) != 0 || len(accepts) != 0 {
