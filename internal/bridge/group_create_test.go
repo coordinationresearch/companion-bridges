@@ -4,16 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	slackgo "github.com/slack-go/slack"
 	"go.mau.fi/mautrix-meta/pkg/messagix/graphql"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	metatypes "go.mau.fi/mautrix-meta/pkg/messagix/types"
+	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/event"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 )
@@ -81,5 +84,60 @@ func TestInstagramGroupCreateGoesOnce(t *testing.T) {
 	doc, ok := graphql.GraphQLDocs[instagramCreateGroup]
 	if !ok || !doc.NoRetry {
 		t.Fatalf("the create's document: found %v, NoRetry %v", ok, doc.NoRetry)
+	}
+}
+
+func (c *igFakeClient) ResolveIdentifier(context.Context, string, bool) (*bridgev2.ResolveIdentifierResponse, error) {
+	return nil, errors.New("the program resolves no identifier")
+}
+
+// CreateGroup answers as Instagram's connector does: only the members were
+// sent, so the group comes back with no name.
+func (c *igFakeClient) CreateGroup(_ context.Context, params *bridgev2.GroupCreateParams) (*bridgev2.CreateChatResponse, error) {
+	c.f.note("group " + string(params.Type))
+	members := bridgev2.ChatMemberMap{}
+	for _, p := range params.Participants {
+		members[p] = bridgev2.ChatMember{EventSender: bridgev2.EventSender{Sender: p}, Membership: event.MembershipJoin}
+	}
+	return &bridgev2.CreateChatResponse{
+		PortalKey:  networkid.PortalKey{ID: igGroup, Receiver: c.login.ID},
+		PortalInfo: &bridgev2.ChatInfo{Type: ptr.Ptr(database.RoomTypeDefault), Members: &bridgev2.ChatMemberList{MemberMap: members}},
+	}, nil
+}
+
+// HandleMatrixRoomName takes any name but "Refused". No notice of the rename
+// follows it.
+func (c *igFakeClient) HandleMatrixRoomName(_ context.Context, msg *bridgev2.MatrixRoomName) (bool, error) {
+	c.f.note("name " + string(msg.Portal.ID))
+	if msg.Content.Name == "Refused" {
+		return false, errors.New("fixture refusal")
+	}
+	return true, nil
+}
+
+// Instagram's group is named after it is made. The name is stored before the
+// create answers, and a name Instagram didn't take is said, never stored.
+func TestInstagramNamesAGroupOnceItIsMade(t *testing.T) {
+	for _, tc := range []struct {
+		name, stored string
+		unnamed      bool
+		calls        int
+	}{{"Test Group", "Test Group", false, 2}, {"Refused", "", true, 2}, {"", "", false, 1}} {
+		t.Run("name "+tc.name, func(t *testing.T) {
+			f := newIGFake()
+			sess, st := openIG(t, igAdapter{Instagram: NewInstagram(), f: f}, filepath.Join(t.TempDir(), igMain), igMain)
+			defer sess.Close()
+			out, err := sess.CreateChat(context.Background(), []string{igPerson, igPerson2}, tc.name)
+			if err != nil || out.Chat != igGroup || out.Unnamed != tc.unnamed {
+				t.Fatalf("create: %+v %v", out, err)
+			}
+			if got := f.written(); len(got) != tc.calls {
+				t.Errorf("reached the Network: %v", got)
+			}
+			c, err := st.GetChat(igGroup)
+			if err != nil || c == nil || c.Name != tc.stored {
+				t.Errorf("stored %+v %v, want the name %q", c, err, tc.stored)
+			}
+		})
 	}
 }

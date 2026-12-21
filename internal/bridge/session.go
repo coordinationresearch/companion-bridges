@@ -2578,8 +2578,11 @@ func (s *Session) addSelf(login *bridgev2.UserLogin, info *bridgev2.ChatInfo) {
 	}
 }
 
-// nameGroup names a group the account just made. The group stands whatever
-// this answers.
+// nameGroup names a group the account just made, at the Network and then in
+// the store. bridgev2 saves a name only for a rename it handed the connector
+// itself, and the Network's own notice of this one may come late or never. The
+// group stands whatever this answers, and an error says the Network didn't
+// take the name.
 func (s *Session) nameGroup(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, name string) error {
 	api, ok := login.Client.(bridgev2.RoomNameHandlingNetworkAPI)
 	if !ok {
@@ -2588,7 +2591,16 @@ func (s *Session) nameGroup(ctx context.Context, login *bridgev2.UserLogin, port
 	_, err := api.HandleMatrixRoomName(ctx, &bridgev2.MatrixRoomName{
 		MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{Content: &event.RoomNameEventContent{Name: name}, Portal: portal},
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if err := s.inTurn(login, portal, func(ctx context.Context, portal *bridgev2.Portal) error {
+		portal.UpdateInfo(ctx, &bridgev2.ChatInfo{Name: &name}, login, nil, time.Now())
+		return nil
+	}); err != nil {
+		login.Log.Warn().Err(err).Msg("A new group was named, but the name wasn't stored yet")
+	}
+	return nil
 }
 
 // How long clearOpening waits for the connector's opening message to reach
