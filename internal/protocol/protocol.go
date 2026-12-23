@@ -16,7 +16,7 @@ import (
 
 // Version is the protocol version hello reports. Version 3 lists LinkedIn,
 // Instagram and X, passes a cookies step whole and adds the input step.
-// contacts.check, chats.create, network.read and delete came later and kept
+// contacts.check, chats.create, network.read, delete and networks.off came later and kept
 // it at 3: they are new methods, no older answer changed shape, and Companion
 // pins the version exactly, so a bump would make every Companion build refuse
 // this program.

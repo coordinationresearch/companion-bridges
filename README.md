@@ -151,9 +151,12 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
 
 ## Run
 
-    companion-bridges serve --data <dir>     long-lived, JSON lines on stdin and stdout
-    companion-bridges pair --data <dir>      sign in from a terminal by QR code
-    companion-bridges --source               where the source is, and which commit
+    companion-bridges serve --data <dir> [--off a,b]   long-lived, JSON lines on stdin and stdout
+    companion-bridges pair --data <dir>                sign in from a terminal by QR code
+    companion-bridges --source                         where the source is, and which commit
+
+`--off` names the Networks that are off, with commas between them (see
+"Networks that are off" below). `pair` does not take it.
 
 `<dir>` must sit outside any repository. Folders in it get mode 700 and files
 mode 600, so only the Mac account that ran the program can read them:
@@ -166,6 +169,7 @@ mode 600, so only the Mac account that ran the program can read them:
     <dir>/<network>/<account>/messages.db    Chats and messages
     <dir>/<network>/<account>/files/         files fetched on request
     <dir>/<network>/<account>/kept           marks an account signed out with its history kept
+    <dir>/<network>/<account>/kept.new       that mark while it is being written
 
 One process uses a data folder at a time. `serve` and `pair` take an exclusive
 lock on `<dir>/lock` before they open anything. A second process prints one
@@ -309,17 +313,17 @@ name. `least` and `most` count the members besides the account.
 
 A caller that sees no `groups` asks for a group on WhatsApp alone.
 
-`contacts.check`, `chats.create`, `chats.leave`, `chats.mute`, `chats.tag`, `network.read` and `delete` came after protocol 3
+`contacts.check`, `chats.create`, `chats.leave`, `chats.mute`, `chats.tag`, `network.read`, `networks.off` and `delete` came after protocol 3
 first shipped and did not change it: they are new methods, and no answer to
 an older method changed shape. A caller that pins 3 and never calls them sees
-no difference but the `writes`, `leave`, `custom_emoji` and `groups` values, the `methods` and
+no difference but `untold` on an account signed out because its Network is off, the `writes`, `leave`, `custom_emoji` and `groups` values, the `methods` and
 `features` lists, and Chats that leave `chats.list` after a `chats.leave`.
 
 Methods: `hello`, `accounts`, `login.start`, `login.submit`, `login.cancel`,
 `logout`, `history.delete`, `chats.list`, `chats.get`, `messages.page`, `messages.get`, `send`,
 `send.status`, `react`, `unreact`, `edit`, `delete`, `markRead`, `contacts.check`, `network.read`, `chats.create`, `chats.leave`, `chats.mute`, `chats.tag`, `file.get`,
-`events.since`, `shutdown`. `hello` lists them in `methods`, so a caller can tell
-whether this build answers `contacts.check`, `network.read`, `chats.create`, `chats.leave`, `chats.mute`, `chats.tag` and `delete` before it asks.
+`events.since`, `networks.off`, `shutdown`. `hello` lists them in `methods`, so a caller can tell
+whether this build answers `networks.off`, `contacts.check`, `network.read`, `chats.create`, `chats.leave`, `chats.mute`, `chats.tag` and `delete` before it asks.
 
 `hello` also lists `features`, what this build answers beyond its methods:
 `chats.list.left`, `chats.list`'s `left` parameter (see "Chats" below). A
@@ -513,7 +517,8 @@ program signs out the new device, and the answer is `folder_did_not_open`,
 or a `login.step` event of type `failed` carries `"code": "folder_did_not_open"`
 beside `step`. The folder is never joined, moved or removed, so a newer
 binary can still read it. Any other `login.step` of type `failed` that the
-program decided carries a `code` the same way, such as `login_failed`.
+program decided carries a `code` the same way, such as `login_failed`, or
+`unknown_network` when its Network was turned off.
 
 ### Signing out
 
@@ -535,7 +540,7 @@ as it was.
 
 The program removes everything in the folder that
 could sign in or decrypt, which is everything but `messages.db` (with its WAL
-files), `files/` and two marker files: the connector's `bridge.db`, which
+files), `files/` and the program's marker files: the connector's `bridge.db`, which
 holds WhatsApp's device keys and session store, goes whole, and so does any
 other file a connector left there. It keeps the Chats, messages, members,
 names and the files fetched before. The folder is marked with a file named
@@ -555,6 +560,12 @@ start, before the folder opens. Then:
   `not_signed_in` and reach nothing. A refused write leaves no key.
   `send.status` answers as before.
 - `logout` for the account answers `bad_request`.
+
+`kept` holds the account's name on its first line. A second line, `untold`,
+says the program signed the account out because its Network was off, and the
+Network was not told ("Networks that are off" below). A `logout` never writes
+that line: its answer's `network_told` is the only record. The mark is written
+as `kept.new`, synced and renamed, so a stop never leaves part of one.
 
 Signing in again to an account that has a folder joins the two, whatever
 state the account is in. The match is
@@ -618,6 +629,68 @@ Network is running: that sign-in could be the same account and join the
 history, and its account is not known until it completes. A caller cancels
 or finishes the sign-in and asks again. While a delete runs, `login.start` on
 that Network answers `login_running`.
+
+### Networks that are off
+
+Companion can turn a Network off. The accounts on it are signed out here and
+kept as history, and nothing connects to it until it is back on. Companion
+names the Networks that are off and writes nothing in the data folder. The
+program holds the list in memory, so Companion names them again at each start.
+
+`serve --off a,b` turns Networks off before any account folder opens.
+`networks.off` replaces the list while the program runs:
+
+    {"id": 7, "method": "networks.off", "params": {"networks": ["whatsapp"], "gen": 3}}
+
+- `networks` is the whole list. An empty list turns every Network back on. A
+  name this build does not carry is ignored.
+- `gen` orders the lists, since requests run side by side. It is a whole
+  number from 0. A list with a lower `gen` than the last one taken changes
+  nothing and still answers `{}`. `--off` counts as `gen` 0.
+- Without either one the answer is `bad_request`.
+
+The answer is `{}`, and it comes before the sign-outs end.
+
+What happens to an account on a Network that is off:
+
+- **At start.** Its bridge does not open and nothing connects, so the Network
+  is not told. The program marks the folder, removes the keys and opens the
+  history. When the mark cannot be written the keys stay, the account is still
+  listed as signed out, and the next start tries again.
+- **While the program runs.** The program asks the Network to end the
+  sign-in and waits at most 30 seconds. Then it signs the account out here
+  as `logout` does, whether or not the Network answered. An account whose
+  folder is still opening is signed out once it has opened.
+- **Signing in.** `login.start` answers `unknown_network`. A sign-in that is
+  waiting is cancelled, with a `login.step` of type `failed` and code
+  `unknown_network`. One that completes at that moment is settled first, with
+  its history joined, and then signed out.
+
+Each account signed out this way sends an `account.state` event with state
+`signed_out` and `history: true`. The event and the account's row in
+`accounts` also carry `untold: true` when the Network was not told, and leave
+it out otherwise. The Network may then still list this sign-in among its
+linked devices or sessions, and the person can end it there. The row keeps
+`untold` after a restart and after the Network is back on, until the account
+signs in again or its history is deleted.
+
+The connectors only log that a sign-out failed, so the program reads their
+logs for it. It says `untold` when it cannot tell: when the account was not
+signed in at that moment, or the connector logged any error during the call.
+Roam has no call that ends a sign-in, so its accounts are always `untold`.
+Slack is not asked to end a bot's token.
+
+Turning a Network back on signs nobody in. The accounts stay as history until
+the person signs in again.
+
+Earlier versions of Companion wrote `kept` themselves, with `peer: network not
+told` as the second line. The program settles such a mark at start:
+
+| the Network | `bridge.db` | what happens |
+|---|---|---|
+| off | there or gone | the account is signed out as above, and the mark becomes `untold` |
+| on | gone | a program had acted on the mark: the rest of the keys go, and the mark becomes `untold` |
+| on | there | no program acted on it: the mark is removed and the account connects. If it cannot be removed, the account connects all the same |
 
 ### Paging
 
@@ -1743,5 +1816,9 @@ keeps after a failed join `.aside-`, and a folder `history.delete` is removing
 - A folder with kept history opens in 3c93111 as signed out with its history,
   and in 1ea3add and 74985f1 as signed out. 44f9be3 refuses its layout 2
   `messages.db` and lists it as `folder_did_not_open`.
+- A `kept` file whose second line is `untold` reads as any other to a binary
+  that knows `kept`: the account stays signed out with its history, and no row
+  says `untold`. Those binaries know neither `--off`, which they refuse with
+  exit code 2, nor `networks.off`.
 
 `go.mod` pins the connector and mautrix-go to exact commits.

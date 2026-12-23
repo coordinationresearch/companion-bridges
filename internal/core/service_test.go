@@ -84,6 +84,10 @@ type fakeNet struct {
 	emojiErr error
 	// onEdit, when set, runs as the Network takes an edit, before it answers.
 	onEdit func()
+	// logoutErr is what every Logout answers, and logoutPanics makes one
+	// panic instead.
+	logoutErr    error
+	logoutPanics bool
 }
 
 func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4), targets: map[string]string{}} }
@@ -149,6 +153,12 @@ func (f *fakeNet) Open(ctx context.Context, dir string, st *store.Store, sink Si
 		sink.State(StateConnected, "")
 	}
 	return s, nil
+}
+
+// HoldsSignIn answers for the one file Open reads.
+func (f *fakeNet) HoldsSignIn(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "bridge.db"))
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 // OpenKept gives a folder with kept history the fake's Handle rule, and the
@@ -217,12 +227,16 @@ func (s *fakeSess) Logout(ctx context.Context) error {
 	s.net.mu.Lock()
 	gate, entered := s.net.logoutGate, s.net.logoutEntered
 	s.net.logoutGate = nil
+	err, panics := s.net.logoutErr, s.net.logoutPanics
 	s.net.mu.Unlock()
 	if gate != nil {
 		entered <- struct{}{}
 		<-gate
 	}
-	return nil
+	if panics {
+		panic("the sign-out died here")
+	}
+	return err
 }
 
 func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, error) {

@@ -11,12 +11,14 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -83,6 +85,18 @@ type Network struct {
 }
 
 func (n *Network) Name() string { return n.Adapter.Name() }
+
+// bridgeDB is the one file of an account folder a connector's sign-in is in.
+const bridgeDB = "bridge.db"
+
+// HoldsSignIn implements core.Network. Every Adapter answers alike: each
+// connector keeps its sign-in on bridgev2's login row or in tables of its
+// own, all in bridge.db, and the only other thing written in an account
+// folder besides the program's own store and marks is files/.
+func (n *Network) HoldsSignIn(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, bridgeDB))
+	return !errors.Is(err, fs.ErrNotExist)
+}
 
 // OpenKept implements core.Network. A folder with kept history has no
 // bridge.db, so no bridge runs: the Session reads Handles by the Adapter's
@@ -332,6 +346,9 @@ type Session struct {
 	// whole, and deliver holds it for reading, so no write reaches the
 	// Network after a leave it waited on (chatLock).
 	leaving sync.Map
+	// refused sees the connector log, on the login's own log, that the
+	// Network did not take a sign-out. Nil when it uses the call's.
+	refused *errorSeen
 	ad      Adapter
 	br      *bridgev2.Bridge
 	conn    bridgev2.NetworkConnector
@@ -427,7 +444,7 @@ func bridgeConfigFor(ad Adapter) *bridgeconfig.BridgeConfig {
 
 // Open starts the bridge in dir. It connects any account already signed in there.
 func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink core.Sink) (core.Session, error) {
-	raw, err := store.OpenDB(filepath.Join(dir, "bridge.db"))
+	raw, err := store.OpenDB(filepath.Join(dir, bridgeDB))
 	if err != nil {
 		return nil, err
 	}
@@ -448,7 +465,16 @@ func (n *Network) Open(ctx context.Context, dir string, st *store.Store, sink co
 			log = log.Level(ll.LogLevel())
 		}
 	}
-	s := &Session{ad: n.Adapter, conn: conn, st: st, dir: dir, watched: map[*bridgev2.UserLogin]bool{}}
+	var refused *errorSeen
+	if t, ok := n.Adapter.(signOutTeller); ok && t.SignOutFailed() != "" {
+		refused = &errorSeen{line: t.SignOutFailed()}
+		if n.DebugLog == nil {
+			// A logger that is off runs no hook.
+			log = zerolog.New(io.Discard).Level(zerolog.ErrorLevel)
+		}
+		log = log.Hook(refused)
+	}
+	s := &Session{refused: refused, ad: n.Adapter, conn: conn, st: st, dir: dir, watched: map[*bridgev2.UserLogin]bool{}}
 	s.mx = &matrix{st: st, sink: sink, dir: dir}
 	_, s.mx.channels = workspaceNetwork(n.Adapter)
 	s.mx.mentions = s.mx.channels
@@ -1136,6 +1162,54 @@ func (s *Session) Logout(ctx context.Context) error {
 	login.Logout(ctx)
 	s.forget(login)
 	return nil
+}
+
+// signOutTeller is an Adapter whose connector needs more than the log of a
+// sign-out's own call to say whether the Network was told. Slack and Roam
+// are the two.
+type signOutTeller interface {
+	// AsksSignOut reports whether the connector's sign-out asks the Network
+	// to end login's sign-in at all.
+	AsksSignOut(login *bridgev2.UserLogin) bool
+	// SignOutFailed is what the connector writes to the login's own log when
+	// the Network did not take the sign-out, or "" when it writes that to the
+	// call's log, as the others do.
+	SignOutFailed() string
+}
+
+// errorSeen is a log hook that remembers an error: any, or only the one that
+// says line.
+type errorSeen struct {
+	line string
+	seen atomic.Bool
+}
+
+func (e *errorSeen) Run(_ *zerolog.Event, level zerolog.Level, message string) {
+	if level >= zerolog.ErrorLevel && level < zerolog.NoLevel && (e.line == "" || e.line == message) {
+		e.seen.Store(true)
+	}
+}
+
+// SignOut implements core.SignOutTeller. bridgev2's Logout returns nothing,
+// and each connector only logs that the Network did not take it, so the
+// answer is read from what it logs. An account that was not connected as
+// signed in counts as one whose Network was not told.
+func (s *Session) SignOut(ctx context.Context) bool {
+	login := s.login()
+	if login == nil || login.Client == nil {
+		return false
+	}
+	told := login.Client.IsLoggedIn()
+	if t, ok := s.ad.(signOutTeller); ok && !t.AsksSignOut(login) {
+		told = false
+	}
+	if s.refused != nil {
+		s.refused.seen.Store(false)
+	}
+	failed := &errorSeen{}
+	login.Logout(zerolog.New(io.Discard).Level(zerolog.ErrorLevel).Hook(failed).WithContext(ctx))
+	s.forget(login)
+	return told && !failed.seen.Load() && (s.refused == nil || !s.refused.seen.Load())
 }
 
 // forgetter is an Adapter that keeps signed-in accounts across folders, as
