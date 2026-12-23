@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -36,7 +37,10 @@ import (
 var xAPI = "https://api.x.com"
 
 // xCall is one X Chat operation: its query ID and name, as X's own client
-// script gives them.
+// script gives them. They are compiled in, as the connector's own are for
+// every X Chat call (the first two are its constants), and not read from the
+// script as xQueries does: a new ID could want another request than the one
+// signed here. X answers an ID it dropped with 404, which makes nothing.
 type xCall struct{ id, name string }
 
 var (
@@ -113,6 +117,11 @@ func (X) MakeGroup(ctx context.Context, login *bridgev2.UserLogin, params *bridg
 	}
 
 	portalKey := twitter.MakePortalKeyForConversation(id, login.ID, login.Bridge.Config.SplitPortals)
+	// A refused create deletes the portal it made, so it never takes one that
+	// was here before it: that is another group, with its own keys.
+	if had, err := login.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil || had != nil {
+		return nil, core.NotSent(errors.New("X's new conversation ID may be a Chat already here"))
+	}
 	portal, err := login.Bridge.GetPortalByKey(ctx, portalKey)
 	if err != nil || portal == nil {
 		return nil, core.NotSent(errors.New("no portal for the new group"))
@@ -217,8 +226,9 @@ func xBeforeCreate(err error) error {
 }
 
 // call makes one X Chat call as twittermeow's makeAPIRequest does and gives
-// X's status and body. It never sends a call twice. Its errors name no URL,
-// since a query's holds people's IDs.
+// X's status and body, the body beside a refusal too, since X can end the
+// session on the answer that says it made the group. It never sends a call
+// twice. Its errors name no URL, since a query's holds people's IDs.
 func (s *xSession) call(ctx context.Context, method, target string, body []byte) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, xReadTimeout)
 	defer cancel()
@@ -237,10 +247,11 @@ func (s *xSession) call(ctx context.Context, method, target string, body []byte)
 	}
 	defer resp.Body.Close()
 	s.cookies.UpdateFromResponse(resp)
-	if code := xRefusal(resp, time.Now()); code != "" {
-		return resp.StatusCode, nil, xRefusedFor(code, resp.StatusCode)
-	}
 	out, err := io.ReadAll(io.LimitReader(resp.Body, core.MaxReadBody+1))
+	resp.Body = io.NopCloser(bytes.NewReader(out)) // xRefusal reads a 403's
+	if code := xRefusal(resp, time.Now()); code != "" {
+		return resp.StatusCode, out, xRefusedFor(code, resp.StatusCode)
+	}
 	if err != nil {
 		return resp.StatusCode, nil, err
 	}
@@ -429,7 +440,10 @@ func xCreateAnswer(id string, status int, body []byte, err error) error {
 		// X didn't take the request as one it knows.
 		return core.NotSentFor(fmt.Errorf("x: the create answered HTTP %d", status), core.Refusal{Reason: core.RefusalRefused, Status: status})
 	}
-	if err != nil {
+	// On a 200 the body says whether the group was made, even when X ended the
+	// session with it.
+	var refused *xRefused
+	if err != nil && (status != http.StatusOK || !errors.As(err, &refused)) {
 		return err
 	}
 	if status != http.StatusOK {

@@ -462,7 +462,8 @@ func TestXGroupCreateAnswers(t *testing.T) {
 		"another group's ID": {func(w http.ResponseWriter, _ *http.Request) {
 			xJSON(w, map[string]any{result: xMadeGroup("g5550000901")})
 		}, false, ""},
-		"a group with no ID yet": {func(w http.ResponseWriter, _ *http.Request) { xJSON(w, map[string]any{result: map[string]any{}}) }, false, ""},
+		"no group and a dead session": {xEndsSession(xError(result, "Fixture")), false, ""},
+		"a group with no ID yet":      {func(w http.ResponseWriter, _ *http.Request) { xJSON(w, map[string]any{result: map[string]any{}}) }, false, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, site := xGroupSignedIn(t)
@@ -481,6 +482,53 @@ func TestXGroupCreateAnswers(t *testing.T) {
 				t.Errorf("the retried key answered %v, X heard %v", again, site.calls())
 			}
 		})
+	}
+}
+
+// xEndsSession is an answer that also deletes the account's auth_token.
+func xEndsSession(answer http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "auth_token", Value: "", MaxAge: -1})
+		answer(w, r)
+	}
+}
+
+// X can make the group and end the session on one answer. The group is made.
+func TestXGroupCreateAsTheSessionEnds(t *testing.T) {
+	h, site := xGroupSignedIn(t)
+	site.answers[xCreateGroup.name] = xEndsSession(func(w http.ResponseWriter, _ *http.Request) {
+		xJSON(w, map[string]any{"xchat_create_group": xMadeGroup(xNewGroup)})
+	})
+	res := h.ok("chats.create", xCreateParams("ends", "Test Group", xOther, xNew))
+	if res["status"] != core.StatusDone || res["result"].(map[string]any)["chat"] != xNewGroupChat {
+		t.Fatalf("create: %v", res)
+	}
+}
+
+// An ID that names a Chat already here stops the create, and that Chat keeps
+// its keys: a refusal would have deleted them.
+func TestXGroupCreateLeavesAChatAlreadyHere(t *testing.T) {
+	h, site := xGroupSignedIn(t)
+	site.answers[xCreateGroup.name] = xStatus(400)
+	ctx, br := context.Background(), h.session().br
+	h.conn.mu.Lock()
+	key := twitter.MakePortalKeyForConversation(xNewGroup, h.conn.login.ID, br.Config.SplitPortals)
+	h.conn.mu.Unlock()
+	portal, err := br.GetPortalByKey(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal.Metadata.(*twitter.PortalMetadata).ConversationKeys = map[string]*twitter.ConversationKeyData{xOldKey: {KeyVersion: xOldKey, Key: []byte("fixture")}}
+	if err := portal.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	xWantRefusal(t, h.ok("chats.create", xCreateParams("here", "Test Group", xOther, xNew)), "")
+	if site.count(xCreateGroup.name) != 0 {
+		t.Errorf("X heard %v", site.calls())
+	}
+	kept := xGroupPortal(t, h)
+	if kept == nil || len(kept.Metadata.(*twitter.PortalMetadata).ConversationKeys) != 1 {
+		t.Fatalf("the Chat already here: %+v", kept)
 	}
 }
 
