@@ -62,6 +62,9 @@ type xConn struct {
 	// wrap, when set, gives a signed-in login a client of the test's own
 	// around the fake X one.
 	wrap func(*xClient) bridgev2.NetworkAPI
+	// metaTypes are the connector's own stored types, none unless a test
+	// sets them.
+	metaTypes database.MetaTypes
 }
 
 func newXConn() *xConn {
@@ -87,7 +90,7 @@ func (c *xConn) GetBridgeInfoVersion() (int, int) { return 1, 1 }
 func (c *xConn) GetName() bridgev2.BridgeName {
 	return bridgev2.BridgeName{DisplayName: "X", NetworkID: "twitter", BeeperBridgeType: "twitter"}
 }
-func (c *xConn) GetDBMetaTypes() database.MetaTypes { return database.MetaTypes{} }
+func (c *xConn) GetDBMetaTypes() database.MetaTypes { return c.metaTypes }
 func (c *xConn) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
 	return &bridgev2.NetworkGeneralCapabilities{}
 }

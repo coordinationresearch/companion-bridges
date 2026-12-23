@@ -19,7 +19,7 @@ account's folder as WhatsApp's are. Instagram has the own Chat it defines
 below. LinkedIn and X have none, and write in any Chat the Network has sent.
 They also start one-to-one Chats with `chats.create`. Slack writes in any
 Chat Slack has sent and starts no one-to-one Chat (see Slack below).
-`chats.create` makes groups on LinkedIn, Instagram and Slack too.
+`chats.create` makes groups on LinkedIn, Instagram, X and Slack too.
 
 Roam has no mautrix connector. The program carries its own,
 `internal/roam/connector`, a `bridgev2` connector on the client protocol
@@ -92,9 +92,8 @@ socket is `github.com/coder/websocket` (ISC, `LICENSE.txt` at its root).
   sends, reacts, sends files, marks read, and edits and deletes the
   account's own messages in a Chat it gave. This is the Owner's decision of
   2026-11-24.
-- On LinkedIn, Instagram and Slack, makes a group with `chats.create`. This
+- On LinkedIn, Instagram, X and Slack, makes a group with `chats.create`. This
   is the Owner's decision of 2026-12-17, which widened decisions 39 and 43.
-  On X it makes none yet.
 - On X, starts a one-to-one Chat by X user ID (`chats.create`), which sends
   nothing, and writes in a Chat it gave as LinkedIn does. This is the
   Owner's decision 43, as decision 39 was for LinkedIn.
@@ -290,7 +289,7 @@ It carries `custom_emoji` too: true when `react` takes a custom emoji's key
 there (`slack` and `roam`), false otherwise.
 
 Each Network in `hello` carries `groups` as well: what a new group needs
-there, or null when `chats.create` makes none (`x` and `roam`).
+there, or null when `chats.create` makes none (`roam`).
 
     "groups": {"name": "required", "least": 2, "most": 20}
 
@@ -302,6 +301,7 @@ name. `least` and `most` count the members besides the account.
 | `whatsapp`  | `required` | 1       | 20     |
 | `linkedin`  | `required` | 2       | 20     |
 | `instagram` | `optional` | 2       | 20     |
+| `x`         | `optional` | 2       | 20     |
 | `slack`     | `none`     | 2       | 8      |
 
 A caller that sees no `groups` asks for a group on WhatsApp alone.
@@ -1107,9 +1107,10 @@ followers you know this way (Companion's ADR 0713, OS-4).
 
 ### New Chats
 
-Only WhatsApp answers `contacts.check`, and only WhatsApp, LinkedIn and X
-answer `chats.create` (LinkedIn's is below, X's after this section's IDs).
-Instagram, Slack and Roam answer `unsupported`.
+Only WhatsApp answers `contacts.check`. WhatsApp, LinkedIn and X start
+one-to-one Chats with `chats.create` (LinkedIn's is below, X's after this
+section's IDs), and every Network but Roam makes groups with it. The rest
+answer `unsupported`.
 
 `contacts.check` asks WhatsApp which phone numbers have an account, through
 whatsmeow's `IsOnWhatsApp`. It opens no Chat, stores nothing in the account's
@@ -1169,10 +1170,10 @@ folder, and sends nothing anyone sees.
   connector moves to the hidden ID at start when it knows that ID, or on
   that Chat's next message, is a second Chat until then, by either input.
 - `result.chat` is the Chat ID every other method takes, so `send` can follow.
-- A group on LinkedIn, Instagram or Slack follows the `groups` rule `hello`
+- A group on LinkedIn, Instagram, X or Slack follows the `groups` rule `hello`
   gives for it. Its members are user IDs in the Network's own shape, never
   the account's own and never a number. Anything else answers `bad_request`
-  before anything goes out. The create sends one request and never sends it
+  before anything goes out. One request makes the group, and it is never sent
   again. The Network's own refusal answers `not_done` with `result.refusal`,
   as LinkedIn's below. Any other failure from the call on is `unsure`: the
   group may exist, so a caller doesn't try again under a new key.
@@ -1204,7 +1205,8 @@ The error codes are the constants in `internal/protocol/protocol.go`.
 
 `chats.create` on X starts the one-to-one Chat with one person, by their X
 user ID, through the connector's own start (`CreateChatWithGhost`), the
-Owner's decision 43.
+Owner's decision 43. With 2 to 20 user IDs, and a `name` or none, it makes a
+group, the Owner's decision of 2026-12-17.
 
     request   {"method": "chats.create", "params": {"account": "x:5550000001",
                "key": "k-4", "members": ["5550000004"]}}
@@ -1212,16 +1214,17 @@ Owner's decision 43.
                "result": {"chat": "x##5550000001##5550000001-5550000004"}}
 
 - The one member is an X user ID: 1 to 25 ASCII digits, and never the
-  account's own. A number in E.164, a `name`, two members or any other ID
-  answers `bad_request` before anything goes out. X checks no numbers, so
-  there is no `contacts.check` and no hourly count.
+  account's own. A group takes the same IDs. A number in E.164, a `name`
+  with one member or any other ID answers `bad_request` before anything goes
+  out. X checks no numbers, so there is no `contacts.check` and no hourly
+  count.
 - It finds the conversation the account already has with them, or names a
   new one. The connector asks X whether the account may message the person
   and names the conversation from the two user IDs. It sends nothing, so
   there is no `opening`, and the person sees nothing until a `send`. The
   Chat's details come from X as for any new Chat.
-- Since nothing was sent, every failure answers `not_done`. When X says the
-  account can't message the person, `result.refusal.reason` is `refused`,
+- Since nothing was sent, every one-to-one failure answers `not_done`. When
+  X says the account can't message the person, `result.refusal.reason` is `refused`,
   and when X rate limits the call, `rate_limited`; neither carries a
   `status`, since the connector's is its own and not X's. The same key asked
   again gives the same answer and doesn't reach X.
@@ -1229,6 +1232,22 @@ Owner's decision 43.
   LinkedIn, and `send`, `react`, `unreact`, `edit`, `delete` and `markRead`
   reach it after that, unless it is a message request: then only `markRead`
   and a text `send`, which accepts it, as for any X request.
+- X's connector makes no group, so the program does (`MakeGroup` in
+  `internal/bridge/x_group.go`), with the requests X's web client makes. It
+  reads each member's X Chat public key, asks X for a conversation ID, which
+  makes nothing anyone sees, and then sends one create. That holds the
+  group's new key wrapped for each member, the name encrypted under it, and
+  two events signed with the account's key.
+- A group fails with `not_done` before its create: a member with no X Chat
+  key, one X says the account may not add (`refused` for both), or X's own
+  refusal. After it, a 400, 401, 403, 404, 422 or 429, or an error code of
+  X's that says it refused the request, is `not_done` too. Anything else is
+  `unsure`.
+- The group's key is kept in the account's folder before the create goes
+  out, so the group reads when X sends it, even after an `unsure`. A refused
+  create leaves that key stored, and no Chat shows. X's own
+  client opens the group that exists when an unnamed one has the same people;
+  the program makes a new one.
 
 ### Leaving a Chat
 

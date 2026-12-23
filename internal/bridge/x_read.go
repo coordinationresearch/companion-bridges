@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -171,11 +172,14 @@ func (s *xSession) base() http.Header {
 // apiHeaders are an API call's, as twittermeow's makeAPIRequest sends them:
 // the bearer, the CSRF token from ct0, X's own headers and a client
 // transaction ID signed with the session's tokens.
-func (s *xSession) apiHeaders(target, bearer, referer string) http.Header {
+func (s *xSession) apiHeaders(method, target, bearer, referer string) http.Header {
 	h := s.base()
-	h.Set("Cookie", s.cookies.String())
+	// One copy gives both headers, since another answer can rotate ct0
+	// between two reads of the live cookies.
+	sent := xcookies.NewCookies(s.cookies.Map())
+	h.Set("Cookie", sent.String())
 	h.Set("Authorization", bearer)
-	h.Set("X-Csrf-Token", s.cookies.Get(xcookies.XCt0))
+	h.Set("X-Csrf-Token", sent.Get(xcookies.XCt0))
 	h.Set("X-Twitter-Auth-Type", "OAuth2Session")
 	h.Set("X-Twitter-Active-User", "yes")
 	h.Set("X-Twitter-Client-Language", "en")
@@ -189,7 +193,7 @@ func (s *xSession) apiHeaders(target, bearer, referer string) http.Header {
 		if s.session.ClientUUID != "" {
 			h.Set("X-Client-Uuid", s.session.ClientUUID)
 		}
-		if signed, err := crypto.SignTransaction(s.session.AnimationToken, s.session.VerificationToken, target, http.MethodGet); err == nil {
+		if signed, err := crypto.SignTransaction(s.session.AnimationToken, s.session.VerificationToken, target, method); err == nil {
 			id = signed
 		}
 	}
@@ -224,10 +228,21 @@ func (s *xSession) scriptHeaders() http.Header {
 
 // xGet makes one GET and never follows a redirect.
 func xGet(ctx context.Context, target string, h http.Header) (*http.Response, error) {
-	r, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	return xSend(ctx, http.MethodGet, target, nil, h)
+}
+
+// xSend makes one request, never follows a redirect, and gives the
+// transport no way to replay a body it has read.
+func xSend(ctx context.Context, method, target string, body []byte, h http.Header) (*http.Response, error) {
+	var content io.Reader
+	if body != nil {
+		content = bytes.NewReader(body)
+	}
+	r, err := http.NewRequestWithContext(ctx, method, target, content)
 	if err != nil {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
+	r.GetBody = nil
 	r.Header = h
 	client := &http.Client{Transport: xTransport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return client.Do(r)
@@ -261,7 +276,7 @@ func (X) ReadPage(ctx context.Context, login *bridgev2.UserLogin, path string) (
 	}
 	ctx, cancel := context.WithTimeout(ctx, xReadTimeout)
 	defer cancel()
-	resp, err := xGet(ctx, target, s.apiHeaders(target, bearer, referer))
+	resp, err := xGet(ctx, target, s.apiHeaders(http.MethodGet, target, bearer, referer))
 	if err != nil {
 		return nil, err
 	}

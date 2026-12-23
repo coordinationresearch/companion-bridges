@@ -212,8 +212,9 @@ func writesCreatedChats(ad Adapter) (CreatedChatWriter, bool) {
 
 // GroupMaker is an Adapter, other than an AnyChatWriter, whose program makes
 // groups (the Owner's decision of 2026-12-17, which widened decisions 39 and
-// 43). Its create sends one request, and an error its CreateRefused doesn't
-// read as the Network's refusal leaves the group unsure: it may exist.
+// 43). One request of its create makes the group, and an error its
+// CreateRefused doesn't read as the Network's refusal leaves the group
+// unsure: it may exist.
 type GroupMaker interface {
 	GroupRule() core.GroupRule
 	CreateRefuser
@@ -227,6 +228,13 @@ type GroupMaker interface {
 func groupMaker(ad Adapter) (GroupMaker, bool) {
 	g, ok := ad.(GroupMaker)
 	return g, ok && !writesAnyChat(ad)
+}
+
+// GroupCreator is a GroupMaker whose connector makes no group, so the
+// Adapter makes it. X is the one. MakeGroup marks each failure it knows made
+// no group as a NotSentError, and any other leaves the group unsure.
+type GroupCreator interface {
+	MakeGroup(ctx context.Context, login *bridgev2.UserLogin, params *bridgev2.GroupCreateParams) (*bridgev2.CreateChatResponse, error)
 }
 
 // LateGroupNamer is a GroupMaker whose connector drops the name a create
@@ -2442,10 +2450,12 @@ func (s *Session) CreatesChats() bool {
 // CreateChat implements core.ChatCreator through the connector's own calls
 // for a new Chat, as bridgev2's provisioning makes one: CreateChatWithGhost
 // for the one-to-one Chat, which sends nothing anyone sees, and CreateGroup
-// for a group. The portal gets its room, which puts the Chat in the store.
+// for a group, or the Adapter's own GroupCreator where the connector makes
+// none. The portal gets its room, which puts the Chat in the store.
 //
 // A group's failure from the call on is unsure on every Network, since the
-// group may exist, but a refusal the Adapter's CreateRefuser reads.
+// group may exist, but a refusal the Adapter's CreateRefuser reads and a
+// failure its GroupCreator marks sure.
 //
 // On a Network whose writes reach the Chats chats.create gave (LinkedIn, X)
 // LinkedIn's connector may send a message
@@ -2498,7 +2508,7 @@ func (s *Session) CreateChat(ctx context.Context, members []string, name string)
 			return core.Created{}, core.NotSent(err)
 		}
 	} else {
-		api, ok := login.Client.(bridgev2.GroupCreatingNetworkAPI)
+		create, ok := s.groupCreate(login)
 		if !ok {
 			return core.Created{}, core.NotSent(errors.New("the connector makes no group"))
 		}
@@ -2510,8 +2520,11 @@ func (s *Session) CreateChat(ctx context.Context, members []string, name string)
 		if makes {
 			params.Type = maker.GroupType()
 		}
-		resp, err = api.CreateGroup(ctx, params)
+		resp, err = create(ctx, params)
 		if err != nil {
+			if core.IsNotSent(err) {
+				return core.Created{}, err
+			}
 			if makes {
 				if refusal, sure := maker.CreateRefused(err); sure {
 					return core.Created{}, core.NotSentFor(err, refusal)
@@ -2562,6 +2575,21 @@ func (s *Session) CreateChat(ctx context.Context, members []string, name string)
 		out.Unnamed = s.nameGroup(ctx, login, portal, name) != nil
 	}
 	return out, nil
+}
+
+// groupCreate is the call that makes a group: the Adapter's own, else the
+// connector's.
+func (s *Session) groupCreate(login *bridgev2.UserLogin) (func(context.Context, *bridgev2.GroupCreateParams) (*bridgev2.CreateChatResponse, error), bool) {
+	if gc, ok := s.ad.(GroupCreator); ok {
+		return func(ctx context.Context, params *bridgev2.GroupCreateParams) (*bridgev2.CreateChatResponse, error) {
+			return gc.MakeGroup(ctx, login, params)
+		}, true
+	}
+	api, ok := login.Client.(bridgev2.GroupCreatingNetworkAPI)
+	if !ok {
+		return nil, false
+	}
+	return api.CreateGroup, true
 }
 
 // addSelf puts the account in a new group's member list when the connector
