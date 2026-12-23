@@ -68,9 +68,11 @@ func newXGroupSite(t *testing.T) *xGroupSite {
 	}
 	srv := httptest.NewServer(s)
 	t.Cleanup(srv.Close)
-	api, transport := xAPI, xTransport
-	xAPI, xTransport = srv.URL, func() http.RoundTripper { return http.DefaultTransport }
-	t.Cleanup(func() { xAPI, xTransport = api, transport })
+	api, transport, live := xAPI, xTransport, xLive
+	// Each site starts with no cookies kept, so a session one test ends stays
+	// ended for that test alone.
+	xAPI, xTransport, xLive = srv.URL, func() http.RoundTripper { return http.DefaultTransport }, &sync.Map{}
+	t.Cleanup(func() { xAPI, xTransport, xLive = api, transport, live })
 	return s
 }
 
