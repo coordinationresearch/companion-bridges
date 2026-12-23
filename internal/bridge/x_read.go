@@ -306,8 +306,8 @@ func (X) ReadPage(ctx context.Context, login *bridgev2.UserLogin, path string) (
 	}
 	defer resp.Body.Close()
 	s.cookies.UpdateFromResponse(resp)
-	if code, why := xRefusal(resp, time.Now()); code != "" {
-		return nil, xFailed(step, why, protocol.Err(code))
+	if why, err := xRefusal(ctx, resp, time.Now()); err != nil {
+		return nil, xFailed(step, why, err)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, core.MaxReadBody+1))
 	if err != nil {
@@ -355,53 +355,59 @@ type xErrorCodes struct {
 	} `json:"errors"`
 }
 
-// xRefusal is the refusal code for an answer that is no page: a deleted
-// auth_token, a session X no longer takes, a locked or suspended account, a
-// redirect to a sign-in or security page, or a rate limit. "" for a page
-// Companion reads. why is what a failed step's word ends with (xFailed).
-func xRefusal(resp *http.Response, now time.Time) (code, why string) {
+// xRefusal is the refusal, as its protocol error, for an answer that is no
+// page: a deleted auth_token, a session X no longer takes, a locked or
+// suspended account, a redirect to a sign-in or security page, or a rate
+// limit. nil for a page Companion reads. A stop while a 403's body is read is
+// the cancellation instead. why is what a failed step's word ends with
+// (xFailed).
+func xRefusal(ctx context.Context, resp *http.Response, now time.Time) (why string, err error) {
 	for _, c := range resp.Cookies() {
 		if c.Name == string(xcookies.XAuthToken) && cookieDeleted(c, now) {
-			return protocol.CodeCookiesRejected, "token_deleted"
+			return "token_deleted", protocol.Err(protocol.CodeCookiesRejected)
 		}
 	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
-		return protocol.CodeCookiesRejected, xHTTP(resp.StatusCode)
+		return xHTTP(resp.StatusCode), protocol.Err(protocol.CodeCookiesRejected)
 	case http.StatusForbidden:
-		return xForbidden(resp), xHTTP(resp.StatusCode)
+		return xHTTP(resp.StatusCode), xForbidden(ctx, resp)
 	case http.StatusTooManyRequests:
-		return protocol.CodeRateLimited, "rate_limited"
+		return "rate_limited", protocol.Err(protocol.CodeRateLimited)
 	}
 	if resp.StatusCode/100 == 3 {
 		if to, err := resp.Location(); err == nil {
 			switch code := xRedirect(to); code {
 			case protocol.CodeCheckpoint:
-				return code, "to_checkpoint"
+				return "to_checkpoint", protocol.Err(code)
 			case protocol.CodeNotSignedIn:
-				return code, "to_sign_in"
+				return "to_sign_in", protocol.Err(code)
 			}
 		}
 	}
-	return "", ""
+	return "", nil
 }
 
 // xForbidden reads a 403 by X's own code, as twittermeow's errors do: 32
 // and 89 are a session X no longer takes, 353 a CSRF token that doesn't match
 // the cookie's; anything else, 326's locked account included, is a check
-// only a person clears.
-func xForbidden(resp *http.Response) string {
+// only a person clears, a body X broke off included. A body the program's own
+// stop cut off says nothing about the account, so that is the cancellation.
+func xForbidden(ctx context.Context, resp *http.Response) error {
 	var codes xErrorCodes
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
 	if json.Unmarshal(body, &codes) == nil {
 		for _, e := range codes.Errors {
 			switch e.Code {
 			case 32, 89, 353:
-				return protocol.CodeCookiesRejected
+				return protocol.Err(protocol.CodeCookiesRejected)
 			}
 		}
 	}
-	return protocol.CodeCheckpoint
+	return protocol.Err(protocol.CodeCheckpoint)
 }
 
 var xSignIn = regexp.MustCompile(`^/(?:i/flow/(?:login|signup)|login|logout|signup)(?:/|$)`)
@@ -510,7 +516,7 @@ const xScriptMost = 16 << 20
 // each operation's query ID and features. The page's own feature values
 // give each feature its value, false when the page names none. missed is the
 // first chunk that didn't load, which fails only a read of an operation
-// found nowhere else.
+// found nowhere else. A stop is err, whatever an earlier chunk missed.
 func readXQueries(ctx context.Context, s *xSession) (ops map[string]xQuery, missed, err error) {
 	page, err := xFetch(ctx, xStepHome, xSite+"/home", s.pageHeaders(), s.cookies)
 	if err != nil {
@@ -542,6 +548,9 @@ func readXQueries(ctx context.Context, s *xSession) (ops map[string]xQuery, miss
 			break
 		}
 		script, err := xFetch(ctx, xStepChunk, xScriptSite+chunk, s.scriptHeaders(), nil)
+		if ctx.Err() != nil {
+			return nil, nil, xFailed(xStepChunk, xCut(ctx.Err(), "no_answer"), ctx.Err())
+		}
 		if err == nil {
 			find(script)
 		} else if missed == nil {
@@ -563,8 +572,8 @@ func xFetch(ctx context.Context, step, target string, h http.Header, keep *xcook
 	defer resp.Body.Close()
 	if keep != nil {
 		keep.UpdateFromResponse(resp)
-		if code, why := xRefusal(resp, time.Now()); code != "" {
-			return "", xFailed(step, why, protocol.Err(code))
+		if why, err := xRefusal(ctx, resp, time.Now()); err != nil {
+			return "", xFailed(step, why, err)
 		}
 	}
 	if resp.StatusCode != http.StatusOK {

@@ -85,8 +85,12 @@ func TestXListsOnlyCompanionsReads(t *testing.T) {
 	}
 }
 
+// xReadSite is X's site for a test. Its handler runs on the server's own
+// goroutines, so it adds to seen under mu: a request it drops with no answer
+// orders nothing between them and the test.
 type xReadSite struct {
 	srv  *httptest.Server
+	mu   sync.Mutex
 	seen []*http.Request
 }
 
@@ -94,9 +98,22 @@ type xReadSite struct {
 // every API read, at xSite and xScriptSite for the test.
 func xRead(t *testing.T, answer http.HandlerFunc) *xReadSite {
 	t.Helper()
+	return xReadWith(t, answer, nil)
+}
+
+// xReadWith is xRead with the answers in at put over the fixtures', by path.
+// The server starts with them: its handler is never replaced while it serves.
+func xReadWith(t *testing.T, answer http.HandlerFunc, at map[string]http.HandlerFunc) *xReadSite {
+	t.Helper()
 	s := &xReadSite{}
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
 		s.seen = append(s.seen, r)
+		s.mu.Unlock()
+		if h, ok := at[r.URL.Path]; ok {
+			h(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/home":
 			_, _ = w.Write([]byte(xHomePage))
@@ -127,6 +144,8 @@ func xReadLoginAs(id networkid.UserLoginID, cookies string, browser *twittermeow
 
 // apiSeen is the requests that reached X's API, past the page and scripts.
 func (s *xReadSite) apiSeen() []*http.Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var api []*http.Request
 	for _, r := range s.seen {
 		if strings.HasPrefix(r.URL.Path, "/i/api/") {
@@ -226,16 +245,13 @@ func TestXReadKeepsTheCookiesXSets(t *testing.T) {
 // Each account sends the feature values its own page gives, never another
 // account's kept from an earlier read.
 func TestXReadKeepsFeaturesPerAccount(t *testing.T) {
-	site := xRead(t, answerStatus(http.StatusOK))
-	inner := site.srv.Config.Handler
-	site.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if c, err := r.Cookie("auth_token"); r.URL.Path == "/home" && err == nil && c.Value == "fixture-auth-b" {
-			site.seen = append(site.seen, r)
-			_, _ = w.Write([]byte(strings.Replace(xHomePage, `"user":{"config":{"fixture_on":{"value":true}}}`, `"user":{"config":{"fixture_on":{"value":false}}}`, 1)))
-			return
+	site := xReadWith(t, answerStatus(http.StatusOK), map[string]http.HandlerFunc{"/home": func(w http.ResponseWriter, r *http.Request) {
+		page := xHomePage
+		if c, err := r.Cookie("auth_token"); err == nil && c.Value == "fixture-auth-b" {
+			page = strings.Replace(xHomePage, `"user":{"config":{"fixture_on":{"value":true}}}`, `"user":{"config":{"fixture_on":{"value":false}}}`, 1)
 		}
-		inner.ServeHTTP(w, r)
-	})
+		_, _ = w.Write([]byte(page))
+	}})
 	a := xReadLoginAs("5550000001", xReadCookies, nil, nil)
 	b := xReadLoginAs("5550000002", "auth_token=fixture-auth-b; ct0=fixture-csrf-b", nil, nil)
 	for _, login := range []*bridgev2.UserLogin{a, b} {
@@ -325,19 +341,8 @@ func TestXReadFindsQueryIDsInXsClientScript(t *testing.T) {
 // A script that names no query for the operation fails the read; X's API
 // hears nothing.
 func TestXReadFailsWithNoQueryID(t *testing.T) {
-	site := xRead(t, answerStatus(http.StatusOK))
 	xMainOnly := xMainJS[:strings.Index(xMainJS, ";{51:")]
-	site.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		site.seen = append(site.seen, r)
-		switch r.URL.Path {
-		case "/home":
-			_, _ = w.Write([]byte(xHomePage))
-		case "/responsive-web/client-web/main.fixture1.js":
-			_, _ = w.Write([]byte(xMainOnly))
-		default:
-			w.WriteHeader(http.StatusOK)
-		}
-	})
+	site := xReadWith(t, answerStatus(http.StatusOK), map[string]http.HandlerFunc{xMainPath: answerBody(xMainOnly)})
 	_, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), xYouKnow)
 	var pe *protocol.Error
 	if err == nil || errors.As(err, &pe) {
@@ -395,8 +400,7 @@ func TestXReadRefusals(t *testing.T) {
 		})
 	}
 	// The signed-in page the query IDs come from refuses the same way.
-	site := xRead(t, answerStatus(http.StatusOK))
-	site.srv.Config.Handler = redirectTo("/i/flow/login")
+	xReadWith(t, answerStatus(http.StatusOK), map[string]http.HandlerFunc{"/home": redirectTo("/i/flow/login")})
 	_, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), xByName)
 	var pe *protocol.Error
 	if !errors.As(err, &pe) || pe.Code != protocol.CodeNotSignedIn {

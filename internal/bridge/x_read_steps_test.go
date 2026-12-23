@@ -20,22 +20,6 @@ const (
 	xFollowingJS = `;e.exports={queryId:"FollowId0001",operationName:"Following",operationType:"query",metadata:{featureSwitches:[]}}`
 )
 
-// xReadWith is xRead with the answers in at put over the fixtures', by path.
-func xReadWith(t *testing.T, answer http.HandlerFunc, at map[string]http.HandlerFunc) *xReadSite {
-	t.Helper()
-	site := xRead(t, answer)
-	inner := site.srv.Config.Handler
-	site.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h, ok := at[r.URL.Path]; ok {
-			site.seen = append(site.seen, r)
-			h(w, r)
-			return
-		}
-		inner.ServeHTTP(w, r)
-	})
-	return site
-}
-
 func answerBody(body string) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }
 }
@@ -216,6 +200,79 @@ func TestXReadNamesARequestThatNeverAnswered(t *testing.T) {
 	if _, err := (X{}).ReadPage(ctx, xReadLogin(xReadCookies, nil, nil), xFollowing); !errors.Is(err, context.Canceled) {
 		t.Fatalf("failed as %v, want a cancelled read", err)
 	}
+}
+
+// A stop during a later chunk reads as cancelled, whatever an earlier chunk
+// answered: the 404 is no reason for a read the program itself cut off.
+func TestXReadStoppedAfterAFailedChunk(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	site := xReadWith(t, answerStatus(http.StatusOK), map[string]http.HandlerFunc{
+		xMainPath:  answerBody(strings.Replace(xMainJS, `52:"bundle.Home"`, `52:"bundle.UserLists"`, 1)),
+		xChunkPath: answerStatus(http.StatusNotFound),
+		"/responsive-web/client-web/bundle.UserLists.def456a.js": func(_ http.ResponseWriter, r *http.Request) {
+			cancel()
+			<-r.Context().Done()
+		},
+	})
+	_, err := (X{}).ReadPage(ctx, xReadLogin(xReadCookies, nil, nil), xFollowing)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("failed as %v, want a cancelled read", err)
+	}
+	if n := len(site.seen); n != 4 {
+		t.Errorf("%d requests, want the page, the script and both chunks", n)
+	}
+}
+
+// A stop between a 403's headers and its body reads as cancelled, and not as
+// the check a 403 with no code of X's means.
+func TestXReadStoppedInsideA403(t *testing.T) {
+	headersOnly := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	}
+	for _, c := range []struct{ name, path string }{
+		{"the read", xTypeahead},
+		{"the signed-in page", xFollowing},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			xReadWith(t, headersOnly, map[string]http.HandlerFunc{"/home": headersOnly})
+			// The stop comes once the 403 is in hand, before its body is read.
+			refused := false
+			xTransport = func() http.RoundTripper {
+				return roundTrip(func(r *http.Request) (*http.Response, error) {
+					resp, err := http.DefaultTransport.RoundTrip(r)
+					if err == nil && resp.StatusCode == http.StatusForbidden {
+						refused = true
+						cancel()
+					}
+					return resp, err
+				})
+			}
+			_, err := (X{}).ReadPage(ctx, xReadLogin(xReadCookies, nil, nil), c.path)
+			if !refused {
+				t.Fatal("no 403 came back")
+			}
+			var pe *protocol.Error
+			if !errors.Is(err, context.Canceled) || errors.As(err, &pe) {
+				t.Fatalf("failed as %v, want a cancelled read", err)
+			}
+		})
+	}
+}
+
+// A 403 whose body X itself broke off is still a refusal.
+func TestXReadKeepsA403ThatBrokeOff(t *testing.T) {
+	xRead(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("fixture"))
+	})
+	_, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), xTypeahead)
+	wantStep(t, err, "x_search_http_403", protocol.CodeCheckpoint)
 }
 
 // A login without its cookies fails before any request.
