@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
@@ -219,7 +220,10 @@ func TestXReadStoppedAfterAFailedChunk(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("failed as %v, want a cancelled read", err)
 	}
-	if n := len(site.seen); n != 4 {
+	site.mu.Lock()
+	n := len(site.seen)
+	site.mu.Unlock()
+	if n != 4 {
 		t.Errorf("%d requests, want the page, the script and both chunks", n)
 	}
 }
@@ -284,5 +288,24 @@ func TestXReadNamesMissingCookies(t *testing.T) {
 	}
 	if len(site.seen) != 0 {
 		t.Fatalf("%d requests", len(site.seen))
+	}
+}
+
+// A 403 whose body stalls until the read's deadline is a timeout, and not the
+// check a 403 with no code of X's means: resting the network for a security
+// check X never asked for would be wrong.
+func TestXReadTimedOutInsideA403(t *testing.T) {
+	headersOnly := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	}
+	xReadWith(t, headersOnly, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := (X{}).ReadPage(ctx, xReadLogin(xReadCookies, nil, nil), xTypeahead)
+	var pe *protocol.Error
+	if !errors.As(err, &pe) || pe.Code == protocol.CodeCheckpoint {
+		t.Fatalf("failed as %v, want a timeout and not a checkpoint", err)
 	}
 }

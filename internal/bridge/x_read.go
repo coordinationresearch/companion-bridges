@@ -75,10 +75,10 @@ func xCut(err error, other string) string {
 	var dns *net.DNSError
 	var late net.Error
 	switch {
-	case errors.As(err, &dns):
-		return "dns"
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &late) && late.Timeout():
 		return "timeout"
+	case errors.As(err, &dns):
+		return "dns"
 	}
 	return other
 }
@@ -371,7 +371,7 @@ func xRefusal(ctx context.Context, resp *http.Response, now time.Time) (why stri
 	case http.StatusUnauthorized:
 		return xHTTP(resp.StatusCode), protocol.Err(protocol.CodeCookiesRejected)
 	case http.StatusForbidden:
-		return xHTTP(resp.StatusCode), xForbidden(ctx, resp)
+		return xForbidden(ctx, resp)
 	case http.StatusTooManyRequests:
 		return "rate_limited", protocol.Err(protocol.CodeRateLimited)
 	}
@@ -392,22 +392,27 @@ func xRefusal(ctx context.Context, resp *http.Response, now time.Time) (why stri
 // and 89 are a session X no longer takes, 353 a CSRF token that doesn't match
 // the cookie's; anything else, 326's locked account included, is a check
 // only a person clears, a body X broke off included. A body the program's own
-// stop cut off says nothing about the account, so that is the cancellation.
-func xForbidden(ctx context.Context, resp *http.Response) error {
+// stop cut off says nothing about the account, so that is the cancellation,
+// and a body the request's deadline cut off is a timeout, not a check. why is
+// what a failed step's word ends with (xFailed).
+func xForbidden(ctx context.Context, resp *http.Response) (why string, err error) {
 	var codes xErrorCodes
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
-		return ctx.Err()
+		return xHTTP(resp.StatusCode), ctx.Err()
+	}
+	if err != nil && xCut(err, "") == "timeout" {
+		return "timeout", protocol.Err(protocol.CodeNetworkError)
 	}
 	if json.Unmarshal(body, &codes) == nil {
 		for _, e := range codes.Errors {
 			switch e.Code {
 			case 32, 89, 353:
-				return protocol.Err(protocol.CodeCookiesRejected)
+				return xHTTP(resp.StatusCode), protocol.Err(protocol.CodeCookiesRejected)
 			}
 		}
 	}
-	return protocol.Err(protocol.CodeCheckpoint)
+	return xHTTP(resp.StatusCode), protocol.Err(protocol.CodeCheckpoint)
 }
 
 var xSignIn = regexp.MustCompile(`^/(?:i/flow/(?:login|signup)|login|logout|signup)(?:/|$)`)
