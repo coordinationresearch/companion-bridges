@@ -223,6 +223,9 @@ process.
 
 stderr carries a few fixed lines and never a name, number, message text or ID.
 A panic the program stops prints one line with its type, not its value or stack.
+A `network.read` that fails at a step with a name prints `code=<word>` and
+nothing else on the line, where the word matches `[a-z][a-z0-9_]{0,39}`. X's
+reads have such words ("Reading X's site").
 
 A panic on a goroutine that a library started cannot be stopped, and Go prints
 its value and stack, which can hold IDs. So once `serve` or `pair` holds the
@@ -1104,6 +1107,36 @@ followers you know this way (Companion's ADR 0713, OS-4).
   answers `rate_limited`. Any other answer comes back as itself.
 - A body past 4 MiB answers `too_large`. Each request gives up after 30
   seconds.
+- A read that fails prints one line to stderr, `code=<step>_<why>`, such as
+  `code=x_following_page_http_403`. The answer's own `code` stays as above.
+  A read the program's own stop cut off prints nothing.
+
+  | Step | What failed |
+  | --- | --- |
+  | `x_session` | the account's kept cookies (`no_cookies` only) |
+  | `x_home_page` | the signed-in page `/home` |
+  | `x_main_script` | the client's main script |
+  | `x_chunk` | a user-page chunk, when no script that loaded names the operation |
+  | `x_search` | the people typeahead |
+  | `x_user` | `UserByScreenName` |
+  | `x_mutuals_page` | `FollowersYouKnow` |
+  | `x_following_page` | `Following` |
+
+  | Why | When |
+  | --- | --- |
+  | `dns`, `timeout`, `no_answer` | the name didn't resolve, 30 seconds passed, or the request failed another way |
+  | `body_cut`, `too_large` | the body broke off, or is past its limit |
+  | `http_<status>` | any other status than the step takes, a 401 and a 403 included |
+  | `rate_limited` | a 429 from the site (a script's 429 is `http_429`) |
+  | `token_deleted` | the answer deletes `auth_token` |
+  | `to_sign_in`, `to_checkpoint` | a redirect that answers `not_signed_in` or `checkpoint` |
+  | `no_script` | `/home` names no main script |
+  | `no_query_id` | the scripts loaded and none names the operation |
+  | `not_json`, `graphql_errors` | a 2xx whose body is no JSON, or holds GraphQL errors and no data |
+
+  An `http_<status>`, `not_json` or `graphql_errors` from X's API that isn't
+  a refusal above still comes back as a page, `ok` true, since Companion
+  reads it for itself.
 
 ### New Chats
 

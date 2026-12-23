@@ -1,0 +1,311 @@
+package bridge
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
+)
+
+const (
+	xMainPath  = "/responsive-web/client-web/main.fixture1.js"
+	xChunkPath = "/responsive-web/client-web/bundle.UserFollowers.abc123a.js"
+	// A chunk that names Following, which xChunkJS lacks.
+	xFollowingJS = `;e.exports={queryId:"FollowId0001",operationName:"Following",operationType:"query",metadata:{featureSwitches:[]}}`
+)
+
+func answerBody(body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }
+}
+
+// cutBody promises more than it sends, so the read of the body fails.
+func cutBody(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Length", "100")
+	_, _ = w.Write([]byte("fixture"))
+}
+
+// dropped closes the connection with no answer.
+func dropped(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }
+
+func deletedToken(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Add("Set-Cookie", "auth_token=; Max-Age=0; Path=/")
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+var stepWord = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
+
+// wantStep checks that a read failed at step, and as code: "" is a failure
+// with no code of its own, which the service answers network_error.
+func wantStep(t *testing.T, err error, step, code string) {
+	t.Helper()
+	var se *core.StepError
+	if !errors.As(err, &se) || se.Step != step {
+		t.Fatalf("failed as %v, want the step %s", err, step)
+	}
+	if !stepWord.MatchString(se.Step) {
+		t.Errorf("%q is no word the program prints", se.Step)
+	}
+	var pe *protocol.Error
+	got := ""
+	if errors.As(err, &pe) {
+		got = pe.Code
+	}
+	if got != code {
+		t.Errorf("%s answers %q, want %q", step, got, code)
+	}
+}
+
+// Each way the request for a page of a list, a user or the search fails has
+// its own word, and answers what it did without one.
+func TestXReadNamesTheFailedRequest(t *testing.T) {
+	names := map[string]http.HandlerFunc{xChunkPath: answerBody(xChunkJS + xFollowingJS)}
+	for path, step := range map[string]string{xFollowing: "x_following_page", xYouKnow: "x_mutuals_page", xByName: "x_user", xTypeahead: "x_search"} {
+		for _, c := range []struct {
+			why    string
+			answer http.HandlerFunc
+			code   string
+		}{
+			{"http_401", answerStatus(http.StatusUnauthorized), protocol.CodeCookiesRejected},
+			{"http_403", answerStatus(http.StatusForbidden), protocol.CodeCheckpoint},
+			{"rate_limited", answerStatus(http.StatusTooManyRequests), protocol.CodeRateLimited},
+			{"token_deleted", deletedToken, protocol.CodeCookiesRejected},
+			{"to_sign_in", redirectTo("/i/flow/login"), protocol.CodeNotSignedIn},
+			{"to_checkpoint", redirectTo("/account/access"), protocol.CodeCheckpoint},
+			{"too_large", answerBody(strings.Repeat("a", core.MaxReadBody+1)), protocol.CodeTooLarge},
+			{"body_cut", cutBody, ""},
+			{"no_answer", dropped, ""},
+		} {
+			t.Run(step+"_"+c.why, func(t *testing.T) {
+				xReadWith(t, c.answer, names)
+				_, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), path)
+				wantStep(t, err, step+"_"+c.why, c.code)
+			})
+		}
+	}
+}
+
+// A page Companion is handed but can't use names its step too, and one it
+// can use names none.
+func TestXReadNamesAPageCompanionCantUse(t *testing.T) {
+	names := map[string]http.HandlerFunc{xChunkPath: answerBody(xChunkJS + xFollowingJS)}
+	for _, c := range []struct {
+		name, path string
+		answer     http.HandlerFunc
+		step       string
+	}{
+		{"old query ID", xFollowing, answerStatus(http.StatusNotFound), "x_following_page_http_404"},
+		{"features refused", xYouKnow, answerStatus(http.StatusBadRequest), "x_mutuals_page_http_400"},
+		{"X is down", xByName, answerStatus(http.StatusServiceUnavailable), "x_user_http_503"},
+		{"another redirect", xTypeahead, redirectTo("/fixture"), "x_search_http_302"},
+		{"no JSON", xFollowing, answerBody("<html></html>"), "x_following_page_not_json"},
+		{"errors alone", xFollowing, answerBody(`{"errors":[{"message":"fixture"}]}`), "x_following_page_graphql_errors"},
+		{"errors and null data", xFollowing, answerBody(`{"errors":[{"message":"fixture"}],"data":null}`), "x_following_page_graphql_errors"},
+		{"errors beside data", xFollowing, answerBody(`{"errors":[{"message":"fixture"}],"data":{"user":{}}}`), ""},
+		{"a page", xFollowing, answerBody(`{"data":{}}`), ""},
+		{"a search", xTypeahead, answerBody(`{"users":[]}`), ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			xReadWith(t, c.answer, names)
+			page, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), c.path)
+			if err != nil || page.FailedStep != c.step {
+				t.Fatalf("%+v %v, want the step %q", page, err, c.step)
+			}
+			if c.step != "" && !stepWord.MatchString(page.FailedStep) {
+				t.Errorf("%q is no word the program prints", page.FailedStep)
+			}
+		})
+	}
+}
+
+// Each step of the query ID lookup has its own word, and X's API hears
+// nothing when one fails.
+func TestXReadNamesTheFailedLookupStep(t *testing.T) {
+	const home = "/home"
+	for _, c := range []struct {
+		step, at string
+		answer   http.HandlerFunc
+		code     string
+	}{
+		{"x_home_page_http_403", home, answerStatus(http.StatusForbidden), protocol.CodeCheckpoint},
+		{"x_home_page_rate_limited", home, answerStatus(http.StatusTooManyRequests), protocol.CodeRateLimited},
+		{"x_home_page_token_deleted", home, deletedToken, protocol.CodeCookiesRejected},
+		{"x_home_page_to_sign_in", home, redirectTo("/i/flow/login"), protocol.CodeNotSignedIn},
+		{"x_home_page_to_checkpoint", home, redirectTo("/account/access"), protocol.CodeCheckpoint},
+		{"x_home_page_http_302", home, redirectTo("/fixture"), ""},
+		{"x_home_page_http_503", home, answerStatus(http.StatusServiceUnavailable), ""},
+		{"x_home_page_body_cut", home, cutBody, ""},
+		{"x_home_page_no_answer", home, dropped, ""},
+		{"x_home_page_too_large", home, answerBody(strings.Repeat("a", xScriptMost+1)), ""},
+		{"x_home_page_no_script", home, answerBody("<html></html>"), ""},
+		{"x_main_script_http_404", xMainPath, answerStatus(http.StatusNotFound), ""},
+		{"x_main_script_http_429", xMainPath, answerStatus(http.StatusTooManyRequests), ""},
+		{"x_main_script_body_cut", xMainPath, cutBody, ""},
+		{"x_main_script_no_answer", xMainPath, dropped, ""},
+		{"x_main_script_too_large", xMainPath, answerBody(strings.Repeat("a", xScriptMost+1)), ""},
+		{"x_chunk_http_404", xChunkPath, answerStatus(http.StatusNotFound), ""},
+		{"x_chunk_no_answer", xChunkPath, dropped, ""},
+		{"x_following_page_no_query_id", xChunkPath, answerBody(xChunkJS), ""},
+	} {
+		t.Run(c.step, func(t *testing.T) {
+			site := xReadWith(t, answerStatus(http.StatusOK), map[string]http.HandlerFunc{c.at: c.answer})
+			_, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), xFollowing)
+			wantStep(t, err, c.step, c.code)
+			if n := len(site.apiSeen()); n != 0 {
+				t.Errorf("X's API was asked %d times", n)
+			}
+		})
+	}
+}
+
+// A chunk that didn't load fails only a read of an operation no other
+// script names.
+func TestXReadPassesAChunkItDidntNeed(t *testing.T) {
+	xReadWith(t, answerBody(`{"data":{}}`), map[string]http.HandlerFunc{xChunkPath: answerStatus(http.StatusNotFound)})
+	page, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), xByName)
+	if err != nil || page.FailedStep != "" {
+		t.Fatalf("%+v %v", page, err)
+	}
+}
+
+// A name that doesn't resolve and a request past its time have their own
+// words, and one the program's stop cut off still reads as cancelled.
+func TestXReadNamesARequestThatNeverAnswered(t *testing.T) {
+	for _, c := range []struct {
+		step string
+		err  error
+	}{
+		{"x_search_dns", &net.DNSError{Err: "no such host", Name: "x.example", IsNotFound: true}},
+		{"x_search_timeout", context.DeadlineExceeded},
+		{"x_search_no_answer", errors.New("fixture")},
+	} {
+		xRead(t, answerStatus(http.StatusOK))
+		xTransport = func() http.RoundTripper {
+			return roundTrip(func(*http.Request) (*http.Response, error) { return nil, c.err })
+		}
+		_, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), xTypeahead)
+		wantStep(t, err, c.step, "")
+	}
+	xRead(t, answerStatus(http.StatusOK))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := (X{}).ReadPage(ctx, xReadLogin(xReadCookies, nil, nil), xFollowing); !errors.Is(err, context.Canceled) {
+		t.Fatalf("failed as %v, want a cancelled read", err)
+	}
+}
+
+// A stop during a later chunk reads as cancelled, whatever an earlier chunk
+// answered: the 404 is no reason for a read the program itself cut off.
+func TestXReadStoppedAfterAFailedChunk(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	site := xReadWith(t, answerStatus(http.StatusOK), map[string]http.HandlerFunc{
+		xMainPath:  answerBody(strings.Replace(xMainJS, `52:"bundle.Home"`, `52:"bundle.UserLists"`, 1)),
+		xChunkPath: answerStatus(http.StatusNotFound),
+		"/responsive-web/client-web/bundle.UserLists.def456a.js": func(_ http.ResponseWriter, r *http.Request) {
+			cancel()
+			<-r.Context().Done()
+		},
+	})
+	_, err := (X{}).ReadPage(ctx, xReadLogin(xReadCookies, nil, nil), xFollowing)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("failed as %v, want a cancelled read", err)
+	}
+	site.mu.Lock()
+	n := len(site.seen)
+	site.mu.Unlock()
+	if n != 4 {
+		t.Errorf("%d requests, want the page, the script and both chunks", n)
+	}
+}
+
+// A stop between a 403's headers and its body reads as cancelled, and not as
+// the check a 403 with no code of X's means.
+func TestXReadStoppedInsideA403(t *testing.T) {
+	headersOnly := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	}
+	for _, c := range []struct{ name, path string }{
+		{"the read", xTypeahead},
+		{"the signed-in page", xFollowing},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			xReadWith(t, headersOnly, map[string]http.HandlerFunc{"/home": headersOnly})
+			// The stop comes once the 403 is in hand, before its body is read.
+			refused := false
+			xTransport = func() http.RoundTripper {
+				return roundTrip(func(r *http.Request) (*http.Response, error) {
+					resp, err := http.DefaultTransport.RoundTrip(r)
+					if err == nil && resp.StatusCode == http.StatusForbidden {
+						refused = true
+						cancel()
+					}
+					return resp, err
+				})
+			}
+			_, err := (X{}).ReadPage(ctx, xReadLogin(xReadCookies, nil, nil), c.path)
+			if !refused {
+				t.Fatal("no 403 came back")
+			}
+			var pe *protocol.Error
+			if !errors.Is(err, context.Canceled) || errors.As(err, &pe) {
+				t.Fatalf("failed as %v, want a cancelled read", err)
+			}
+		})
+	}
+}
+
+// A 403 whose body X itself broke off is still a refusal.
+func TestXReadKeepsA403ThatBrokeOff(t *testing.T) {
+	xRead(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("fixture"))
+	})
+	_, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), xTypeahead)
+	wantStep(t, err, "x_search_http_403", protocol.CodeCheckpoint)
+}
+
+// A login without its cookies fails before any request.
+func TestXReadNamesMissingCookies(t *testing.T) {
+	site := xRead(t, answerStatus(http.StatusOK))
+	for _, cookies := range []string{"", "ct0=fixture-csrf"} {
+		_, err := (X{}).ReadPage(context.Background(), xReadLogin(cookies, nil, nil), xFollowing)
+		wantStep(t, err, "x_session_no_cookies", protocol.CodeNotSignedIn)
+	}
+	if len(site.seen) != 0 {
+		t.Fatalf("%d requests", len(site.seen))
+	}
+}
+
+// A 403 whose body stalls until the read's deadline is a timeout, and not the
+// check a 403 with no code of X's means: resting the network for a security
+// check X never asked for would be wrong.
+func TestXReadTimedOutInsideA403(t *testing.T) {
+	headersOnly := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	}
+	xReadWith(t, headersOnly, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := (X{}).ReadPage(ctx, xReadLogin(xReadCookies, nil, nil), xTypeahead)
+	var pe *protocol.Error
+	if !errors.As(err, &pe) || pe.Code == protocol.CodeCheckpoint {
+		t.Fatalf("failed as %v, want a timeout and not a checkpoint", err)
+	}
+}

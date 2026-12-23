@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -123,5 +124,40 @@ func TestNetworkReadNeedsAReader(t *testing.T) {
 	}
 	if _, code := h.call("network.read", map[string]any{"account": "fake:nobody", "path": "/fixture"}); code == "" {
 		t.Fatal("an unknown account was read")
+	}
+}
+
+// A failed step is one whole line on stderr, "code=<word>", and the answer
+// keeps the code it had without one.
+func TestNetworkReadPrintsTheFailedStep(t *testing.T) {
+	const step = "x_following_page_http_403"
+	for _, c := range []struct {
+		name string
+		r    *fakeReader
+		code string
+		log  string
+	}{
+		{"a refusal", &fakeReader{err: &StepError{Step: step, Err: protocol.Err(protocol.CodeCheckpoint)}}, protocol.CodeCheckpoint, "code=" + step + "\n"},
+		{"any other failure", &fakeReader{err: &StepError{Step: step, Err: errors.New("fixture")}}, protocol.CodeNetworkError, "code=" + step + "\n"},
+		{"a page Companion can't use", &fakeReader{page: &Page{Status: 404, FailedStep: step}}, "", "code=" + step + "\n"},
+		{"a page", &fakeReader{page: &Page{Status: 200}}, "", ""},
+		{"a stop", &fakeReader{err: &StepError{Step: step, Err: context.Canceled}}, protocol.CodeShuttingDown, ""},
+		{"no step", &fakeReader{err: errors.New("fixture")}, protocol.CodeNetworkError, "companion-bridges: a network read failed\n"},
+		{"no fixed word", &fakeReader{err: &StepError{Step: "x /fixture?cursor=1", Err: errors.New("fixture")}}, protocol.CodeNetworkError, "companion-bridges: a network read failed\n"},
+		{"two lines", &fakeReader{page: &Page{Status: 404, FailedStep: step + "\nfixture"}}, "", ""},
+		{"too long", &fakeReader{page: &Page{Status: 404, FailedStep: strings.Repeat("a", 41)}}, "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := readerHarness(t, c.r)
+			var log bytes.Buffer
+			h.svc.log = &log
+			res, code := h.call("network.read", map[string]any{"account": "fake:" + fakeAccount, "path": "/fixture"})
+			if code != c.code || log.String() != c.log {
+				t.Fatalf("answered %q and printed %q, want %q and %q", code, log.String(), c.code, c.log)
+			}
+			if c.code == "" && len(res) != 3 {
+				t.Fatalf("the answer changed shape: %v", res)
+			}
+		})
 	}
 }
