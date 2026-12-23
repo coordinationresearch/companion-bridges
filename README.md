@@ -1244,7 +1244,8 @@ group, the Owner's decision of 2026-12-17.
   X's that says it refused the request, is `not_done` too. Anything else is
   `unsure`.
 - The group's key is kept in the account's folder before the create goes
-  out, so the group reads when X sends it, even after an `unsure`. X's own
+  out, so the group reads when X sends it, even after an `unsure`. A refused
+  create leaves that key stored, and no Chat shows. X's own
   client opens the group that exists when an unnamed one has the same people;
   the program makes a new one.
 

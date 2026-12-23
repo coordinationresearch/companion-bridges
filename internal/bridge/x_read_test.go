@@ -14,6 +14,7 @@ import (
 
 	twitter "go.mau.fi/mautrix-twitter/pkg/connector"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow"
+	xcookies "go.mau.fi/mautrix-twitter/pkg/twittermeow/cookies"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -220,6 +221,32 @@ func TestXReadKeepsTheCookiesXSets(t *testing.T) {
 	}
 	if got := site.seen[2].Header.Get("X-Csrf-Token"); got != "fixture-csrf-2" {
 		t.Fatalf("after a new sign-in, CSRF token %q", got)
+	}
+}
+
+// The cookie and the CSRF token carry one ct0 while other answers rotate it.
+func TestXHeadersCarryOneCt0(t *testing.T) {
+	c := xcookies.NewCookiesFromString(xReadCookies)
+	s := &xSession{cookies: c}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				c.Set(xcookies.XCt0, strconv.Itoa(i))
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	for range 5000 {
+		h := s.apiHeaders(http.MethodGet, xSite+"/fixture", "fixture", xSite+"/")
+		got, err := (&http.Request{Header: h}).Cookie("ct0")
+		if err != nil || got.Value != h.Get("X-Csrf-Token") {
+			t.Fatalf("cookie %v, CSRF token %q", got, h.Get("X-Csrf-Token"))
+		}
 	}
 }
 

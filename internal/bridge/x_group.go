@@ -117,39 +117,25 @@ func (X) MakeGroup(ctx context.Context, login *bridgev2.UserLogin, params *bridg
 	}
 
 	portalKey := twitter.MakePortalKeyForConversation(id, login.ID, login.Bridge.Config.SplitPortals)
-	// A refused create deletes the portal it made, so it never takes one that
-	// was here before it: that is another group, with its own keys.
-	if had, err := login.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil || had != nil {
-		return nil, core.NotSent(errors.New("X's new conversation ID may be a Chat already here"))
-	}
-	portal, err := login.Bridge.GetPortalByKey(ctx, portalKey)
-	if err != nil || portal == nil {
-		return nil, core.NotSent(errors.New("no portal for the new group"))
-	}
-	pm, ok := portal.Metadata.(*twitter.PortalMetadata)
-	if !ok {
-		return nil, core.NotSent(errors.New("the portal holds no X Chat keys"))
-	}
-	if pm.ConversationKeys == nil {
-		pm.ConversationKeys = map[string]*twitter.ConversationKeyData{}
-	}
-	pm.ConversationKeys[g.version] = &twitter.ConversationKeyData{KeyVersion: g.version, Key: g.key, CreatedAt: time.Now()}
-	if err := portal.Save(ctx); err != nil {
+	// The insert makes the portal with the group's key in it, or fails when
+	// one with this ID is here: that is another group, with its own keys. No
+	// event sees the portal before its key is in it.
+	if err := login.Bridge.DB.Portal.Insert(ctx, &database.Portal{
+		PortalKey: portalKey,
+		Metadata: &twitter.PortalMetadata{ConversationKeys: map[string]*twitter.ConversationKeyData{
+			g.version: {KeyVersion: g.version, Key: g.key, CreatedAt: time.Now()},
+		}},
+	}); err != nil {
 		return nil, core.NotSent(fmt.Errorf("save the group's key: %w", err))
 	}
 
+	// A refused create leaves the portal, since an event may have stored
+	// something in it by then. With no room, it shows nowhere.
 	status, answer, err := s.call(ctx, http.MethodPost, xCreateGroup.url(), body)
 	if err = xCreateAnswer(id, status, answer, err); err != nil {
-		if core.IsNotSent(err) {
-			// No group came of the ID, so its portal goes. One left behind has
-			// no room, so it shows nowhere.
-			if derr := portal.Delete(context.WithoutCancel(ctx)); derr != nil {
-				login.Log.Warn().Err(derr).Msg("A refused group's portal stayed")
-			}
-		}
 		return nil, err
 	}
-	return &bridgev2.CreateChatResponse{PortalKey: portalKey, Portal: portal, PortalInfo: xGroupInfo(members, self, name)}, nil
+	return &bridgev2.CreateChatResponse{PortalKey: portalKey, PortalInfo: xGroupInfo(members, self, name)}, nil
 }
 
 // xGroupMembers is the member list as X's client orders it: the people, each

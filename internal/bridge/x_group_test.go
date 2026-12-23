@@ -433,8 +433,8 @@ func TestXGroupCreateAsksWhoMayBeAdded(t *testing.T) {
 }
 
 // Once the create went out, only X's own clear refusal is not_done. Any other
-// failure may have made the group, so it is unsure, keeps the group's key,
-// and is never sent again.
+// failure may have made the group, so it is unsure. Every answer keeps the
+// group's key, and none is ever sent again.
 func TestXGroupCreateAnswers(t *testing.T) {
 	drop := func(w http.ResponseWriter, _ *http.Request) {
 		if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
@@ -477,8 +477,8 @@ func TestXGroupCreateAnswers(t *testing.T) {
 			} else if res["status"] != core.StatusUnsure {
 				t.Fatalf("answered %v", res)
 			}
-			if stayed := xGroupPortal(t, h) != nil; stayed == c.sure {
-				t.Errorf("the group's key kept: %v", stayed)
+			if p := xGroupPortal(t, h); p == nil || p.MXID != "" || len(p.Metadata.(*twitter.PortalMetadata).ConversationKeys) != 1 {
+				t.Errorf("the group's portal: %+v", p)
 			}
 			if again := h.ok("chats.create", params); again["status"] != res["status"] || site.count(xCreateGroup.name) != 1 {
 				t.Errorf("the retried key answered %v, X heard %v", again, site.calls())
@@ -507,8 +507,40 @@ func TestXGroupCreateAsTheSessionEnds(t *testing.T) {
 	}
 }
 
+// What an event stores in the new group's portal while the create is out
+// stays when X refuses the create, and the group's key was there first.
+func TestXGroupCreateRefusedKeepsWhatAnEventStored(t *testing.T) {
+	h, site := xGroupSignedIn(t)
+	br := h.session().br
+	h.conn.mu.Lock()
+	key := twitter.MakePortalKeyForConversation(xNewGroup, h.conn.login.ID, br.Config.SplitPortals)
+	h.conn.mu.Unlock()
+	site.answers[xCreateGroup.name] = func(w http.ResponseWriter, r *http.Request) {
+		defer xStatus(400)(w, r)
+		portal, err := br.GetPortalByKey(context.Background(), key)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		keys := portal.Metadata.(*twitter.PortalMetadata).ConversationKeys
+		if len(keys) != 1 {
+			t.Errorf("%d keys stored before the create, want 1", len(keys))
+			return
+		}
+		keys[xOldKey] = &twitter.ConversationKeyData{KeyVersion: xOldKey, Key: []byte("fixture")}
+		if err := portal.Save(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}
+	xWantRefusal(t, h.ok("chats.create", xCreateParams("joined", "Test Group", xOther, xNew)), core.RefusalRefused)
+	kept := xGroupPortal(t, h)
+	if kept == nil || len(kept.Metadata.(*twitter.PortalMetadata).ConversationKeys) != 2 {
+		t.Fatalf("the portal after the refusal: %+v", kept)
+	}
+}
+
 // An ID that names a Chat already here stops the create, and that Chat keeps
-// its keys: a refusal would have deleted them.
+// its keys.
 func TestXGroupCreateLeavesAChatAlreadyHere(t *testing.T) {
 	h, site := xGroupSignedIn(t)
 	site.answers[xCreateGroup.name] = xStatus(400)

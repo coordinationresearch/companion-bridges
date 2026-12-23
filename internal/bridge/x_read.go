@@ -174,9 +174,12 @@ func (s *xSession) base() http.Header {
 // transaction ID signed with the session's tokens.
 func (s *xSession) apiHeaders(method, target, bearer, referer string) http.Header {
 	h := s.base()
-	h.Set("Cookie", s.cookies.String())
+	// One copy gives both headers, since another answer can rotate ct0
+	// between two reads of the live cookies.
+	sent := xcookies.NewCookies(s.cookies.Map())
+	h.Set("Cookie", sent.String())
 	h.Set("Authorization", bearer)
-	h.Set("X-Csrf-Token", s.cookies.Get(xcookies.XCt0))
+	h.Set("X-Csrf-Token", sent.Get(xcookies.XCt0))
 	h.Set("X-Twitter-Auth-Type", "OAuth2Session")
 	h.Set("X-Twitter-Active-User", "yes")
 	h.Set("X-Twitter-Client-Language", "en")
