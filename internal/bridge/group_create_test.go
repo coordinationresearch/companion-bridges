@@ -68,6 +68,7 @@ func TestGroupMembersAreTheNetworksOwnIDs(t *testing.T) {
 	}{
 		{NewInstagram(), "17800000000000001", true}, {NewInstagram(), "017800000000000001", false}, {NewInstagram(), "-5", false}, {NewInstagram(), "+15555550123", false}, {NewInstagram(), "", false},
 		{Slack{}, "t0fixture-u0other", true}, {Slack{}, "e0fixture-w0other", true}, {Slack{}, "t0fixture", false}, {Slack{}, "t0fixture-b0bot", false}, {Slack{}, "T0FIXTURE-U0OTHER", false}, {Slack{}, "t0fixture-u0/other", false},
+		{X{}, xNew, true}, {X{}, "+15555550123", false}, {X{}, "55500000a4", false}, {X{}, "", false},
 	} {
 		if got := c.ad.ValidMember(c.user); got != c.want {
 			t.Errorf("%T takes %q: %v, want %v", c.ad, c.user, got, c.want)

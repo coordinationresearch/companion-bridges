@@ -478,7 +478,7 @@ func TestHelloSaysWhatEachNetworkWrites(t *testing.T) {
 	}{
 		{WhatsApp{}, &core.GroupRule{Name: "required", Least: 1, Most: 20}}, {LinkedIn{}, &core.GroupRule{Name: "required", Least: 2, Most: 20}},
 		{NewInstagram(), &core.GroupRule{Name: "optional", Least: 2, Most: 20}}, {Slack{}, &core.GroupRule{Name: "none", Least: 2, Most: 8}},
-		{X{}, nil},
+		{X{}, &core.GroupRule{Name: "optional", Least: 2, Most: 20}},
 	} {
 		if got := core.GroupsOf(&Network{Adapter: c.ad}); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s groups %v, want %v", c.ad.Name(), got, c.want)

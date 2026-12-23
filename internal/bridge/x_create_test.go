@@ -109,7 +109,7 @@ func TestXChatsCreate(t *testing.T) {
 		t.Fatalf("hello says X writes %v", got)
 	}
 
-	// Numbers, groups, two people, IDs that aren't X's and the account
+	// Numbers, a group of one person, IDs that aren't X's and the account
 	// itself are refused before anything reaches X.
 	for _, c := range []struct {
 		members []string
@@ -117,7 +117,6 @@ func TestXChatsCreate(t *testing.T) {
 	}{
 		{[]string{"+15555550102"}, nil},
 		{[]string{xNew}, "Test Group"},
-		{[]string{xNew, xOther}, nil},
 		{[]string{"55500000a4"}, nil},
 		{[]string{"5550000004 "}, nil},
 		{[]string{"-5550000004"}, nil},
@@ -129,11 +128,7 @@ func TestXChatsCreate(t *testing.T) {
 		if c.name != nil {
 			params["name"] = c.name
 		}
-		want := protocol.CodeBadRequest
-		if c.name != nil || len(c.members) > 1 {
-			want = protocol.CodeUnsupported
-		}
-		if _, code := h.call("chats.create", params); code != want {
+		if _, code := h.call("chats.create", params); code != protocol.CodeBadRequest {
 			t.Errorf("%q %v answered %q", c.members, c.name, code)
 		}
 	}
