@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -45,8 +46,42 @@ var xTransport = sync.OnceValue(func() http.RoundTripper {
 // one user by username, for New chat's exact-username lookup and the user ID
 // mutuals take; the followers of a user whom the account follows (X's
 // "Followers you know"), for Read mutuals; and the accounts a user follows,
-// for Read mutuals' whole following lists (Companion's ADR 0773).
-var xOperations = map[string]bool{"UserByScreenName": true, "FollowersYouKnow": true, "Following": true}
+// for Read mutuals' whole following lists (Companion's ADR 0773). Each has
+// the word its failed steps start with (xFailed).
+var xOperations = map[string]string{"UserByScreenName": "x_user", "FollowersYouKnow": "x_mutuals_page", "Following": "x_following_page"}
+
+// The words the other steps of a read start with: the people typeahead, and
+// the signed-in page, main script and chunks the query IDs are read from.
+const (
+	xStepSearch = "x_search"
+	xStepHome   = "x_home_page"
+	xStepScript = "x_main_script"
+	xStepChunk  = "x_chunk"
+)
+
+// xFailed is err at one step of a read. The word it prints is the step and
+// why, both fixed in this file: "x_following_page" and "http_403". Neither
+// may hold anything X sent but an HTTP status.
+func xFailed(step, why string, err error) error {
+	return &core.StepError{Step: step + "_" + why, Err: err}
+}
+
+// xHTTP is why for an answer's status.
+func xHTTP(status int) string { return fmt.Sprintf("http_%d", status) }
+
+// xCut is why for a request or a body that broke off: "dns", "timeout", or
+// other for anything else.
+func xCut(err error, other string) string {
+	var dns *net.DNSError
+	var late net.Error
+	switch {
+	case errors.As(err, &dns):
+		return "dns"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &late) && late.Timeout():
+		return "timeout"
+	}
+	return other
+}
 
 // xReads are the paths Companion reads on X, each a GET that changes nothing
 // (Companion's ADR 0713):
@@ -137,11 +172,11 @@ func xCookiesOf(id networkid.UserLoginID, seed string) *xcookies.Cookies {
 func xSessionOf(login *bridgev2.UserLogin) (*xSession, error) {
 	meta, ok := login.Metadata.(*twitter.UserLoginMetadata)
 	if !ok || meta.Cookies == "" {
-		return nil, protocol.Err(protocol.CodeNotSignedIn)
+		return nil, xFailed("x_session", "no_cookies", protocol.Err(protocol.CodeNotSignedIn))
 	}
 	c := xCookiesOf(login.ID, meta.Cookies)
 	if c.IsCookieEmpty(xcookies.XAuthToken) || c.IsCookieEmpty(xcookies.XCt0) {
-		return nil, protocol.Err(protocol.CodeNotSignedIn)
+		return nil, xFailed("x_session", "no_cookies", protocol.Err(protocol.CodeNotSignedIn))
 	}
 	s := &xSession{cookies: c, session: meta.Session}
 	if meta.BrowserHeaders != nil {
@@ -235,7 +270,8 @@ func xGet(ctx context.Context, target string, h http.Header) (*http.Response, er
 
 // ReadPage implements PageReader: one GET on X with the account's own
 // session. A GraphQL read gets the operation's current query ID and its
-// features first (xQueries). A redirect is never followed.
+// features first (xQueries). A redirect is never followed. Every failure is
+// a core.StepError, and a page Companion can't use carries its FailedStep.
 func (X) ReadPage(ctx context.Context, login *bridgev2.UserLogin, path string) (*core.Page, error) {
 	s, err := xSessionOf(login)
 	if err != nil {
@@ -245,7 +281,10 @@ func (X) ReadPage(ctx context.Context, login *bridgev2.UserLogin, path string) (
 	target, referer := xSite+path, xSite+"/messages/compose"
 	bearer := twittermeow.BearerToken
 	op := strings.TrimPrefix(p, xGraphQLPrefix)
-	graphql := strings.HasPrefix(p, xGraphQLPrefix) && xOperations[op]
+	step, graphql := xOperations[op]
+	if !graphql {
+		step = xStepSearch
+	}
 	if graphql {
 		q, err := xQueries.get(ctx, string(login.ID), s, op)
 		if err != nil {
@@ -263,26 +302,50 @@ func (X) ReadPage(ctx context.Context, login *bridgev2.UserLogin, path string) (
 	defer cancel()
 	resp, err := xGet(ctx, target, s.apiHeaders(target, bearer, referer))
 	if err != nil {
-		return nil, err
+		return nil, xFailed(step, xCut(err, "no_answer"), err)
 	}
 	defer resp.Body.Close()
 	s.cookies.UpdateFromResponse(resp)
-	if code := xRefusal(resp, time.Now()); code != "" {
-		return nil, protocol.Err(code)
+	if code, why := xRefusal(resp, time.Now()); code != "" {
+		return nil, xFailed(step, why, protocol.Err(code))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, core.MaxReadBody+1))
 	if err != nil {
-		return nil, err
+		return nil, xFailed(step, xCut(err, "body_cut"), err)
 	}
 	if len(body) > core.MaxReadBody {
-		return nil, protocol.Err(protocol.CodeTooLarge)
+		return nil, xFailed(step, "too_large", protocol.Err(protocol.CodeTooLarge))
 	}
 	// A query ID X no longer knows, or features it now asks for, answer 404
 	// or 400: the next read reads the client script again.
 	if graphql && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest) {
 		xQueries.drop(string(login.ID))
 	}
-	return &core.Page{Status: resp.StatusCode, Type: resp.Header.Get("Content-Type"), Body: string(body)}, nil
+	page := &core.Page{Status: resp.StatusCode, Type: resp.Header.Get("Content-Type"), Body: string(body)}
+	if why := xUnusable(resp.StatusCode, body, graphql); why != "" {
+		page.FailedStep = step + "_" + why
+	}
+	return page, nil
+}
+
+// xUnusable is why Companion can't use an answer it is still handed, by the
+// rule its own reader has (bridge-x-reads.ts askX): a status past 2xx, a body
+// that is no JSON, or GraphQL errors with no data. "" for one it reads.
+func xUnusable(status int, body []byte, graphql bool) string {
+	if status/100 != 2 {
+		return xHTTP(status)
+	}
+	if !json.Valid(body) {
+		return "not_json"
+	}
+	var answer struct {
+		Errors []json.RawMessage `json:"errors"`
+		Data   json.RawMessage   `json:"data"`
+	}
+	if graphql && json.Unmarshal(body, &answer) == nil && len(answer.Errors) > 0 && (len(answer.Data) == 0 || string(answer.Data) == "null") {
+		return "graphql_errors"
+	}
+	return ""
 }
 
 // xErrorCodes are X's own error codes in a refusal's body.
@@ -295,27 +358,32 @@ type xErrorCodes struct {
 // xRefusal is the refusal code for an answer that is no page: a deleted
 // auth_token, a session X no longer takes, a locked or suspended account, a
 // redirect to a sign-in or security page, or a rate limit. "" for a page
-// Companion reads.
-func xRefusal(resp *http.Response, now time.Time) string {
+// Companion reads. why is what a failed step's word ends with (xFailed).
+func xRefusal(resp *http.Response, now time.Time) (code, why string) {
 	for _, c := range resp.Cookies() {
 		if c.Name == string(xcookies.XAuthToken) && cookieDeleted(c, now) {
-			return protocol.CodeCookiesRejected
+			return protocol.CodeCookiesRejected, "token_deleted"
 		}
 	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
-		return protocol.CodeCookiesRejected
+		return protocol.CodeCookiesRejected, xHTTP(resp.StatusCode)
 	case http.StatusForbidden:
-		return xForbidden(resp)
+		return xForbidden(resp), xHTTP(resp.StatusCode)
 	case http.StatusTooManyRequests:
-		return protocol.CodeRateLimited
+		return protocol.CodeRateLimited, "rate_limited"
 	}
 	if resp.StatusCode/100 == 3 {
 		if to, err := resp.Location(); err == nil {
-			return xRedirect(to)
+			switch code := xRedirect(to); code {
+			case protocol.CodeCheckpoint:
+				return code, "to_checkpoint"
+			case protocol.CodeNotSignedIn:
+				return code, "to_sign_in"
+			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // xForbidden reads a 403 by X's own code, as twittermeow's errors do: 32
@@ -401,7 +469,7 @@ func (c *xQueryCache) get(ctx context.Context, login string, s *xSession, op str
 			return q, nil
 		}
 	}
-	ops, err := readXQueries(ctx, s)
+	ops, missed, err := readXQueries(ctx, s)
 	if err != nil {
 		return xQuery{}, err
 	}
@@ -411,7 +479,12 @@ func (c *xQueryCache) get(ctx context.Context, login string, s *xSession, op str
 	c.byLogin[login] = xQueryRead{ops: ops, read: time.Now()}
 	q, ok := ops[op]
 	if !ok {
-		return xQuery{}, errNoQuery
+		// A chunk that didn't load may be the one that names it.
+		var se *core.StepError
+		if errors.As(missed, &se) {
+			return xQuery{}, &core.StepError{Step: se.Step, Err: fmt.Errorf("%w: %w", errNoQuery, se.Err)}
+		}
+		return xQuery{}, xFailed(xOperations[op], "no_query_id", errNoQuery)
 	}
 	return q, nil
 }
@@ -435,22 +508,24 @@ const xScriptMost = 16 << 20
 // readXQueries reads X's signed-in page for its client script, and the
 // script, and a chunk of it for an operation the main script lacks, for
 // each operation's query ID and features. The page's own feature values
-// give each feature its value, false when the page names none.
-func readXQueries(ctx context.Context, s *xSession) (map[string]xQuery, error) {
-	page, err := xFetch(ctx, xSite+"/home", s.pageHeaders(), s.cookies)
+// give each feature its value, false when the page names none. missed is the
+// first chunk that didn't load, which fails only a read of an operation
+// found nowhere else.
+func readXQueries(ctx context.Context, s *xSession) (ops map[string]xQuery, missed, err error) {
+	page, err := xFetch(ctx, xStepHome, xSite+"/home", s.pageHeaders(), s.cookies)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	m := xMainScript.FindStringSubmatch(page)
 	if m == nil {
-		return nil, errNoQuery
+		return nil, nil, xFailed(xStepHome, "no_script", errNoQuery)
 	}
-	main, err := xFetch(ctx, xScriptSite+m[1], s.scriptHeaders(), nil)
+	main, err := xFetch(ctx, xStepScript, xScriptSite+m[1], s.scriptHeaders(), nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	bearer := xBearer([]byte(main))
-	ops := map[string]xQuery{}
+	ops = map[string]xQuery{}
 	find := func(script string) {
 		for op := range xOperations {
 			if _, ok := ops[op]; ok {
@@ -466,40 +541,43 @@ func readXQueries(ctx context.Context, s *xSession) (map[string]xQuery, error) {
 		if len(ops) == len(xOperations) {
 			break
 		}
-		if script, err := xFetch(ctx, xScriptSite+chunk, s.scriptHeaders(), nil); err == nil {
+		script, err := xFetch(ctx, xStepChunk, xScriptSite+chunk, s.scriptHeaders(), nil)
+		if err == nil {
 			find(script)
+		} else if missed == nil {
+			missed = err
 		}
 	}
-	return ops, nil
+	return ops, missed, nil
 }
 
 // xFetch GETs a script, or with keep the account's page, refused as a read
-// is and keeping the cookies X sets on it.
-func xFetch(ctx context.Context, target string, h http.Header, keep *xcookies.Cookies) (string, error) {
+// is and keeping the cookies X sets on it. Every failure is step's.
+func xFetch(ctx context.Context, step, target string, h http.Header, keep *xcookies.Cookies) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, xReadTimeout)
 	defer cancel()
 	resp, err := xGet(ctx, target, h)
 	if err != nil {
-		return "", err
+		return "", xFailed(step, xCut(err, "no_answer"), err)
 	}
 	defer resp.Body.Close()
 	if keep != nil {
 		keep.UpdateFromResponse(resp)
-		if code := xRefusal(resp, time.Now()); code != "" {
-			return "", protocol.Err(code)
+		if code, why := xRefusal(resp, time.Now()); code != "" {
+			return "", xFailed(step, why, protocol.Err(code))
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("x client page: HTTP %d", resp.StatusCode)
+		return "", xFailed(step, xHTTP(resp.StatusCode), fmt.Errorf("x client page: HTTP %d", resp.StatusCode))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, xScriptMost+1))
 	if err != nil {
-		return "", err
+		return "", xFailed(step, xCut(err, "body_cut"), err)
 	}
 	// Past it is no script X serves, and no page Companion asked for, so it
 	// reads as a failed read and not as too_large.
 	if len(body) > xScriptMost {
-		return "", fmt.Errorf("x client page past %d bytes", xScriptMost)
+		return "", xFailed(step, "too_large", fmt.Errorf("x client page past %d bytes", xScriptMost))
 	}
 	return string(body), nil
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"regexp"
 	"strings"
 	"unicode"
 
@@ -24,6 +26,35 @@ type Page struct {
 	Status int    `json:"status"`
 	Type   string `json:"type"`
 	Body   string `json:"body"`
+	// FailedStep is the StepError word for a page Companion can't use, such
+	// as an HTTP 404. It goes to stderr and never into the answer.
+	FailedStep string `json:"-"`
+}
+
+// StepError is a failed read that names the step it failed at. Step is a
+// fixed word written in the code, never data: it goes to stderr. Err decides
+// the answer's code, as it would without the step.
+type StepError struct {
+	Step string
+	Err  error
+}
+
+func (e *StepError) Error() string { return e.Step + ": " + e.Err.Error() }
+func (e *StepError) Unwrap() error { return e.Err }
+
+var stepWord = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
+
+// logStep prints a failed step as the whole line "code=<word>", which
+// Companion's supervisor logs. It reports whether step was such a word;
+// anything else is not printed.
+func (s *Service) logStep(step string) bool {
+	if !stepWord.MatchString(step) {
+		return false
+	}
+	if s.log != nil {
+		fmt.Fprintln(s.log, "code="+step)
+	}
+	return true
 }
 
 // NetworkReader is a Session that reads its Network's own site with the
@@ -90,15 +121,23 @@ func (s *Service) networkRead(ctx context.Context, params json.RawMessage) (any,
 	}
 	page, err := nr.ReadNetwork(ctx, p.Path)
 	if err != nil {
+		// A read cut off by the program's own stop is no failed step.
+		if errors.Is(err, context.Canceled) {
+			return nil, protocol.Err(protocol.CodeShuttingDown)
+		}
+		var se *StepError
+		logged := errors.As(err, &se) && s.logStep(se.Step)
 		var pe *protocol.Error
 		if errors.As(err, &pe) && readCodes[pe.Code] {
 			return nil, pe
 		}
-		if errors.Is(err, context.Canceled) {
-			return nil, protocol.Err(protocol.CodeShuttingDown)
+		if !logged {
+			s.logf("a network read failed")
 		}
-		s.logf("a network read failed")
 		return nil, protocol.Err(protocol.CodeNetworkError)
+	}
+	if page.FailedStep != "" {
+		s.logStep(page.FailedStep)
 	}
 	if len(page.Body) > MaxReadBody {
 		return nil, protocol.Err(protocol.CodeTooLarge)
