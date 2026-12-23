@@ -336,6 +336,13 @@ type SignOutTeller interface {
 	SignOut(ctx context.Context) bool
 }
 
+// LoginAuthorizer is a Session that knows, while LoginWait still waits, that
+// the Network has authorized the sign-in already. A wait cut short then would
+// give no account to sign out, and the Network would go on listing the device.
+type LoginAuthorizer interface {
+	LoginAuthorized() bool
+}
+
 // ErrSignedOut is what a KeptSession answers to anything that needs the
 // Network.
 var ErrSignedOut = errors.New("the account signed out and kept its history")

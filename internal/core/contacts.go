@@ -251,7 +251,7 @@ func (s *Service) signedInSlot(account string) (*slot, error) {
 	if err != nil {
 		return nil, err
 	}
-	if sl.kept || sl.accountName() == "" {
+	if s.signedOut(sl) || sl.accountName() == "" {
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
 	return sl, nil
@@ -392,7 +392,7 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 	if err != nil {
 		return nil, err
 	}
-	if sl.kept {
+	if s.signedOut(sl) {
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
 	if p.Key == "" {
@@ -495,6 +495,11 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 	users = uniqueStrings(users)
 	if !group && len(users) != 1 {
 		return nil, protocol.Err(protocol.CodeBadRequest)
+	}
+	// Asked again last, as writeGated does: a number check may have taken a
+	// while.
+	if s.signedOut(sl) {
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
 	w, started, err := s.writes.BeginRequest(sl.network, account, p.Key, "chats.create", "", request)
 	if err != nil {

@@ -13,6 +13,9 @@ import (
 	"github.com/rs/zerolog"
 	slack "go.mau.fi/mautrix-slack/pkg/connector"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
+	whatsapp "go.mau.fi/mautrix-whatsapp/pkg/connector"
+	"go.mau.fi/util/exsync"
+	"go.mau.fi/whatsmeow/types/events"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 
@@ -206,5 +209,29 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Finding 46eff2f2: a WhatsApp sign-in is authorized once the phone has
+// linked the device, though the connector's wait gives the account only after
+// it has connected again. A sign-in that failed, or is still waiting for the
+// phone, is not.
+func TestFinding46eff2f2WhatsAppSaysWhenThePhoneLinked(t *testing.T) {
+	linked := exsync.NewEvent()
+	linked.Set()
+	for name, c := range map[string]struct {
+		proc *whatsapp.WALogin
+		want bool
+	}{
+		"waiting": {&whatsapp.WALogin{LoginComplete: exsync.NewEvent()}, false},
+		"failed":  {&whatsapp.WALogin{LoginComplete: linked, LoginError: whatsapp.ErrLoginTimeout}, false},
+		"linked":  {&whatsapp.WALogin{LoginComplete: linked, LoginSuccess: &events.PairSuccess{}}, true},
+	} {
+		if got := (&Session{ad: WhatsApp{}, proc: c.proc}).LoginAuthorized(); got != c.want {
+			t.Errorf("%s: authorized is %v", name, got)
+		}
+	}
+	if (&Session{ad: WhatsApp{}}).LoginAuthorized() || (&Session{ad: Slack{}}).LoginAuthorized() {
+		t.Error("a Session with no sign-in running is authorized")
 	}
 }

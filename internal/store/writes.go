@@ -213,8 +213,9 @@ func (w *Writes) Finish(network, account, key, state string, result any) error {
 }
 
 // ForgetResults drops what an account's writes answered, which can hold
-// message text, and keeps each key with its state. Signing out calls it.
+// message text, and keeps each key with its state. Signing out calls it, and
+// so does each start for an account signed out before.
 func (w *Writes) ForgetResults(network, account string) error {
-	_, err := w.db.Exec(`UPDATE writes SET result = '' WHERE network = ? AND account = ?`, network, account)
+	_, err := w.db.Exec(`UPDATE writes SET result = '' WHERE network = ? AND account = ? AND result <> ''`, network, account)
 	return err
 }

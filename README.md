@@ -523,9 +523,11 @@ program decided carries a `code` the same way, such as `login_failed`, or
 ### Signing out
 
 `logout` takes `account`. It signs out at the Network and answers
-`network_told`, false when the Network could not be told. A sign-out always
-keeps the history; deleting it is a second, separate request,
-`history.delete`. `logout` still takes `keep_history`, which callers of
+`network_told`, false when the Network could not be told. The program waits at
+most 30 seconds for the Network, and then signs the account out here with
+`network_told: false`. It waits at most 15 seconds more for the connection to
+close. A sign-out always keeps the history; deleting it is a second, separate
+request, `history.delete`. `logout` still takes `keep_history`, which callers of
 earlier versions sent, and ignores it: `false`, `true` and no value all keep
 the history.
 
@@ -565,7 +567,8 @@ start, before the folder opens. Then:
 says the program signed the account out because its Network was off, and the
 Network was not told ("Networks that are off" below). A `logout` never writes
 that line: its answer's `network_told` is the only record. The mark is written
-as `kept.new`, synced and renamed, so a stop never leaves part of one.
+as `kept.new`, synced and renamed, so a stop never leaves part of one. When
+the rename fails, a mark that was there stays as it was.
 
 Signing in again to an account that has a folder joins the two, whatever
 state the account is in. The match is
@@ -656,14 +659,25 @@ What happens to an account on a Network that is off:
 - **At start.** Its bridge does not open and nothing connects, so the Network
   is not told. The program marks the folder, removes the keys and opens the
   history. When the mark cannot be written the keys stay, the account is still
-  listed as signed out, and the next start tries again.
-- **While the program runs.** The program asks the Network to end the
-  sign-in and waits at most 30 seconds. Then it signs the account out here
-  as `logout` does, whether or not the Network answered. An account whose
-  folder is still opening is signed out once it has opened.
+  listed as signed out, and the next start tries again. The answers kept for
+  the account's write keys go, as they do in a `logout`: `send.status` still
+  says a write is done, with no `result`.
+- **While the program runs.** Once `networks.off` has answered, no new
+  request reaches the Network. Every write, `contacts.check`, `network.read` and
+  `messages.page` with `older: true` answer `not_signed_in`, and a refused
+  write leaves no key. Stored history and files fetched before still answer.
+  A request the program had accepted by then can still finish. The program asks
+  the Network to end the sign-in and waits at most 30 seconds. Then it signs
+  the account out here as `logout` does, whether or not the Network answered.
+  A Network that comes back on does not stop a sign-out that has begun. An
+  account whose folder is still opening is signed out once it has opened. A
+  mark that cannot be written is handled as at start, and the account is
+  listed as `untold` even when the Network was told.
 - **Signing in.** `login.start` answers `unknown_network`. A sign-in that is
   waiting is cancelled, with a `login.step` of type `failed` and code
-  `unknown_network`. One that completes at that moment is settled first, with
+  `unknown_network`. One that the Network completes after it went off ends the
+  same way: the program signs the new device out at the Network and keeps
+  nothing of it. One the program was already settling is settled first, with
   its history joined, and then signed out.
 
 Each account signed out this way sends an `account.state` event with state

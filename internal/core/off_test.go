@@ -430,32 +430,200 @@ func TestLogoutNeverRecordsUntold(t *testing.T) {
 	}
 }
 
-// A sign-out that waits on a Network that never answers ends at the limit.
-func TestNetworksOffBoundsTheSignOut(t *testing.T) {
-	if offLogoutWait != 30*time.Second {
-		t.Errorf("the limit is %v, and the README says 30 seconds", offLogoutWait)
-	}
-	old := offLogoutWait
-	offLogoutWait = 50 * time.Millisecond
-	defer func() { offLogoutWait = old }()
-	told := tellWithin(t, offLogoutWait)
-	if told {
-		t.Error("a Network that never answered counts as told")
-	}
-}
-
-type deafSession struct{ KeptSession }
-
-func (deafSession) Logout(ctx context.Context) error {
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-func tellWithin(t *testing.T, limit time.Duration) bool {
+// shortWaits makes a sign-out give up on its Network, and then on the close
+// of the connection, after a moment. Called before the harness is made, it
+// puts the limits back after the harness closes.
+func shortWaits(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
-	defer cancel()
-	return tellNetwork(ctx, &deafSession{})
+	if signOutWait != 30*time.Second || signOutCloseWait != 15*time.Second {
+		t.Errorf("the limits are %v and %v, and the README says 30 and 15 seconds", signOutWait, signOutCloseWait)
+	}
+	wait, closing := signOutWait, signOutCloseWait
+	signOutWait, signOutCloseWait = 50*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { signOutWait, signOutCloseWait = wait, closing })
+}
+
+// stallLogout makes the next Logout go on past the end of its context, until
+// the test ends. entered gets a value when that Logout begins.
+func stallLogout(t *testing.T, fake *fakeNet) (entered chan struct{}) {
+	t.Helper()
+	gate, entered := make(chan struct{}), make(chan struct{}, 1)
+	fake.mu.Lock()
+	fake.logoutGate, fake.logoutEntered = gate, entered
+	fake.mu.Unlock()
+	t.Cleanup(func() { close(gate) })
+	return entered
+}
+
+// Finding 01133b32: a connector stuck in its sign-out, which ignores the end
+// of its context, does not keep the account open. At the limit the account is
+// signed out here as untold and its turn is free. A connection that then does
+// not close either is left closing.
+func TestFinding01133b32StalledSignOutEndsAtTheLimit(t *testing.T) {
+	for name, closes := range map[string]bool{"the connection closes": true, "the connection does not close": false} {
+		t.Run(name, func(t *testing.T) {
+			shortWaits(t)
+			dir, fake := withKeys(t)
+			if !closes {
+				must(t, os.WriteFile(filepath.Join(accountDir(dir), "hangs"), nil, 0o600))
+				fake.closeGate = make(chan struct{})
+				defer close(fake.closeGate)
+			}
+			h := startOff(t, dir, fake)
+			stallLogout(t, fake)
+			old := h.svc.slotFor("fake", fakeAccount)
+			networksOff(h, 1, "fake")
+			wait(t, "the sign-out", func() bool { return slices.Contains(states(t, h), untoldState) })
+			checkKept(t, h, true)
+			if has(dir, "bridge.db") || has(dir, "device-keys") || markText(t, dir) != untoldMark {
+				t.Errorf("mark %q, %v", markText(t, dir), folderNames(t, accountDir(dir)))
+			}
+			// The connector's late word on the account changes nothing.
+			before := len(states(t, h))
+			old.State(StateSignedOut, "")
+			old.State(StateConnected, "")
+			if got := states(t, h); len(got) != before {
+				t.Errorf("account.state events: %v", got)
+			}
+			// What needs the account's turn goes on.
+			h.ok("history.delete", map[string]any{"network": "fake", "account": fakeAccount})
+		})
+	}
+}
+
+// A logout holds the same turn, so it gives up at the same limit. Else a
+// logout that never ends would hold up the sign-out of a Network that is off.
+func TestFinding01133b32StalledLogoutEndsAtTheLimit(t *testing.T) {
+	shortWaits(t)
+	dir, fake := withKeys(t)
+	h := startOff(t, dir, fake)
+	stallLogout(t, fake)
+	if out := h.ok("logout", map[string]any{"account": accountKey}); out["network_told"] != false {
+		t.Errorf("logout: %v", out)
+	}
+	checkKept(t, h, false)
+	if has(dir, "bridge.db") || markText(t, dir) != toldMark {
+		t.Errorf("mark %q, %v", markText(t, dir), folderNames(t, accountDir(dir)))
+	}
+}
+
+// networkRequests is every request that would reach the account's Network.
+func networkRequests() map[string]map[string]any {
+	return map[string]map[string]any{
+		"send":           {"chat": ownChatID, "key": "k-send", "text": "an invented line"},
+		"react":          {"chat": ownChatID, "key": "k-react", "message": "m1", "emoji": "👍"},
+		"unreact":        {"chat": ownChatID, "key": "k-unreact", "message": "m1"},
+		"edit":           {"chat": ownChatID, "key": "k-edit", "message": "m1", "text": "another invented line"},
+		"delete":         {"chat": ownChatID, "key": "k-delete", "message": "m1"},
+		"markRead":       {"chat": ownChatID, "key": "k-read"},
+		"chats.leave":    {"chat": ownChatID, "key": "k-leave"},
+		"chats.mute":     {"chat": ownChatID, "key": "k-mute", "until": -1},
+		"chats.tag":      {"chat": ownChatID, "key": "k-tag", "tag": store.TagPinned},
+		"chats.create":   {"account": accountKey, "key": "k-create", "members": []string{"+15555550123"}},
+		"contacts.check": {"account": accountKey, "phones": []string{"+15555550123"}},
+		"network.read":   {"account": accountKey, "path": "/invented"},
+		"messages.page":  {"chat": ownChatID, "older": true},
+	}
+}
+
+// Finding bf6d9cd1: once networks.off has answered, nothing asked reaches the
+// Network, though the account's sign-out still waits for its turn. A refused
+// write leaves no key.
+func TestFindingBf6d9cd1NothingReachesANetworkThatWentOff(t *testing.T) {
+	dir, fake := withKeys(t)
+	h := startOff(t, dir, fake)
+	release := h.svc.takeTurn("fake", fakeAccount)
+	networksOff(h, 1, "fake")
+	before := len(fake.calls)
+	for method, params := range networkRequests() {
+		if _, code := h.call(method, params); code != protocol.CodeNotSignedIn {
+			t.Errorf("%s: %q", method, code)
+		}
+		if key, ok := params["key"]; ok {
+			if out := h.ok("send.status", map[string]any{"account": accountKey, "key": key}); out["status"] != StatusNeverStarted {
+				t.Errorf("%s left its key: %v", method, out)
+			}
+		}
+	}
+	if len(fake.calls) != before {
+		t.Errorf("the Network got %v", fake.calls[before:])
+	}
+	// What is stored still reads.
+	if got := pageTexts(t, h, otherChatID); len(got) != 3 {
+		t.Errorf("messages: %v", got)
+	}
+	// Back on before the sign-out began, the account keeps its sign-in.
+	networksOff(h, 2)
+	release()
+	h.svc.bg.Wait()
+	if out := h.ok("send", networkRequests()["send"]); out["status"] != StatusDone {
+		t.Errorf("a send once the Network is back on: %v", out)
+	}
+}
+
+// A sign-out that has begun goes on though the Network comes back on, so a
+// write is refused until it ends, too.
+func TestFindingBf6d9cd1NoWriteDuringASignOutThatBegan(t *testing.T) {
+	dir, fake := withKeys(t)
+	gate, entered := make(chan struct{}), make(chan struct{}, 1)
+	fake.logoutGate, fake.logoutEntered = gate, entered
+	h := startOff(t, dir, fake)
+	networksOff(h, 1, "fake")
+	<-entered
+	networksOff(h, 2)
+	if _, code := h.call("send", networkRequests()["send"]); code != protocol.CodeNotSignedIn {
+		t.Errorf("send: %q", code)
+	}
+	close(gate)
+	h.svc.bg.Wait()
+	checkKept(t, h, false)
+	if fake.called("send") != 0 {
+		t.Errorf("calls: %v", fake.calls)
+	}
+}
+
+// A write that was past its gate as the Network went off is refused before
+// its key is used.
+func TestFindingBf6d9cd1NetworkGoesOffDuringAWritesCheck(t *testing.T) {
+	dir, fake := withKeys(t)
+	h := startOff(t, dir, fake)
+	release := h.svc.takeTurn("fake", fakeAccount)
+	defer release()
+	_, err := h.svc.write("send", ownChatID, "k", func(*slot, string) error {
+		h.svc.SetOff(1, []string{"fake"})
+		return nil
+	}, func(*slot, string) (any, error) {
+		t.Error("the write reached the Network")
+		return nil, nil
+	})
+	if code := protocol.CodeOf(err); code != protocol.CodeNotSignedIn {
+		t.Errorf("the write: %q", code)
+	}
+	if out := h.ok("send.status", map[string]any{"account": accountKey, "key": "k"}); out["status"] != StatusNeverStarted {
+		t.Errorf("the write left its key: %v", out)
+	}
+}
+
+// A file fetched before still answers while the sign-out waits, and one that
+// was not is not fetched.
+func TestFindingBf6d9cd1FileOnANetworkThatWentOff(t *testing.T) {
+	dir, fake := withKeys(t)
+	h := startOff(t, dir, fake)
+	sl := h.svc.slotFor("fake", fakeAccount)
+	must(t, sl.st.EnsureChat(fakeOwnChat, "", ""))
+	for _, id := range []string{"f1", "f2"} {
+		m := store.Message{Chat: fakeOwnChat, ID: id, Sender: fakeAccount, TS: 1, Kind: "image", File: &store.File{URI: "fixture:" + id}}
+		_, err := sl.st.InsertMessages([]store.Message{m}, false)
+		must(t, err)
+	}
+	must(t, store.EnsureDir(filepath.Join(sl.dir, "files")))
+	must(t, os.WriteFile(filepath.Join(sl.dir, "files", "f1"), []byte("fixture"), 0o600))
+	defer h.svc.takeTurn("fake", fakeAccount)()
+	networksOff(h, 1, "fake")
+	h.ok("file.get", map[string]any{"chat": ownChatID, "id": "f1"})
+	if _, code := h.call("file.get", map[string]any{"chat": ownChatID, "id": "f2"}); code != protocol.CodeNotSignedIn {
+		t.Errorf("a file that was not fetched: %q", code)
+	}
 }
 
 // Requests run side by side, so an older list can arrive last. It changes
@@ -594,6 +762,7 @@ func TestLoginSubmitOnANetworkThatWentOff(t *testing.T) {
 	if code := protocol.CodeOf(h.svc.doneLogin(sl)); code != protocol.CodeUnknownNetwork {
 		t.Errorf("the first submit: %q", code)
 	}
+	h.svc.bg.Wait() // the wait for a scan, which SetOff cut short, ends beside it
 	if _, err := h.svc.useLogin(login); protocol.CodeOf(err) != protocol.CodeUnknownLogin || len(hiddenFolders(t, h.dir)) != 0 {
 		t.Errorf("the sign-in is still there: %v, %v", err, hiddenFolders(t, h.dir))
 	}
@@ -627,6 +796,159 @@ func TestSignInCompletingOnOffNetworkSignsOut(t *testing.T) {
 	checkKept(t, again, true)
 	if len(hiddenFolders(t, dir)) != 0 || markText(t, dir) != untoldMark {
 		t.Errorf("mark %q, folders %v", markText(t, dir), hiddenFolders(t, dir))
+	}
+}
+
+// checkSignInRefused checks that a sign-in the Network completed after it
+// went off was signed out there once, left nothing here, and ended with an
+// event that says why.
+func checkSignInRefused(t *testing.T, h *harness, login string) {
+	t.Helper()
+	wait(t, "the end of the sign-in", func() bool {
+		evs := fmtJSON(h.ok("events.since", map[string]any{"seq": 0})["events"])
+		return strings.Contains(evs, `"code":"unknown_network"`) && strings.Contains(evs, login)
+	})
+	if n := h.fake.called("logout"); n != 1 {
+		t.Errorf("the new device was signed out %d times", n)
+	}
+	if folders := hiddenFolders(t, h.dir); len(folders) != 0 {
+		t.Errorf("folders %v", folders)
+	}
+	if _, code := h.call("login.submit", map[string]any{"login": login}); code != protocol.CodeUnknownLogin {
+		t.Errorf("the sign-in is still listed: %q", code)
+	}
+}
+
+// Finding 46eff2f2: a QR sign-in the Network has completed waits for the
+// account's turn as its Network goes off. Its device is signed out at the
+// Network, and nothing of it stays.
+func TestFinding46eff2f2AuthorizedSignInIsSignedOut(t *testing.T) {
+	fake := newFake()
+	h := startOff(t, filepath.Join(t.TempDir(), "data"), fake)
+	release := h.svc.takeTurn("fake", fakeAccount)
+	login := h.ok("login.start", map[string]any{"network": "fake", "flow": "qr"})["login"].(string)
+	sl, err := h.svc.loginSlot(login)
+	must(t, err)
+	fake.steps <- &Step{Type: StepComplete, Account: fakeAccount}
+	wait(t, "the complete step", func() bool { return h.fake.HoldsSignIn(sl.dir) })
+	time.Sleep(100 * time.Millisecond) // the waiter has the step and waits for the turn
+	networksOff(h, 1, "fake")
+	// Neither a cancel nor a Network back on takes the end of it away.
+	h.ok("login.cancel", map[string]any{"login": login})
+	networksOff(h, 2)
+	time.Sleep(50 * time.Millisecond)
+	if fake.called("cancel") != 0 || fake.called("close") != 0 {
+		t.Errorf("the sign-in was closed under its completion: %v", fake.calls)
+	}
+	release()
+	checkSignInRefused(t, h, login)
+	if rows := accountRows(t, h); len(rows) != 0 {
+		t.Errorf("accounts: %v", rows)
+	}
+	// A new sign-in may start.
+	h.ok("login.start", map[string]any{"network": "fake", "flow": "qr"})
+}
+
+// A sign-in the Network has authorized, whose wait has not given the account
+// yet, is not cut short: the wait gives the account, and the device is signed
+// out. The account signed in there before is signed out on its own.
+func TestFinding46eff2f2AuthorizedWaitIsNotCutShort(t *testing.T) {
+	dir, fake := withKeys(t)
+	fake.authorized = true
+	h := startOff(t, dir, fake)
+	release := h.svc.takeTurn("fake", fakeAccount)
+	login := h.ok("login.start", map[string]any{"network": "fake", "flow": "qr"})["login"].(string)
+	networksOff(h, 1, "fake")
+	time.Sleep(50 * time.Millisecond)
+	if fake.called("cancel") != 0 {
+		t.Error("the wait was cut short")
+	}
+	// A code that comes meanwhile is shown to nobody.
+	fake.steps <- &Step{Type: StepQR, QR: "fake-code-2", Waits: true}
+	fake.steps <- &Step{Type: StepComplete, Account: fakeAccount}
+	checkSignInRefused(t, h, login)
+	if evs := fmtJSON(h.ok("events.since", map[string]any{"seq": 0})["events"]); strings.Contains(evs, "fake-code-2") {
+		t.Errorf("events: %s", evs)
+	}
+	release()
+	h.svc.bg.Wait()
+	checkKept(t, h, false)
+	if n := fake.called("logout"); n != 2 {
+		t.Errorf("%d devices were signed out, want the new one and the old one", n)
+	}
+}
+
+// Finding 323e7e90: a mark that cannot be replaced stays as it was, whole. The
+// next start with the Network on finds Companion's request, not a sign-out,
+// and the account connects.
+func TestFinding323e7e90MarkThatCannotBeReplacedStaysWhole(t *testing.T) {
+	replaceMark = func(string, string) error { return errors.New("fixture") }
+	t.Cleanup(func() { replaceMark = os.Rename })
+	dir, fake := withKeys(t)
+	putMark(t, dir, peerWrote)
+	h := startOff(t, dir, fake, "fake")
+	checkKept(t, h, true)
+	if fake.called("open") != 1 || fake.called("open kept") != 1 {
+		t.Errorf("calls: %v", fake.calls)
+	}
+	if markText(t, dir) != peerWrote || !has(dir, "bridge.db") || !has(dir, "device-keys") || has(dir, markTemp) {
+		t.Errorf("mark %q, %v", markText(t, dir), folderNames(t, accountDir(dir)))
+	}
+	h.svc.Close()
+	checkSignedIn(t, startOff(t, dir, newFake()))
+}
+
+// The same while the program runs: the keys stay, the account is history only,
+// and the next start with the Network still off tries again.
+func TestFinding323e7e90MarkThatCannotBeWrittenMidRun(t *testing.T) {
+	dir, fake := withKeys(t)
+	h := startOff(t, dir, fake)
+	replaceMark = func(string, string) error { return errors.New("fixture") }
+	t.Cleanup(func() { replaceMark = os.Rename })
+	networksOff(h, 1, "fake")
+	h.svc.bg.Wait()
+	checkKept(t, h, true)
+	if got := states(t, h); got[len(got)-1] != untoldState {
+		t.Errorf("account.state events: %v", got)
+	}
+	if markText(t, dir) != "no mark" || !has(dir, "bridge.db") || !has(dir, "device-keys") {
+		t.Errorf("mark %q, %v", markText(t, dir), folderNames(t, accountDir(dir)))
+	}
+	h.svc.Close()
+	replaceMark = os.Rename
+	checkKept(t, startOff(t, dir, newFake(), "fake"), true)
+	if markText(t, dir) != untoldMark || has(dir, "bridge.db") || has(dir, "device-keys") {
+		t.Errorf("after the next start: mark %q, %v", markText(t, dir), folderNames(t, accountDir(dir)))
+	}
+}
+
+// Finding 71775554: an account signed out by serve --off keeps its write keys
+// and their status, and nothing of what they answered. So does one whose mark
+// a stop left before the answers went.
+func TestFinding71775554StartForgetsWriteResults(t *testing.T) {
+	for name, c := range map[string]struct {
+		mark string
+		off  []string
+	}{
+		"serve --off":           {"", []string{"fake"}},
+		"signed out by a start": {untoldMark, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, fake := withKeys(t)
+			h := startOff(t, dir, fake)
+			if out := h.ok("send", networkRequests()["send"]); out["result"] == nil {
+				t.Fatalf("send: %v", out)
+			}
+			h.svc.Close()
+			if c.mark != "" {
+				putMark(t, dir, c.mark)
+			}
+			again := startOff(t, dir, newFake(), c.off...)
+			out := again.ok("send.status", map[string]any{"account": accountKey, "key": "k-send"})
+			if out["status"] != StatusDone || out["method"] != "send" || out["result"] != nil {
+				t.Errorf("send.status: %v", out)
+			}
+		})
 	}
 }
 

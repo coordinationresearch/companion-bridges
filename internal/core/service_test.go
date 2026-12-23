@@ -88,6 +88,8 @@ type fakeNet struct {
 	// panic instead.
 	logoutErr    error
 	logoutPanics bool
+	// authorized is what every Session's LoginAuthorized answers.
+	authorized bool
 }
 
 func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4), targets: map[string]string{}} }
@@ -215,6 +217,13 @@ func (s *fakeSess) LoginWait(ctx context.Context) (*Step, error) {
 
 func (s *fakeSess) LoginSubmit(ctx context.Context, fields map[string]string) (*Step, error) {
 	return nil, errors.New("no input steps")
+}
+
+// LoginAuthorized implements LoginAuthorizer as the fake Network is set.
+func (s *fakeSess) LoginAuthorized() bool {
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	return s.net.authorized
 }
 func (s *fakeSess) LoginCancel() { s.net.note("cancel") }
 func (s *fakeSess) Logout(ctx context.Context) error {

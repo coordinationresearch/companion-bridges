@@ -995,6 +995,22 @@ func (s *Session) LoginWait(ctx context.Context) (*core.Step, error) {
 	return s.step(step)
 }
 
+// loginAuthorizer is an Adapter whose connector says that the Network has
+// authorized a sign-in before its wait gives the account. WhatsApp's does,
+// and it is the one Network whose listed flows wait.
+type loginAuthorizer interface {
+	LoginAuthorized(proc bridgev2.LoginProcess) bool
+}
+
+// LoginAuthorized implements core.LoginAuthorizer through the Adapter.
+func (s *Session) LoginAuthorized() bool {
+	s.mu.Lock()
+	proc := s.proc
+	s.mu.Unlock()
+	a, ok := s.ad.(loginAuthorizer)
+	return ok && proc != nil && a.LoginAuthorized(proc)
+}
+
 // LoginSubmit implements core.Session.
 func (s *Session) LoginSubmit(ctx context.Context, fields map[string]string) (*core.Step, error) {
 	s.mu.Lock()
