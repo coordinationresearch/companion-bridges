@@ -235,8 +235,12 @@ func (s *xSession) call(ctx context.Context, method, target string, body []byte)
 	s.cookies.UpdateFromResponse(resp)
 	out, err := io.ReadAll(io.LimitReader(resp.Body, core.MaxReadBody+1))
 	resp.Body = io.NopCloser(bytes.NewReader(out)) // xRefusal reads a 403's
-	if code := xRefusal(resp, time.Now()); code != "" {
-		return resp.StatusCode, out, xRefusedFor(code, resp.StatusCode)
+	if _, refused := xRefusal(ctx, resp, time.Now()); refused != nil {
+		var pe *protocol.Error
+		if !errors.As(refused, &pe) {
+			return resp.StatusCode, nil, refused // the read's own stop
+		}
+		return resp.StatusCode, out, xRefusedFor(pe.Code, resp.StatusCode)
 	}
 	if err != nil {
 		return resp.StatusCode, nil, err
