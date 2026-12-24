@@ -92,6 +92,14 @@ func (w WhatsApp) Connector() (bridgev2.NetworkConnector, error) {
 	return conn, nil
 }
 
+// LoginAuthorized implements loginAuthorizer: the phone has linked the device.
+// The connector then connects again for up to 15 seconds before its wait gives
+// the account, and a wait cancelled in that time forgets the device.
+func (WhatsApp) LoginAuthorized(proc bridgev2.LoginProcess) bool {
+	wl, ok := proc.(*connector.WALogin)
+	return ok && wl.LoginComplete.IsSet() && wl.LoginSuccess != nil
+}
+
 // WritesAnyChat is the Owner's decision of 2026-11-22: on WhatsApp the
 // program may send, reply, react and mark read in any Chat the account is
 // in, and start new ones (chats.create). Every other Network keeps the own

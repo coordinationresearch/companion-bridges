@@ -91,6 +91,18 @@ func (c slackConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserL
 // debug level, so a sign-in's first client keeps it off too.
 func (Slack) LogLevel() zerolog.Level { return zerolog.DebugLevel }
 
+// AsksSignOut implements signOutTeller. The connector asks Slack to end a
+// person's session and skips a bot's token.
+func (Slack) AsksSignOut(login *bridgev2.UserLogin) bool {
+	sc, ok := login.Client.(*slack.SlackClient)
+	return ok && sc.Client != nil && sc.IsRealUser
+}
+
+// SignOutFailed implements signOutTeller, with mautrix-slack's own words
+// (SlackClient.LogoutRemote). TestSlackSignOutSaysWhenSlackWasNotTold fails
+// when a new version changes them.
+func (Slack) SignOutFailed() string { return "Failed to send sign out request to Slack" }
+
 // slackConversations is how many conversations a sync lists: all of them.
 // The example's -1 takes the workspace's boot answer as the list, which
 // holds only the DMs open in Slack's sidebar. A positive count lists every

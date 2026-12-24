@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/coordinationresearch/companion-bridges/internal/core"
+	"github.com/coordinationresearch/companion-bridges/internal/protocol"
 	"github.com/coordinationresearch/companion-bridges/internal/store"
 )
 
@@ -219,4 +224,97 @@ func TestSecondProcessOnOneDataFolderExits(t *testing.T) {
 	if matches, _ := filepath.Glob(filepath.Join(dir, "*.db")); len(matches) != 0 {
 		t.Errorf("the second process opened a database: %v", matches)
 	}
+}
+
+// serve takes the Networks that are off as one list. A name the build does
+// not carry is passed on and ignored, so a newer Companion can name it.
+func TestServeTakesTheNetworksThatAreOff(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want []string
+	}{
+		{nil, nil},
+		{[]string{"--off", ""}, nil},
+		{[]string{"--off", "whatsapp"}, []string{"whatsapp"}},
+		{[]string{"--off=whatsapp,x"}, []string{"whatsapp", "x"}},
+		{[]string{"--off", " whatsapp, ,telegraph,"}, []string{"whatsapp", "telegraph"}},
+	} {
+		o, ok := parse("serve", append([]string{"--data", "invented"}, c.args...))
+		if !ok || !slices.Equal(o.off, c.want) {
+			t.Errorf("serve %q: %v, off %q, want %q", c.args, ok, o.off, c.want)
+		}
+	}
+	for name, args := range map[string][]string{"serve": {"--off", "whatsapp"}, "pair": {"--data", "invented", "--off", "whatsapp"}} {
+		if _, ok := parse(name, args); ok {
+			t.Errorf("%s %q was taken", name, args)
+		}
+	}
+	svc, err := core.New(t.TempDir(), core.Build{}, protocol.NewWriter(io.Discard), nil, networks(nil)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	if got := svc.SetOff(0, []string{"telegraph", "whatsapp"}); !slices.Equal(got, []string{"whatsapp"}) {
+		t.Errorf("turned off %q", got)
+	}
+}
+
+// A second serve writes nothing in an account folder, whatever it is told is
+// off: the program that holds the data folder is using those accounts.
+func TestSecondServeLeavesEveryFolderAlone(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	held, err := store.LockDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	for account, mark := range map[string]string{"15550100": "", "15550101": "15550101\npeer: network not told\n", "15550102": "15550102\n"} {
+		folder := filepath.Join(dir, "whatsapp", account)
+		if err := os.MkdirAll(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]string{"bridge.db": "fixture sign-in", "messages.db": "fixture history", "device-keys": "fixture"}
+		if mark != "" {
+			files["kept"] = mark
+		}
+		for name, text := range files {
+			if err := os.WriteFile(filepath.Join(folder, name), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before := tree(t, dir)
+	if code := serve([]string{"--data", dir, "--off", "whatsapp"}); code != exitInUse {
+		t.Errorf("serve on a held folder: exit %d, want %d", code, exitInUse)
+	}
+	if after := tree(t, dir); !maps.Equal(before, after) {
+		t.Errorf("the folder changed from %v to %v", before, after)
+	}
+}
+
+// tree is every path under dir with its mode, time and bytes.
+func tree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		var text []byte
+		if !d.IsDir() {
+			if text, err = os.ReadFile(path); err != nil {
+				return err
+			}
+		}
+		out[path] = fmt.Sprintf("%v %v %q", info.Mode(), info.ModTime(), text)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

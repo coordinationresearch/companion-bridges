@@ -84,6 +84,12 @@ type fakeNet struct {
 	emojiErr error
 	// onEdit, when set, runs as the Network takes an edit, before it answers.
 	onEdit func()
+	// logoutErr is what every Logout answers, and logoutPanics makes one
+	// panic instead.
+	logoutErr    error
+	logoutPanics bool
+	// authorized is what every Session's LoginAuthorized answers.
+	authorized bool
 }
 
 func newFake() *fakeNet { return &fakeNet{steps: make(chan *Step, 4), targets: map[string]string{}} }
@@ -151,6 +157,12 @@ func (f *fakeNet) Open(ctx context.Context, dir string, st *store.Store, sink Si
 	return s, nil
 }
 
+// HoldsSignIn answers for the one file Open reads.
+func (f *fakeNet) HoldsSignIn(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "bridge.db"))
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
 // OpenKept gives a folder with kept history the fake's Handle rule, and the
 // files a test put in its files folder under a message's ID.
 func (f *fakeNet) OpenKept(ctx context.Context, dir string, st *store.Store, account string) (Session, error) {
@@ -206,6 +218,13 @@ func (s *fakeSess) LoginWait(ctx context.Context) (*Step, error) {
 func (s *fakeSess) LoginSubmit(ctx context.Context, fields map[string]string) (*Step, error) {
 	return nil, errors.New("no input steps")
 }
+
+// LoginAuthorized implements LoginAuthorizer as the fake Network is set.
+func (s *fakeSess) LoginAuthorized() bool {
+	s.net.mu.Lock()
+	defer s.net.mu.Unlock()
+	return s.net.authorized
+}
 func (s *fakeSess) LoginCancel() { s.net.note("cancel") }
 func (s *fakeSess) Logout(ctx context.Context) error {
 	s.net.note("logout")
@@ -217,12 +236,16 @@ func (s *fakeSess) Logout(ctx context.Context) error {
 	s.net.mu.Lock()
 	gate, entered := s.net.logoutGate, s.net.logoutEntered
 	s.net.logoutGate = nil
+	err, panics := s.net.logoutErr, s.net.logoutPanics
 	s.net.mu.Unlock()
 	if gate != nil {
 		entered <- struct{}{}
 		<-gate
 	}
-	return nil
+	if panics {
+		panic("the sign-out died here")
+	}
+	return err
 }
 
 func (s *fakeSess) Send(ctx context.Context, chat string, out Outgoing) (*Sent, error) {

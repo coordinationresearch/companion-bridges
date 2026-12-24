@@ -48,6 +48,13 @@ func (r Roam) Connector() (bridgev2.NetworkConnector, error) {
 	return &roam.RoamConnector{Config: r.Config}, nil
 }
 
+// AsksSignOut implements signOutTeller. Roam has no call that ends one
+// client's token, so its own list of sessions still shows the sign-in.
+func (Roam) AsksSignOut(*bridgev2.UserLogin) bool { return false }
+
+// SignOutFailed implements signOutTeller.
+func (Roam) SignOutFailed() string { return "" }
+
 // roamThreadMessages is how many replies of a thread a run of history
 // brings in with the thread's first message, as on Slack.
 const roamThreadMessages = 50

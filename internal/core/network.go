@@ -322,6 +322,25 @@ type Network interface {
 	// account signed out and its keys are gone. The Session answers from the
 	// store and refuses every write, sign-in and fetch. A KeptSession is one.
 	OpenKept(ctx context.Context, dir string, st *store.Store, account string) (Session, error)
+	// HoldsSignIn reports whether an account folder that is not open still
+	// holds what the Network's connector signs in with. It answers true when
+	// it cannot tell, because false lets the program remove what is there.
+	HoldsSignIn(dir string) bool
+}
+
+// SignOutTeller is a Session that knows whether the Network took its
+// sign-out. Logout's nil says less: bridgev2 does not return a connector's
+// failure to reach the Network.
+type SignOutTeller interface {
+	// SignOut is Logout, and reports whether the Network was told.
+	SignOut(ctx context.Context) bool
+}
+
+// LoginAuthorizer is a Session that knows, while LoginWait still waits, that
+// the Network has authorized the sign-in already. A wait cut short then would
+// give no account to sign out, and the Network would go on listing the device.
+type LoginAuthorizer interface {
+	LoginAuthorized() bool
 }
 
 // ErrSignedOut is what a KeptSession answers to anything that needs the

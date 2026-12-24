@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -57,9 +58,9 @@ func buildInfo() core.Build {
 	return core.Build{Version: version, Commit: c, Source: sourceURL}
 }
 
-const usage = `companion-bridges serve --data <dir>   answer JSON lines on stdin and stdout
-companion-bridges pair --data <dir>    sign in to WhatsApp from a terminal by QR code
-companion-bridges --source             print where the source is and the commit built
+const usage = `companion-bridges serve --data <dir> [--off a,b]   answer JSON lines on stdin and stdout; --off names Networks to keep signed out
+companion-bridges pair --data <dir>                sign in to WhatsApp from a terminal by QR code
+companion-bridges --source                         print where the source is and the commit built
 `
 
 func main() {
@@ -93,6 +94,8 @@ func main() {
 type options struct {
 	data     string
 	debugLog string
+	// off names the Networks that are off. serve alone takes it.
+	off []string
 }
 
 func parse(name string, args []string) (options, bool) {
@@ -101,9 +104,18 @@ func parse(name string, args []string) (options, bool) {
 	fs.SetOutput(stderr)
 	fs.StringVar(&o.data, "data", "", "folder that holds sign-ins and history, outside any repository")
 	fs.StringVar(&o.debugLog, "debug-log", "", "file for the libraries' full logs, which hold IDs")
+	var off string
+	if name == "serve" {
+		fs.StringVar(&off, "off", "", "Networks that are off, with commas between: their accounts keep their history and never connect")
+	}
 	if err := fs.Parse(args); err != nil || o.data == "" {
 		fmt.Fprint(stderr, usage)
 		return o, false
+	}
+	for _, network := range strings.Split(off, ",") {
+		if network = strings.TrimSpace(network); network != "" {
+			o.off = append(o.off, network)
+		}
 	}
 	return o, true
 }
@@ -175,6 +187,8 @@ func serve(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// Before any folder opens, so no account on these Networks connects.
+	svc.SetOff(0, o.off)
 	// Accounts connect in the background, so hello answers at once.
 	safe.Go("the start of accounts", func() {
 		if err := svc.Start(ctx); err != nil {

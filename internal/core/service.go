@@ -69,6 +69,10 @@ type Service struct {
 	startDone chan struct{} // closes when Start returns; nil before Start
 	ready     bool          // Start has tried every account folder
 	failed    []failedFolder
+	// unmarked holds the folders whose sign-out began but whose mark could
+	// not be written. They open as history only, even once their Network is
+	// on again, until a mark commits (rv-392840d-526d04ef).
+	unmarked map[string]bool
 	// failedNetworks names each Network whose own folder did not open at
 	// start, so none of its accounts could be listed.
 	failedNetworks []string
@@ -79,6 +83,10 @@ type Service struct {
 	// so none of them sees the folder half way through another.
 	turns map[string]*sync.Mutex
 	bg    sync.WaitGroup
+	// off holds the Networks that are off, and offGen orders the lists that
+	// SetOff was given.
+	off    map[string]bool
+	offGen int64
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -101,6 +109,18 @@ type slot struct {
 	// kept is set for an account that signed out and kept its history. Its
 	// Session is a KeptSession, and it never changes for the slot's life.
 	kept bool
+	// untold is set with kept when the Network was not told of the sign-out.
+	untold bool
+	// loginUses counts what is moving this sign-in on now: requests, and
+	// waitLogin while it waits for the Network, which loginWaiting says.
+	// loginEnded is set for good when the sign-in's Network went off before it
+	// completed. Service.mu guards all three.
+	loginUses    int
+	loginWaiting bool
+	loginEnded   bool
+	// signingOff is set once the account's sign-out for a Network that is off
+	// has begun. Service.mu guards it.
+	signingOff bool
 
 	mu    sync.Mutex
 	state string
@@ -115,6 +135,9 @@ type slot struct {
 	lastStep    *Step
 	progressAt  time.Time
 	closed      bool
+	// signedOff is set once the account is signed out here. A connector still
+	// busy with its own sign-out then changes the account's state no more.
+	signedOff bool
 	// holding is set while the slot's account is not known: a sign-in whose
 	// Network may have completed before the program has settled it. What the
 	// Network sends meanwhile waits in held, and is sent with the account once
@@ -150,7 +173,7 @@ func New(dataDir string, build Build, out *protocol.Writer, logw io.Writer, netw
 	s := &Service{
 		dataDir: dataDir, build: build, journal: journal, writes: writes, out: out, log: logw,
 		checks:   checkBook{writes: writes},
-		networks: map[string]Network{}, logins: map[string]*slot{}, starting: map[string]bool{}, opening: map[string]bool{}, turns: map[string]*sync.Mutex{}, stop: make(chan struct{}),
+		networks: map[string]Network{}, off: map[string]bool{}, logins: map[string]*slot{}, starting: map[string]bool{}, opening: map[string]bool{}, turns: map[string]*sync.Mutex{}, stop: make(chan struct{}),
 	}
 	for _, n := range networks {
 		s.networks[n.Name()] = n
@@ -437,11 +460,14 @@ func (s *Service) settleAside(base, folder string, homes map[string]string) {
 		home = filepath.Join(base, account)
 	}
 	if _, err := os.Stat(home); err != nil {
-		if err := os.WriteFile(filepath.Join(dir, keptFile), []byte(account+"\n"), 0o600); err != nil {
+		m, err := readMark(dir)
+		if err == nil {
+			err = writeMark(dir, account, m.untold)
+		}
+		if err != nil {
 			s.logf("a folder set aside could not be marked")
 			return
 		}
-		os.Chmod(filepath.Join(dir, keptFile), 0o600)
 		if removeKeys(dir) != nil || renameDir(dir, home) != nil {
 			s.logf("a folder set aside could not be kept")
 		}
@@ -556,10 +582,11 @@ func validAccount(a string) bool {
 	return true
 }
 
-// isKept reports whether an account folder holds only kept history.
+// isKept reports whether the program marked an account folder as one that
+// holds only kept history.
 func isKept(dir string) bool {
-	_, err := os.Stat(filepath.Join(dir, keptFile))
-	return err == nil
+	m, err := readMark(dir)
+	return err == nil && m.kept
 }
 
 // keptNames are the only entries a folder with kept history holds: the
@@ -584,7 +611,7 @@ func removeKeys(dir string) error {
 		if keptNames[e.Name()] {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil && first == nil {
+		if err := removeKey(filepath.Join(dir, e.Name())); err != nil && first == nil {
 			first = err
 		}
 	}
@@ -618,26 +645,24 @@ func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, err
 	if err := store.EnsureDir(dir); err != nil {
 		return nil, err
 	}
-	kept := isKept(dir)
-	if kept {
-		// A sign-out stopped before it removed the keys finishes here, before
-		// anything opens.
-		if err := removeKeys(dir); err != nil {
-			return nil, err
-		}
+	// A sign-out stopped before it removed the keys finishes here, and an
+	// account whose Network is off is signed out here, before anything opens.
+	m, fresh, err := s.settleMark(network, dir)
+	if err != nil {
+		return nil, err
 	}
+	kept := m.kept
 	st, err := store.Open(filepath.Join(dir, "messages.db"))
 	if err != nil {
 		return nil, err
 	}
-	sl := &slot{svc: s, network: network, dir: dir, st: st, state: StateSignedOut, kept: kept}
+	sl := &slot{svc: s, network: network, dir: dir, st: st, state: StateSignedOut, kept: kept, untold: m.untold}
 	// A settled folder is named after its account, so events sent while the
 	// Session opens already carry it.
 	if base := filepath.Base(dir); !strings.HasPrefix(base, ".") {
 		sl.account = base
 	} else if kept {
-		text, _ := os.ReadFile(filepath.Join(dir, markerFile))
-		sl.account = strings.TrimSpace(string(text))
+		sl.account = folderAccount(dir)
 	}
 	sl.holding = sl.account == ""
 	var sess Session
@@ -681,9 +706,15 @@ func (s *Service) openSlot(ctx context.Context, network, dir string) (*slot, err
 		}
 	}
 	s.slots = append(s.slots, sl)
+	// The Network may have gone off while the Session opened. A sign-in that
+	// names no account yet is loginStart's to end.
+	s.signOutIfOff(sl)
 	s.mu.Unlock()
 	if account != "" {
 		sl.release()
+	}
+	if fresh {
+		s.emit(network, accountID(network, account), "account.state", keptState(sl.untold))
 	}
 	return sl, nil
 }
@@ -746,7 +777,14 @@ func (sl *slot) close() {
 }
 
 func (s *Service) dropSlot(sl *slot) {
+	s.unlist(sl)
+	sl.close()
+}
+
+// unlist takes a slot off the lists of open accounts and running sign-ins.
+func (s *Service) unlist(sl *slot) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	for i, other := range s.slots {
 		if other == sl {
 			s.slots = append(s.slots[:i], s.slots[i+1:]...)
@@ -758,8 +796,6 @@ func (s *Service) dropSlot(sl *slot) {
 			delete(s.logins, id)
 		}
 	}
-	s.mu.Unlock()
-	sl.close()
 }
 
 // Close stops every Session. It first waits for a Start that is still
@@ -1205,6 +1241,10 @@ func (sl *slot) State(state, code string) {
 	defer safe.Catch("an event from the Network")
 	code = FixedStateCode(code)
 	sl.mu.Lock()
+	if sl.signedOff {
+		sl.mu.Unlock()
+		return
+	}
 	same := sl.state == state && sl.code == code
 	sl.state, sl.code = state, code
 	sl.mu.Unlock()
@@ -1319,7 +1359,7 @@ func decode(params json.RawMessage, into any) error {
 // and lets a text send nobody pressed into a message request too.
 var Features = []string{"chats.list.left", "react.custom", "unreact.emoji", "send.pressed"}
 
-var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "chats.leave", "chats.mute", "chats.tag", "file.get", "events.since", "shutdown"}
+var Methods = []string{"hello", "accounts", "login.start", "login.submit", "login.cancel", "logout", "history.delete", "chats.list", "chats.get", "messages.page", "messages.get", "send", "send.status", "react", "unreact", "edit", "delete", "markRead", "contacts.check", "network.read", "chats.create", "chats.leave", "chats.mute", "chats.tag", "file.get", "networks.off", "events.since", "shutdown"}
 
 // Handle answers one request.
 func (s *Service) Handle(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -1374,6 +1414,8 @@ func (s *Service) Handle(ctx context.Context, method string, params json.RawMess
 		return s.chatsTag(ctx, params)
 	case "file.get":
 		return s.fileGet(ctx, params)
+	case "networks.off":
+		return s.networksOff(params)
 	case "events.since":
 		return s.eventsSince(params)
 	case "shutdown":
@@ -1429,6 +1471,10 @@ type accountOut struct {
 	Messages int    `json:"messages"`
 	// History is true for an account that signed out and kept its history.
 	History bool `json:"history,omitempty"`
+	// Untold is true for such an account that was signed out because its
+	// Network is off, when the Network was not told and may still list the
+	// sign-in.
+	Untold bool `json:"untold,omitempty"`
 	// The account's own profile, when its Network gave one (Profile): its
 	// name, username, phone number and email, and Avatar, its picture's
 	// opaque name for file.get with account and avatar. Each is absent when
@@ -1445,7 +1491,7 @@ type accountOut struct {
 
 func (sl *slot) accountOut(ctx context.Context) accountOut {
 	sl.mu.Lock()
-	out := accountOut{ID: accountID(sl.network, sl.account), Network: sl.network, Account: sl.account, State: sl.state, Code: sl.code, Folder: sl.dir, History: sl.kept}
+	out := accountOut{ID: accountID(sl.network, sl.account), Network: sl.network, Account: sl.account, State: sl.state, Code: sl.code, Folder: sl.dir, History: sl.kept, Untold: sl.untold}
 	sl.mu.Unlock()
 	if own := sl.sess.OwnChats(); len(own) > 0 {
 		out.OwnChat = chatID(sl.network, out.Account, own[0])
@@ -1518,6 +1564,10 @@ func (s *Service) loginStart(ctx context.Context, params json.RawMessage) (any, 
 	// claim, two calls at once would both pass the check before either
 	// was listed.
 	s.mu.Lock()
+	if s.off[p.Network] {
+		s.mu.Unlock()
+		return nil, protocol.Err(protocol.CodeUnknownNetwork)
+	}
 	if s.starting[p.Network] {
 		s.mu.Unlock()
 		return nil, protocol.Err(protocol.CodeLoginRunning)
@@ -1541,6 +1591,9 @@ func (s *Service) loginStart(ctx context.Context, params json.RawMessage) (any, 
 	sl, err := s.openSlot(context.WithoutCancel(ctx), p.Network, dir)
 	if err != nil {
 		os.RemoveAll(dir)
+		if errors.Is(err, errNetworkOff) {
+			return nil, protocol.Err(protocol.CodeUnknownNetwork)
+		}
 		return nil, protocol.Err(protocol.CodeLoginFailed)
 	}
 	loginCtx, cancel := context.WithCancel(context.Background())
@@ -1548,7 +1601,13 @@ func (s *Service) loginStart(ctx context.Context, params json.RawMessage) (any, 
 	sl.loginID, sl.loginCancel = loginID, cancel
 	sl.mu.Unlock()
 	s.mu.Lock()
+	if s.off[p.Network] {
+		s.mu.Unlock()
+		s.abandonLogin(sl)
+		return nil, protocol.Err(protocol.CodeUnknownNetwork)
+	}
 	s.logins[loginID] = sl
+	sl.loginUses++
 	s.mu.Unlock()
 	step, err := sl.sess.LoginStart(loginCtx, p.Flow)
 	if err != nil {
@@ -1558,8 +1617,8 @@ func (s *Service) loginStart(ctx context.Context, params json.RawMessage) (any, 
 	if err := s.afterStep(sl, step); err != nil {
 		return nil, err
 	}
-	if step.Waits {
-		s.background(func() { s.waitLogin(loginCtx, sl) })
+	if err := s.goOn(loginCtx, sl, step); err != nil {
+		return nil, err
 	}
 	return map[string]any{"login": loginID, "step": s.stepOut(sl, step)}, nil
 }
@@ -1576,6 +1635,8 @@ func (s *Service) stepOut(sl *slot, step *Step) map[string]any {
 
 // afterStep settles a complete step: the folder is marked with its account,
 // and then an older folder for the same account is moved aside and removed.
+// The caller has the sign-in in use (loginUses), so SetOff leaves it alone. A
+// sign-in whose Network went off before it completed is refused here.
 func (s *Service) afterStep(sl *slot, step *Step) error {
 	if step.Type != StepComplete {
 		return nil
@@ -1584,10 +1645,25 @@ func (s *Service) afterStep(sl *slot, step *Step) error {
 		s.abandonLogin(sl)
 		return protocol.Err(protocol.CodeLoginFailed)
 	}
+	if s.endedByOff(sl) {
+		return s.refuseSignIn(sl)
+	}
 	// From here to the end the account's folders do not change under a
 	// sign-out or a history.delete of the same account.
-	defer s.takeTurn(sl.network, step.Account)()
-	return s.completeSignIn(sl, step)
+	release := s.takeTurn(sl.network, step.Account)
+	s.mu.Lock()
+	running, ended := s.logins[sl.loginID] == sl, sl.loginEnded
+	s.mu.Unlock()
+	if running && !ended {
+		defer release()
+		return s.completeSignIn(sl, step)
+	}
+	release()
+	if running {
+		// The Network went off while the turn was another's.
+		return s.refuseSignIn(sl)
+	}
+	return protocol.Err(protocol.CodeLoginFailed)
 }
 
 // completeSignIn is afterStep for a complete step with a good account name.
@@ -1599,7 +1675,7 @@ func (s *Service) completeSignIn(sl *slot, step *Step) error {
 	// out before anything is marked, and the folder stays as it was.
 	if s.folderNotOpen(sl, step.Account) {
 		s.logf("a sign-in was refused because the account's folder is not open")
-		sl.sess.Logout(context.Background())
+		askLogout(sl.sess)
 		s.abandonLogin(sl)
 		return protocol.Err(protocol.CodeFolderDidNotOpen)
 	}
@@ -1655,7 +1731,7 @@ func (s *Service) completeSignIn(sl *slot, step *Step) error {
 			if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 				s.logf("an undone sign-in could not be unmarked")
 			}
-			sl.sess.Logout(context.Background())
+			askLogout(sl.sess)
 			// The old folders open again before the sign-in leaves the list,
 			// so a caller that sees it end finds the account listed.
 			for _, d := range dropped {
@@ -1679,6 +1755,9 @@ func (s *Service) completeSignIn(sl *slot, step *Step) error {
 	sl.release()
 	s.mu.Lock()
 	delete(s.logins, sl.loginID)
+	// SetOff does not touch a sign-in in use, so one whose Network went off
+	// while it was completing is signed out from here.
+	s.signOutIfOff(sl)
 	s.mu.Unlock()
 	return nil
 }
@@ -1739,6 +1818,9 @@ func (s *Service) abandonLogin(sl *slot) {
 	}
 }
 
+// waitLogin waits for the Network to move a sign-in on. It has the sign-in
+// in use from goOn until the sign-in stops waiting, completes or fails, so
+// what SetOff ends meanwhile ends here.
 func (s *Service) waitLogin(ctx context.Context, sl *slot) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -1753,7 +1835,16 @@ func (s *Service) waitLogin(ctx context.Context, sl *slot) {
 	for {
 		step, err := sl.sess.LoginWait(ctx)
 		if err != nil {
-			if ctx.Err() == nil {
+			// Read before endedByOff: a wait that SetOff cut short is one it
+			// had ended first.
+			cancelled := ctx.Err() != nil
+			if s.endedByOff(sl) {
+				if err := s.doneLogin(sl); err != nil {
+					s.loginFailed(sl, sl.loginID, protocol.CodeOf(err))
+				}
+				return
+			}
+			if !cancelled {
 				sl.svc.emit(sl.network, "", "login.step", map[string]any{"login": sl.loginID, "step": Step{Type: StepFailed}})
 				s.abandonLogin(sl)
 			}
@@ -1762,8 +1853,20 @@ func (s *Service) waitLogin(ctx context.Context, sl *slot) {
 		if err := s.afterStep(sl, step); err != nil {
 			// code says why the program refused a sign-in the Network had
 			// completed. It is one of the fixed answer codes.
-			sl.svc.emit(sl.network, "", "login.step", map[string]any{"login": sl.loginID, "step": Step{Type: StepFailed}, "code": protocol.CodeOf(err)})
+			s.loginFailed(sl, sl.loginID, protocol.CodeOf(err))
 			return
+		}
+		if step.Type != StepComplete {
+			if !step.Waits {
+				if err := s.doneLogin(sl); err != nil {
+					s.loginFailed(sl, sl.loginID, protocol.CodeOf(err))
+					return
+				}
+			} else if s.endedByOff(sl) {
+				// The next wait is cut short (endWait), or brings the account
+				// of a sign-in that the Network has authorized already.
+				continue
+			}
 		}
 		sl.emit("login.step", map[string]any{"login": sl.loginID, "step": s.stepOut(sl, step)})
 		if step.Type == StepComplete || !step.Waits {
@@ -1790,7 +1893,7 @@ func (s *Service) loginSubmit(ctx context.Context, params json.RawMessage) (any,
 	if err := decode(params, &p); err != nil {
 		return nil, err
 	}
-	sl, err := s.loginSlot(p.Login)
+	sl, err := s.useLogin(p.Login)
 	if err != nil {
 		return nil, err
 	}
@@ -1808,12 +1911,14 @@ func (s *Service) loginSubmit(ctx context.Context, params json.RawMessage) (any,
 	if err := s.afterStep(sl, step); err != nil {
 		return nil, err
 	}
+	var loginCtx context.Context
 	if step.Waits {
 		sl.mu.Lock()
-		loginCtx, cancel := context.WithCancel(context.Background())
-		sl.loginCancel = cancel
+		loginCtx, sl.loginCancel = context.WithCancel(context.Background())
 		sl.mu.Unlock()
-		s.background(func() { s.waitLogin(loginCtx, sl) })
+	}
+	if err := s.goOn(loginCtx, sl, step); err != nil {
+		return nil, err
 	}
 	return map[string]any{"login": p.Login, "step": s.stepOut(sl, step)}, nil
 }
@@ -1827,12 +1932,12 @@ func (s *Service) loginCancel(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	sl.mu.Lock()
-	cancel := sl.loginCancel
-	sl.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if s.endedByOff(sl) {
+		// Its Network went off and it is ending. Closed under that, a device
+		// the Network has just authorized would not be signed out.
+		return map[string]any{}, nil
 	}
+	stopWait(sl)
 	s.abandonLogin(sl)
 	return map[string]any{}, nil
 }
@@ -1870,39 +1975,63 @@ func (s *Service) logout(ctx context.Context, params json.RawMessage) (any, erro
 		// Already signed out. Its history goes only by history.delete.
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	logoutErr := sl.sess.Logout(context.WithoutCancel(ctx))
+	told := askLogout(sl.sess)
+	// The mark never says untold here: network_told answers the one who asked.
+	s.finishSignOut(ctx, sl, false, false)
+	return map[string]any{"network_told": told}, nil
+}
+
+// finishSignOut closes an account whose Session has signed out and keeps its
+// history. off says that it was signed out because its Network is off, and
+// untold is recorded with it. The caller holds the account's turn.
+func (s *Service) finishSignOut(ctx context.Context, sl *slot, off, untold bool) {
 	account := sl.accountName()
-	s.dropSlot(sl)
-	// The account's write keys stay in writes.db without what they answered,
-	// so a key from before still never runs twice if the account comes back.
-	if err := s.writes.ForgetResults(sl.network, account); err != nil {
-		s.logf("the answers of old writes were not removed")
+	sl.mu.Lock()
+	sl.signedOff = true
+	sl.mu.Unlock()
+	s.unlist(sl)
+	if !endsWithin(signOutCloseWait, "the close of an account", sl.close) {
+		// The bridge is still stopping. Its store closes after it, as at the
+		// program's exit, and the history opens beside it.
+		s.logf("a signed-out account's connection is still closing")
 	}
+	s.forgetAnswers(sl.network, account)
 	if filepath.Dir(sl.dir) == filepath.Join(s.dataDir, sl.network) {
-		s.keepHistory(ctx, sl.network, account, sl.dir)
+		s.keepHistory(ctx, sl.network, account, sl.dir, off, untold)
 	}
-	if logoutErr != nil {
-		return map[string]any{"network_told": false}, nil
-	}
-	return map[string]any{"network_told": true}, nil
 }
 
 // keepHistory turns a signed-out account's folder into one that holds only
 // its history, and opens it again so its reads answer. The mark goes first:
 // a stop before the keys are gone leaves a folder that the next start
 // finishes, and never one that opens as signed in.
-func (s *Service) keepHistory(ctx context.Context, network, account, dir string) {
+//
+// A mark that cannot be written: on a Network that is off (off) the account
+// goes on as at a start, where openSlot's settleMark keeps the keys, opens
+// only the history and leaves the rest to the next start. After a logout the
+// keys go all the same.
+func (s *Service) keepHistory(ctx context.Context, network, account, dir string, off, untold bool) {
 	id := accountID(network, account)
-	if err := os.WriteFile(filepath.Join(dir, keptFile), []byte(account+"\n"), 0o600); err != nil {
-		// The keys still go, and the history stays where it is. With no mark
-		// the folder is listed as one that did not open.
+	marked := writeMark(dir, account, untold) == nil
+	if !marked {
 		s.logf("a signed-out account's history could not be marked")
+	}
+	if !marked && off {
+		s.mu.Lock()
+		if s.unmarked == nil {
+			s.unmarked = map[string]bool{}
+		}
+		s.unmarked[dir] = true
+		s.mu.Unlock()
+	}
+	if !marked && !off {
+		// The history stays where it is. With no mark the folder is listed as
+		// one that did not open.
 		removeKeys(dir)
 		s.failOpen(network, account, dir)
 		return
 	}
-	os.Chmod(filepath.Join(dir, keptFile), 0o600)
-	if _, err := s.openSlot(context.WithoutCancel(ctx), network, dir); err != nil {
+	if _, err := s.openSlot(context.WithoutCancel(ctx), network, dir); err != nil && !errors.Is(err, errClosed) {
 		// openSlot removes the keys before anything else, so a failure here
 		// is in the history. It is listed as a folder that did not open and
 		// tried again at the next start.
@@ -1910,7 +2039,19 @@ func (s *Service) keepHistory(ctx context.Context, network, account, dir string)
 		s.failOpen(network, account, dir)
 		return
 	}
-	s.emit(network, id, "account.state", map[string]any{"state": StateSignedOut, "code": StateCodeNone, "history": true})
+	if marked {
+		s.emit(network, id, "account.state", keptState(untold))
+	}
+}
+
+// keptState is the account.state event of an account signed out with its
+// history kept.
+func keptState(untold bool) map[string]any {
+	data := map[string]any{"state": StateSignedOut, "code": StateCodeNone, "history": true}
+	if untold {
+		data["untold"] = true
+	}
+	return data
 }
 
 // failOpen lists an account whose folder did not open, as Start does.
@@ -1972,7 +2113,9 @@ func (s *Service) historyDelete(params json.RawMessage) (any, error) {
 	} else {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
-	if filepath.Dir(dir) != filepath.Join(s.dataDir, p.Network) || !isKept(dir) {
+	// A slot can be kept with no mark on the drive, when the mark of a Network
+	// that is off could not be written.
+	if filepath.Dir(dir) != filepath.Join(s.dataDir, p.Network) {
 		return nil, protocol.Err(protocol.CodeBadRequest)
 	}
 	// The account's events go first: they hold the same messages, and
@@ -2224,7 +2367,7 @@ func (s *Service) messagesPage(ctx context.Context, params json.RawMessage) (any
 	}
 	limit := clamp(p.Limit, 50, 500)
 	fetched := false
-	if p.Older && sl.kept {
+	if p.Older && s.signedOut(sl) {
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
 	// A Chat the account left answers from the store: asking the Network
@@ -2505,8 +2648,7 @@ func (s *Service) writeGated(method, chatParam, key string, gate, check func(sl 
 	if err != nil {
 		return nil, err
 	}
-	if sl.kept {
-		// Signed out with its history kept: nothing can reach the Network.
+	if s.signedOut(sl) {
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
 	if err := gate(sl, chat); err != nil {
@@ -2523,6 +2665,11 @@ func (s *Service) writeGated(method, chatParam, key string, gate, check func(sl 
 		if err := check(sl, chat); err != nil {
 			return nil, err
 		}
+	}
+	// Asked again last: the gate and the check can take a while, and the
+	// Network may have gone off since. A write refused here leaves no key.
+	if s.signedOut(sl) {
+		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
 	w, started, err := s.writes.Begin(sl.network, account, key, method, chat)
 	if err != nil {
@@ -2547,6 +2694,7 @@ func (s *Service) writeGated(method, chatParam, key string, gate, check func(sl 
 	default:
 		// Outcome unknown: the key stays started, which reads as unsure.
 	}
+	s.forgetIfSignedOut(sl, account)
 	w, err = s.writes.Get(sl.network, account, key)
 	if err != nil {
 		return nil, err
@@ -3145,7 +3293,7 @@ func (s *Service) fileGet(ctx context.Context, params json.RawMessage) (any, err
 	if err := store.EnsureDir(dir); err != nil {
 		return nil, err
 	}
-	path, err := sl.sess.File(ctx, *m, dir)
+	path, err := sl.file(ctx, *m, dir)
 	if errors.Is(err, ErrSignedOut) {
 		// A file that was not fetched before the sign-out cannot be now.
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
@@ -3273,7 +3421,7 @@ func fetchAvatar(ctx context.Context, sl *slot, chat, uri string) (any, error) {
 	if err := store.EnsureDir(dir); err != nil {
 		return nil, err
 	}
-	path, err := sl.sess.File(ctx, store.Message{Chat: chat, File: &store.File{URI: uri}}, dir)
+	path, err := sl.file(ctx, store.Message{Chat: chat, File: &store.File{URI: uri}}, dir)
 	if errors.Is(err, ErrSignedOut) {
 		return nil, protocol.Err(protocol.CodeNotSignedIn)
 	}
