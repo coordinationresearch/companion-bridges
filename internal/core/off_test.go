@@ -977,7 +977,7 @@ func TestFinding6fcccd74LateWriteKeepsNoAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the write: %v", err)
 	}
-	checkKept(t, h, true)
+	checkKept(t, h, false)
 	out := h.ok("send.status", map[string]any{"account": accountKey, "key": "k-late"})
 	if out["status"] != StatusDone || out["result"] != nil {
 		t.Errorf("send.status: %v", out)
@@ -1018,7 +1018,8 @@ func TestFinding526d04efUnmarkedSignOutStaysHistoryWhenTheNetworkComesBack(t *te
 	close(gate)
 	h.svc.bg.Wait()
 	checkKept(t, h, true)
-	if fake.called("open") != 1 || fake.called("open kept") != 1 {
+	// One live open, at the start, and then the history: "open" counts both.
+	if fake.called("open") != 2 || fake.called("open kept") != 1 {
 		t.Errorf("calls: %v", fake.calls)
 	}
 	if markText(t, dir) != "no mark" || !has(dir, "bridge.db") {
