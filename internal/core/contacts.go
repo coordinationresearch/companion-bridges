@@ -561,6 +561,7 @@ func (s *Service) chatsCreate(ctx context.Context, params json.RawMessage) (any,
 	default:
 		// Outcome unknown: the key stays started, which reads as unsure.
 	}
+	s.forgetIfSignedOut(sl, account)
 	w, err = s.writes.Get(sl.network, account, p.Key)
 	if err != nil {
 		return nil, err

@@ -963,3 +963,65 @@ func TestAsideKeepsUntold(t *testing.T) {
 	checkKept(t, h, true)
 	must(t, store.EnsureDir(dir))
 }
+
+// Finding 6fcccd74: a write running when its Network goes off, and finishing
+// after the sign-out cleared the answers, doesn't put its answer back.
+func TestFinding6fcccd74LateWriteKeepsNoAnswer(t *testing.T) {
+	dir, fake := withKeys(t)
+	h := startOff(t, dir, fake)
+	_, err := h.svc.write("send", ownChatID, "k-late", nil, func(*slot, string) (any, error) {
+		networksOff(h, 1, "fake")
+		h.svc.bg.Wait()
+		return map[string]any{"message": "m-late"}, nil
+	})
+	if err != nil {
+		t.Fatalf("the write: %v", err)
+	}
+	checkKept(t, h, true)
+	out := h.ok("send.status", map[string]any{"account": accountKey, "key": "k-late"})
+	if out["status"] != StatusDone || out["result"] != nil {
+		t.Errorf("send.status: %v", out)
+	}
+}
+
+// Finding d8d08fcf: the mark's rename is synced before a key goes. When the
+// folder can't be synced the mark counts as not written: the keys stay.
+func TestFindingD8d08fcfMarkIsSyncedBeforeTheKeysGo(t *testing.T) {
+	var synced []string
+	orig := syncDir
+	t.Cleanup(func() { syncDir = orig })
+	syncDir = func(dir string) error {
+		synced = append(synced, filepath.Base(dir))
+		return errors.New("fixture")
+	}
+	dir, fake := withKeys(t)
+	h := startOff(t, dir, fake, "fake")
+	checkKept(t, h, true)
+	if len(synced) == 0 || !has(dir, "bridge.db") || !has(dir, "device-keys") {
+		t.Errorf("synced %v, %v", synced, folderNames(t, accountDir(dir)))
+	}
+}
+
+// Finding 526d04ef: a sign-out whose mark could not be written keeps the
+// account history only, even when the Network is turned back on before the
+// history opens, until a mark commits.
+func TestFinding526d04efUnmarkedSignOutStaysHistoryWhenTheNetworkComesBack(t *testing.T) {
+	dir, fake := withKeys(t)
+	gate, entered := make(chan struct{}), make(chan struct{}, 1)
+	fake.logoutGate, fake.logoutEntered = gate, entered
+	h := startOff(t, dir, fake)
+	replaceMark = func(string, string) error { return errors.New("fixture") }
+	t.Cleanup(func() { replaceMark = os.Rename })
+	networksOff(h, 1, "fake")
+	<-entered
+	networksOff(h, 2)
+	close(gate)
+	h.svc.bg.Wait()
+	checkKept(t, h, true)
+	if fake.called("open") != 1 || fake.called("open kept") != 1 {
+		t.Errorf("calls: %v", fake.calls)
+	}
+	if markText(t, dir) != "no mark" || !has(dir, "bridge.db") {
+		t.Errorf("mark %q, %v", markText(t, dir), folderNames(t, accountDir(dir)))
+	}
+}

@@ -69,6 +69,10 @@ type Service struct {
 	startDone chan struct{} // closes when Start returns; nil before Start
 	ready     bool          // Start has tried every account folder
 	failed    []failedFolder
+	// unmarked holds the folders whose sign-out began but whose mark could
+	// not be written. They open as history only, even once their Network is
+	// on again, until a mark commits (rv-392840d-526d04ef).
+	unmarked map[string]bool
 	// failedNetworks names each Network whose own folder did not open at
 	// start, so none of its accounts could be listed.
 	failedNetworks []string
@@ -2012,6 +2016,14 @@ func (s *Service) keepHistory(ctx context.Context, network, account, dir string,
 	if !marked {
 		s.logf("a signed-out account's history could not be marked")
 	}
+	if !marked && off {
+		s.mu.Lock()
+		if s.unmarked == nil {
+			s.unmarked = map[string]bool{}
+		}
+		s.unmarked[dir] = true
+		s.mu.Unlock()
+	}
 	if !marked && !off {
 		// The history stays where it is. With no mark the folder is listed as
 		// one that did not open.
@@ -2682,6 +2694,7 @@ func (s *Service) writeGated(method, chatParam, key string, gate, check func(sl 
 	default:
 		// Outcome unknown: the key stays started, which reads as unsure.
 	}
+	s.forgetIfSignedOut(sl, account)
 	w, err = s.writes.Get(sl.network, account, key)
 	if err != nil {
 		return nil, err

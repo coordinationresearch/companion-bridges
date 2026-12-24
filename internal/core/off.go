@@ -137,6 +137,22 @@ func writeMark(dir, account string, untold bool) error {
 	}
 	if err != nil {
 		os.Remove(temp)
+		return err
+	}
+	// The rename is synced too, before any key goes: a crash must never keep
+	// a key's removal and lose the mark (rv-392840d-d8d08fcf).
+	return syncDir(dir)
+}
+
+// syncDir flushes a folder's entries, such as a rename in it, to the drive.
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if closeErr := d.Close(); err == nil {
+		err = closeErr
 	}
 	return err
 }
@@ -163,7 +179,7 @@ func (s *Service) settleMark(network, dir string) (m mark, fresh bool, err error
 		s.forgetAnswers(network, folderAccount(dir))
 		return m, false, removeKeys(dir)
 	}
-	off := s.isOff(network)
+	off := s.isOff(network) || s.isUnmarked(dir)
 	if !off {
 		if !m.asked {
 			return mark{}, false, nil
@@ -190,7 +206,18 @@ func (s *Service) settleMark(network, dir string) (m mark, fresh bool, err error
 			return m, true, nil
 		}
 	}
+	s.mu.Lock()
+	delete(s.unmarked, dir)
+	s.mu.Unlock()
 	return m, true, removeKeys(dir)
+}
+
+// isUnmarked reports whether a folder's sign-out began and its mark is still
+// to be written.
+func (s *Service) isUnmarked(dir string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unmarked[dir]
 }
 
 // folderAccount is the account a folder belongs to: its own name, or for a
@@ -393,6 +420,16 @@ func endsWithin(limit time.Duration, where string, fn func()) bool {
 func (s *Service) forgetAnswers(network, account string) {
 	if err := s.writes.ForgetResults(network, account); err != nil {
 		s.logf("the answers of old writes were not removed")
+	}
+}
+
+// forgetIfSignedOut drops the answer a write stored after its account began
+// signing out. A write the sign-out didn't wait for can finish after the
+// sign-out cleared the answers, and must not put one back
+// (rv-392840d-6fcccd74).
+func (s *Service) forgetIfSignedOut(sl *slot, account string) {
+	if s.signedOut(sl) {
+		s.forgetAnswers(sl.network, account)
 	}
 }
 
