@@ -1217,7 +1217,11 @@ followers you know this way (Companion's ADR 0713, OS-4).
   | `rate_limited` | a 429 from the site (a script's 429 is `http_429`) |
   | `token_deleted` | the answer deletes `auth_token` |
   | `to_sign_in`, `to_checkpoint` | a redirect that answers `not_signed_in` or `checkpoint` |
-  | `no_script` | `/home` names no main script |
+  | `no_script_other_host` | `/home` names its main script on a host other than `abs.twimg.com` |
+  | `no_script_relative` | `/home` names its main script by a relative path |
+  | `no_script_small` | `/home` names no main script and is under 20 KB |
+  | `no_script_no_client` | `/home` is 20 KB or more and `client-web` is nowhere in it |
+  | `no_script` | `/home` names no main script the program can read, and none of the four above fits |
   | `no_query_id` | the scripts loaded and none names the operation |
   | `not_json`, `graphql_errors` | a 2xx whose body is no JSON, or holds GraphQL errors and no data |
 

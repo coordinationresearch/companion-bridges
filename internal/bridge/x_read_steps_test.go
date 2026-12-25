@@ -146,7 +146,7 @@ func TestXReadNamesTheFailedLookupStep(t *testing.T) {
 		{"x_home_page_body_cut", home, cutBody, ""},
 		{"x_home_page_no_answer", home, dropped, ""},
 		{"x_home_page_too_large", home, answerBody(strings.Repeat("a", xScriptMost+1)), ""},
-		{"x_home_page_no_script", home, answerBody("<html></html>"), ""},
+		{"x_home_page_no_script_small", home, answerBody("<html></html>"), ""},
 		{"x_main_script_http_404", xMainPath, answerStatus(http.StatusNotFound), ""},
 		{"x_main_script_http_429", xMainPath, answerStatus(http.StatusTooManyRequests), ""},
 		{"x_main_script_body_cut", xMainPath, cutBody, ""},
@@ -162,6 +162,60 @@ func TestXReadNamesTheFailedLookupStep(t *testing.T) {
 			wantStep(t, err, c.step, c.code)
 			if n := len(site.apiSeen()); n != 0 {
 				t.Errorf("X's API was asked %d times", n)
+			}
+		})
+	}
+}
+
+// xPageOf is an invented signed-in page past xPageSmall that holds body.
+func xPageOf(body string) string {
+	return "<html>" + strings.Repeat("<p>fixture</p>", xPageSmall/10) + body + "</html>"
+}
+
+// A signed-in page with no main script the read takes says which way it went
+// missing, and nothing is fetched from what the page named instead.
+func TestXReadNamesHowTheMainScriptWentMissing(t *testing.T) {
+	const script = "/responsive-web/client-web/main.fixture1.js"
+	for _, c := range []struct{ name, page, step string }{
+		{"another host", xPageOf(`<script src="https://cdn.example` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host, a small page", `<script src="https://cdn.example` + script + `"></script>`, "x_home_page_no_script_other_host"},
+		{"another host, no scheme", xPageOf(`<script src="//cdn.example` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host, a longer path", xPageOf(`<script src="https://cdn.example/fixture` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"a host that ends as X's does", xPageOf(`<script src="https://not-abs.twimg.com` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host beside a relative path", xPageOf(`<script src="` + script + `"></script><link href="https://cdn.example` + script + `">`), "x_home_page_no_script_other_host"},
+		{"a relative path", xPageOf(`<script src="` + script + `"></script>`), "x_home_page_no_script_relative"},
+		{"a relative path, no quotes", xPageOf(`<script src=` + script + `></script>`), "x_home_page_no_script_relative"},
+		{"a relative path, a small page", `<script src=".` + script + `"></script>`, "x_home_page_no_script_relative"},
+		{"a path relative to the page", xPageOf(`<script src="responsive-web/client-web/main.fixture1.js"></script>`), "x_home_page_no_script_relative"},
+		{"a path relative to the page, no quotes", xPageOf(`<script src=responsive-web/client-web/main.fixture1.js></script>`), "x_home_page_no_script_relative"},
+		{"a relative path with an empty segment", xPageOf(`<script src="/fixture/` + script + `"></script>`), "x_home_page_no_script_relative"},
+		{"another folder that ends as the client's does", xPageOf(`<script src="not-responsive-web/client-web/main.fixture1.js"></script>`), "x_home_page_no_script"},
+		{"X's host with its port", xPageOf(`<script src="https://abs.twimg.com:443` + script + `"></script>`), "x_home_page_no_script"},
+		{"X's host with its port, no scheme", xPageOf(`<script src="//abs.twimg.com:443` + script + `"></script>`), "x_home_page_no_script"},
+		{"another host with a port", xPageOf(`<script src="https://cdn.example:443` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host after X's as a user name", xPageOf(`<script src="https://abs.twimg.com:443@cdn.example` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host, an equals sign in the path", xPageOf(`<script src="https://cdn.example/releases/channel=stable` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host, an equals sign in the path, single quotes", xPageOf(`<script src='https://cdn.example/releases/channel=stable` + script + `'></script>`), "x_home_page_no_script_other_host"},
+		{"another host, an equals sign in the path, no quotes", xPageOf(`<script src=https://cdn.example/releases/channel=stable` + script + `></script>`), "x_home_page_no_script_other_host"},
+		{"another host, parentheses in the path", xPageOf(`<script src="https://cdn.example/releases/(stable)` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host after other attributes", xPageOf(`<script nonce="fixture" src="https://cdn.example/channel=stable` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"X's host, an equals sign in the path", xPageOf(`<script src="https://abs.twimg.com/channel=stable` + script + `"></script>`), "x_home_page_no_script"},
+		{"a relative path, an equals sign in it", xPageOf(`<script src="/channel=stable` + script + `"></script>`), "x_home_page_no_script_relative"},
+		{"no client", xPageOf(""), "x_home_page_no_script_no_client"},
+		{"one byte under the small size", strings.Repeat("a", xPageSmall-1), "x_home_page_no_script_small"},
+		{"the small size", strings.Repeat("a", xPageSmall), "x_home_page_no_script_no_client"},
+		{"X's host, a hash of another shape", xPageOf(`<script src="https://abs.twimg.com/responsive-web/client-web/main.fixture-1.js"></script>`), "x_home_page_no_script"},
+		{"the client, no main script", xPageOf(`<script src="https://abs.twimg.com/responsive-web/client-web/vendor.fixture1.js"></script>`), "x_home_page_no_script"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			site := xReadWith(t, answerStatus(http.StatusOK), map[string]http.HandlerFunc{"/home": answerBody(c.page)})
+			_, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), xFollowing)
+			wantStep(t, err, c.step, "")
+			site.mu.Lock()
+			n := len(site.seen)
+			site.mu.Unlock()
+			if n != 1 {
+				t.Errorf("%d requests, want the page alone", n)
 			}
 		})
 	}

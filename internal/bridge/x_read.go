@@ -519,6 +519,11 @@ var (
 	// The client's main script, as the signed-in page names it
 	// (twittermeow's mainScriptURLRegex, on X's script host only).
 	xMainScript = regexp.MustCompile(`https://abs\.twimg\.com(/responsive-web/client-web/main\.[0-9A-Za-z]+\.js)`)
+	// A main script named anywhere, with what its address starts with, for
+	// xNoScript alone: nothing is ever fetched from it. In quotes the address
+	// starts after the quote, and without them after the attribute's "=", so
+	// an "=" later in it is part of the address.
+	xAnyMainScript = regexp.MustCompile(`(?:["']([^\s"'<>]*/)?|(?:^|[\s<>()])(?:[\w:.-]+=)?([^\s"'<>()]*/)?)responsive-web/client-web/main\.`)
 	// A chunk of the client by name ("bundle.UserFollowers"), as the main
 	// script maps names to IDs and IDs to hashes.
 	xChunkName = regexp.MustCompile(`(\d+):"(bundle\.User[A-Za-z]*)"`)
@@ -530,6 +535,39 @@ var (
 // xScriptMost is the longest client script read. X's main script runs to a
 // few MiB; the program reads it and hands Companion nothing of it.
 const xScriptMost = 16 << 20
+
+// xPageSmall is the size under which a signed-in page is too short to be X's
+// client, as a check or a notice is.
+const xPageSmall = 20 << 10
+
+// xNoScript is why a signed-in page has no main script xMainScript takes, as
+// a fixed word that holds nothing of the page: the page names one on another
+// host, or by a path relative to the site or the page; else the page is
+// small; else it holds nothing of the client. Bare "no_script" is a page that
+// names the client some other way.
+func xNoScript(page string) string {
+	relative := false
+	for _, m := range xAnyMainScript.FindAllStringSubmatch(page, -1) {
+		scheme, address, slashes := strings.Cut(m[1]+m[2], "//")
+		if !slashes || scheme != "" && !strings.HasSuffix(scheme, ":") {
+			relative = true
+			continue
+		}
+		// The host alone, without a port.
+		if u, err := url.Parse("//" + address); err != nil || !strings.EqualFold(u.Hostname(), "abs.twimg.com") {
+			return "no_script_other_host"
+		}
+	}
+	switch {
+	case relative:
+		return "no_script_relative"
+	case len(page) < xPageSmall:
+		return "no_script_small"
+	case !strings.Contains(page, "client-web"):
+		return "no_script_no_client"
+	}
+	return "no_script"
+}
 
 // readXQueries reads X's signed-in page for its client script, and the
 // script, and a chunk of it for an operation the main script lacks, for
@@ -544,7 +582,7 @@ func readXQueries(ctx context.Context, s *xSession) (ops map[string]xQuery, miss
 	}
 	m := xMainScript.FindStringSubmatch(page)
 	if m == nil {
-		return nil, nil, xFailed(xStepHome, "no_script", errNoQuery)
+		return nil, nil, xFailed(xStepHome, xNoScript(page), errNoQuery)
 	}
 	main, err := xFetch(ctx, xStepScript, xScriptSite+m[1], s.scriptHeaders(), nil)
 	if err != nil {
