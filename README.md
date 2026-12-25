@@ -1181,6 +1181,11 @@ followers you know this way (Companion's ADR 0713, OS-4).
   day, since the values are that account's, or until X answers a GraphQL
   read 404 or 400. A script that names no ID for the
   operation fails the read (`network_error`), and X's API hears nothing.
+- A lookup that failed on what X answered (no main script, no query ID,
+  another status, a page past its limit) is kept for that account for 30
+  minutes, or until it signs in again. Until then its GraphQL reads that
+  need the lookup print the same `code=` line and send nothing. A broken
+  connection or a refusal is not kept.
 - Nothing goes out without the account's `auth_token` and `ct0`.
 - The connector keeps its live cookies in its own client and saves only
   the ones the account signed in with, so reads start from those and keep
@@ -1217,7 +1222,11 @@ followers you know this way (Companion's ADR 0713, OS-4).
   | `rate_limited` | a 429 from the site (a script's 429 is `http_429`) |
   | `token_deleted` | the answer deletes `auth_token` |
   | `to_sign_in`, `to_checkpoint` | a redirect that answers `not_signed_in` or `checkpoint` |
-  | `no_script` | `/home` names no main script |
+  | `no_script_other_host` | `/home` names its main script on a host other than `abs.twimg.com` |
+  | `no_script_relative` | `/home` names its main script by a relative path |
+  | `no_script_small` | `/home` names no main script and is under 20 KB |
+  | `no_script_no_client` | `/home` is 20 KB or more and `client-web` is nowhere in it |
+  | `no_script` | `/home` names no main script the program can read, and none of the four above fits |
   | `no_query_id` | the scripts loaded and none names the operation |
   | `not_json`, `graphql_errors` | a 2xx whose body is no JSON, or holds GraphQL errors and no data |
 

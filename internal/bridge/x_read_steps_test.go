@@ -7,8 +7,11 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"maunium.net/go/mautrix/bridgev2"
 
 	"github.com/coordinationresearch/companion-bridges/internal/core"
 	"github.com/coordinationresearch/companion-bridges/internal/protocol"
@@ -146,7 +149,7 @@ func TestXReadNamesTheFailedLookupStep(t *testing.T) {
 		{"x_home_page_body_cut", home, cutBody, ""},
 		{"x_home_page_no_answer", home, dropped, ""},
 		{"x_home_page_too_large", home, answerBody(strings.Repeat("a", xScriptMost+1)), ""},
-		{"x_home_page_no_script", home, answerBody("<html></html>"), ""},
+		{"x_home_page_no_script_small", home, answerBody("<html></html>"), ""},
 		{"x_main_script_http_404", xMainPath, answerStatus(http.StatusNotFound), ""},
 		{"x_main_script_http_429", xMainPath, answerStatus(http.StatusTooManyRequests), ""},
 		{"x_main_script_body_cut", xMainPath, cutBody, ""},
@@ -162,6 +165,165 @@ func TestXReadNamesTheFailedLookupStep(t *testing.T) {
 			wantStep(t, err, c.step, c.code)
 			if n := len(site.apiSeen()); n != 0 {
 				t.Errorf("X's API was asked %d times", n)
+			}
+		})
+	}
+}
+
+// xPageOf is an invented signed-in page past xPageSmall that holds body.
+func xPageOf(body string) string {
+	return "<html>" + strings.Repeat("<p>fixture</p>", xPageSmall/10) + body + "</html>"
+}
+
+// A signed-in page with no main script the read takes says which way it went
+// missing, and nothing is fetched from what the page named instead.
+func TestXReadNamesHowTheMainScriptWentMissing(t *testing.T) {
+	const script = "/responsive-web/client-web/main.fixture1.js"
+	for _, c := range []struct{ name, page, step string }{
+		{"another host", xPageOf(`<script src="https://cdn.example` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host, a small page", `<script src="https://cdn.example` + script + `"></script>`, "x_home_page_no_script_other_host"},
+		{"another host, no scheme", xPageOf(`<script src="//cdn.example` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host, a longer path", xPageOf(`<script src="https://cdn.example/fixture` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"a host that ends as X's does", xPageOf(`<script src="https://not-abs.twimg.com` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host beside a relative path", xPageOf(`<script src="` + script + `"></script><link href="https://cdn.example` + script + `">`), "x_home_page_no_script_other_host"},
+		{"a relative path", xPageOf(`<script src="` + script + `"></script>`), "x_home_page_no_script_relative"},
+		{"a relative path, no quotes", xPageOf(`<script src=` + script + `></script>`), "x_home_page_no_script_relative"},
+		{"a relative path, a small page", `<script src=".` + script + `"></script>`, "x_home_page_no_script_relative"},
+		{"no client", xPageOf(""), "x_home_page_no_script_no_client"},
+		{"one byte under the small size", strings.Repeat("a", xPageSmall-1), "x_home_page_no_script_small"},
+		{"the small size", strings.Repeat("a", xPageSmall), "x_home_page_no_script_no_client"},
+		{"X's host, a hash of another shape", xPageOf(`<script src="https://abs.twimg.com/responsive-web/client-web/main.fixture-1.js"></script>`), "x_home_page_no_script"},
+		{"the client, no main script", xPageOf(`<script src="https://abs.twimg.com/responsive-web/client-web/vendor.fixture1.js"></script>`), "x_home_page_no_script"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			site := xReadWith(t, answerStatus(http.StatusOK), map[string]http.HandlerFunc{"/home": answerBody(c.page)})
+			_, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), xFollowing)
+			wantStep(t, err, c.step, "")
+			if n := site.count(""); n != 1 {
+				t.Errorf("%d requests, want the page alone", n)
+			}
+		})
+	}
+}
+
+// count is how many requests reached path, or all of them for "".
+func (s *xReadSite) count(path string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, r := range s.seen {
+		if path == "" || r.URL.Path == path {
+			n++
+		}
+	}
+	return n
+}
+
+// agedFailures makes every kept failure older by d.
+func agedFailures(d time.Duration) {
+	xQueries.mu.Lock()
+	defer xQueries.mu.Unlock()
+	for key, f := range xQueries.failed {
+		f.at = f.at.Add(-d)
+		xQueries.failed[key] = f
+	}
+}
+
+// A sweep's reads after a failed lookup fail with its word and ask X
+// nothing, until the time is up. Another account and a new sign-in look for
+// themselves, and a typeahead, which needs no lookup, still goes out.
+func TestXReadKeepsAFailedLookup(t *testing.T) {
+	const word = "x_home_page_no_script_no_client"
+	site := xReadWith(t, answerBody(`{"users":[]}`), map[string]http.HandlerFunc{"/home": answerBody(xPageOf(""))})
+	login := xReadLogin(xReadCookies, nil, nil)
+	read := func(login *bridgev2.UserLogin, path string, pages int) {
+		t.Helper()
+		_, err := (X{}).ReadPage(context.Background(), login, path)
+		wantStep(t, err, word, "")
+		if n := site.count("/home"); n != pages {
+			t.Fatalf("%d page reads, want %d", n, pages)
+		}
+	}
+	for _, path := range []string{xByName, xByName, xByName, xFollowing, xYouKnow, xByName} {
+		read(login, path, 1)
+	}
+	if _, err := (X{}).ReadPage(context.Background(), login, xTypeahead); err != nil {
+		t.Fatal(err)
+	}
+	read(xReadLoginAs("5550000002", xReadCookies, nil, nil), xByName, 2)
+
+	agedFailures(xQueryRest - time.Minute)
+	read(login, xByName, 2)
+	agedFailures(time.Minute)
+	read(login, xByName, 3)
+	read(login, xFollowing, 3)
+
+	read(xReadLogin("auth_token=fixture-auth-2; ct0=fixture-csrf-2", nil, nil), xByName, 4)
+}
+
+// An operation no script names is kept as failed on its own: the others
+// still read, and X refusing one of their IDs doesn't look for it sooner.
+func TestXReadKeepsAnOperationNoScriptNames(t *testing.T) {
+	status := http.StatusOK
+	var mu sync.Mutex
+	site := xRead(t, func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	})
+	login := xReadLogin(xReadCookies, nil, nil)
+	read := func(path string) error {
+		_, err := (X{}).ReadPage(context.Background(), login, path)
+		return err
+	}
+	for range 2 {
+		if err := read(xYouKnow); err != nil {
+			t.Fatal(err)
+		}
+		wantStep(t, read(xFollowing), "x_following_page_no_query_id", "")
+	}
+	mu.Lock()
+	status = http.StatusNotFound
+	mu.Unlock()
+	if err := read(xYouKnow); err != nil {
+		t.Fatal(err)
+	}
+	wantStep(t, read(xFollowing), "x_following_page_no_query_id", "")
+	if n := site.count("/home"); n != 1 {
+		t.Fatalf("%d page reads, want 1", n)
+	}
+	if err := read(xYouKnow); err != nil || site.count("/home") != 2 {
+		t.Fatalf("%v, %d page reads, want 2", err, site.count("/home"))
+	}
+}
+
+// What X's own client page answered is kept. A broken connection and a
+// refusal, which Companion rests X on, are not: the next read looks again.
+func TestXReadKeepsOnlyWhatXsClientAnswered(t *testing.T) {
+	for _, c := range []struct {
+		step, at string
+		answer   http.HandlerFunc
+		code     string
+		pages    int
+	}{
+		{"x_home_page_http_503", "/home", answerStatus(http.StatusServiceUnavailable), "", 1},
+		{"x_main_script_http_404", xMainPath, answerStatus(http.StatusNotFound), "", 1},
+		{"x_chunk_http_404", xChunkPath, answerStatus(http.StatusNotFound), "", 1},
+		{"x_home_page_no_answer", "/home", dropped, "", 2},
+		{"x_home_page_body_cut", "/home", cutBody, "", 2},
+		{"x_chunk_no_answer", xChunkPath, dropped, "", 2},
+		{"x_home_page_http_403", "/home", answerStatus(http.StatusForbidden), protocol.CodeCheckpoint, 2},
+		{"x_home_page_to_sign_in", "/home", redirectTo("/i/flow/login"), protocol.CodeNotSignedIn, 2},
+	} {
+		t.Run(c.step, func(t *testing.T) {
+			site := xReadWith(t, answerStatus(http.StatusOK), map[string]http.HandlerFunc{c.at: c.answer})
+			for range 2 {
+				_, err := (X{}).ReadPage(context.Background(), xReadLogin(xReadCookies, nil, nil), xFollowing)
+				wantStep(t, err, c.step, c.code)
+			}
+			if n := site.count("/home"); n != c.pages {
+				t.Errorf("%d page reads, want %d", n, c.pages)
 			}
 		})
 	}

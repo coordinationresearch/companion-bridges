@@ -465,9 +465,25 @@ type xQuery struct{ id, features, bearer string }
 // xQueryCache keeps each login's operations from X's client script for a
 // day, or until X answers one with 404 or 400. It is kept per login, since
 // the feature values come from that account's own page.
+//
+// A lookup that failed on what X answered is kept too, for xQueryRest, so
+// the later reads of a sweep fail with the same word and ask X nothing.
 type xQueryCache struct {
 	mu      sync.Mutex
 	byLogin map[string]xQueryRead
+	failed  map[xQueryKey]xQueryFailure
+}
+
+type xQueryKey struct{ login, op string }
+
+// xQueryFailure is why the last lookup gave an operation no query. cookies
+// are the sign-in it read as (xCookiesOf gives a new sign-in its own), so
+// signing in again looks again. at is wall-clock time, since Go's monotonic
+// clock stops while the Mac sleeps.
+type xQueryFailure struct {
+	err     error
+	cookies *xcookies.Cookies
+	at      time.Time
 }
 
 type xQueryRead struct {
@@ -479,7 +495,32 @@ var xQueries = &xQueryCache{}
 
 const xQueryAge = 24 * time.Hour
 
-var errNoQuery = errors.New("no query in X's client script")
+// xQueryRest is how long a failed lookup is kept. Companion's sweep makes
+// its six X reads one to four minutes apart, and stops X for the day when
+// they fail.
+const xQueryRest = 30 * time.Minute
+
+var (
+	errNoQuery = errors.New("no query in X's client script")
+	// errClientPage is a page or script of X's client that came back as
+	// nothing the lookup reads: another status, or past xScriptMost.
+	errClientPage = errors.New("x client page")
+)
+
+// xKeeps reports whether a failed lookup is kept: only one that X's own
+// page or script caused. A connection that broke, a stop, and a refusal,
+// which has its own code that Companion rests X on, are looked up again.
+func xKeeps(err error) bool {
+	return errors.Is(err, errNoQuery) || errors.Is(err, errClientPage)
+}
+
+// keep keeps err as why op has no query. The caller holds mu.
+func (c *xQueryCache) keep(login, op string, s *xSession, err error) {
+	if c.failed == nil {
+		c.failed = map[xQueryKey]xQueryFailure{}
+	}
+	c.failed[xQueryKey{login, op}] = xQueryFailure{err: err, cookies: s.cookies, at: time.Now().Round(0)}
+}
 
 func (c *xQueryCache) drop(login string) {
 	c.mu.Lock()
@@ -495,30 +536,53 @@ func (c *xQueryCache) get(ctx context.Context, login string, s *xSession, op str
 			return q, nil
 		}
 	}
+	if f, ok := c.failed[xQueryKey{login, op}]; ok && f.cookies == s.cookies && time.Since(f.at) < xQueryRest {
+		return xQuery{}, f.err
+	}
 	ops, missed, err := readXQueries(ctx, s)
 	if err != nil {
+		if xKeeps(err) {
+			for name := range xOperations {
+				c.keep(login, name, s, err)
+			}
+		}
 		return xQuery{}, err
 	}
 	if c.byLogin == nil {
 		c.byLogin = map[string]xQueryRead{}
 	}
 	c.byLogin[login] = xQueryRead{ops: ops, read: time.Now()}
+	for name := range xOperations {
+		if _, ok := ops[name]; ok || missed != nil && !xKeeps(missed) {
+			delete(c.failed, xQueryKey{login, name})
+		} else {
+			c.keep(login, name, s, xLacks(name, missed))
+		}
+	}
 	q, ok := ops[op]
 	if !ok {
-		// A chunk that didn't load may be the one that names it.
-		var se *core.StepError
-		if errors.As(missed, &se) {
-			return xQuery{}, &core.StepError{Step: se.Step, Err: fmt.Errorf("%w: %w", errNoQuery, se.Err)}
-		}
-		return xQuery{}, xFailed(xOperations[op], "no_query_id", errNoQuery)
+		return xQuery{}, xLacks(op, missed)
 	}
 	return q, nil
+}
+
+// xLacks is the failure of a lookup whose scripts name no query for op. A
+// chunk that didn't load, missed, may be the one that names it.
+func xLacks(op string, missed error) error {
+	var se *core.StepError
+	if errors.As(missed, &se) {
+		return &core.StepError{Step: se.Step, Err: fmt.Errorf("%w: %w", errNoQuery, se.Err)}
+	}
+	return xFailed(xOperations[op], "no_query_id", errNoQuery)
 }
 
 var (
 	// The client's main script, as the signed-in page names it
 	// (twittermeow's mainScriptURLRegex, on X's script host only).
 	xMainScript = regexp.MustCompile(`https://abs\.twimg\.com(/responsive-web/client-web/main\.[0-9A-Za-z]+\.js)`)
+	// A main script named anywhere, with what its address starts with, for
+	// xNoScript alone: nothing is ever fetched from it.
+	xAnyMainScript = regexp.MustCompile(`([^\s"'<>()=]*)/responsive-web/client-web/main\.`)
 	// A chunk of the client by name ("bundle.UserFollowers"), as the main
 	// script maps names to IDs and IDs to hashes.
 	xChunkName = regexp.MustCompile(`(\d+):"(bundle\.User[A-Za-z]*)"`)
@@ -530,6 +594,36 @@ var (
 // xScriptMost is the longest client script read. X's main script runs to a
 // few MiB; the program reads it and hands Companion nothing of it.
 const xScriptMost = 16 << 20
+
+// xPageSmall is the size under which a signed-in page is too short to be X's
+// client, as a check or a notice is.
+const xPageSmall = 20 << 10
+
+// xNoScript is why a signed-in page has no main script xMainScript takes, as
+// a fixed word that holds nothing of the page: the page names one on another
+// host, or by a relative path; else the page is small; else it holds nothing
+// of the client. Bare "no_script" is a page that names the client some other
+// way.
+func xNoScript(page string) string {
+	relative := false
+	for _, m := range xAnyMainScript.FindAllStringSubmatch(page, -1) {
+		_, address, absolute := strings.Cut(m[1], "//")
+		host, _, _ := strings.Cut(address, "/")
+		if absolute && !strings.EqualFold(host, "abs.twimg.com") {
+			return "no_script_other_host"
+		}
+		relative = relative || !absolute
+	}
+	switch {
+	case relative:
+		return "no_script_relative"
+	case len(page) < xPageSmall:
+		return "no_script_small"
+	case !strings.Contains(page, "client-web"):
+		return "no_script_no_client"
+	}
+	return "no_script"
+}
 
 // readXQueries reads X's signed-in page for its client script, and the
 // script, and a chunk of it for an operation the main script lacks, for
@@ -544,7 +638,7 @@ func readXQueries(ctx context.Context, s *xSession) (ops map[string]xQuery, miss
 	}
 	m := xMainScript.FindStringSubmatch(page)
 	if m == nil {
-		return nil, nil, xFailed(xStepHome, "no_script", errNoQuery)
+		return nil, nil, xFailed(xStepHome, xNoScript(page), errNoQuery)
 	}
 	main, err := xFetch(ctx, xStepScript, xScriptSite+m[1], s.scriptHeaders(), nil)
 	if err != nil {
@@ -597,7 +691,7 @@ func xFetch(ctx context.Context, step, target string, h http.Header, keep *xcook
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", xFailed(step, xHTTP(resp.StatusCode), fmt.Errorf("x client page: HTTP %d", resp.StatusCode))
+		return "", xFailed(step, xHTTP(resp.StatusCode), fmt.Errorf("%w: HTTP %d", errClientPage, resp.StatusCode))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, xScriptMost+1))
 	if err != nil {
@@ -606,7 +700,7 @@ func xFetch(ctx context.Context, step, target string, h http.Header, keep *xcook
 	// Past it is no script X serves, and no page Companion asked for, so it
 	// reads as a failed read and not as too_large.
 	if len(body) > xScriptMost {
-		return "", xFailed(step, "too_large", fmt.Errorf("x client page past %d bytes", xScriptMost))
+		return "", xFailed(step, "too_large", fmt.Errorf("%w past %d bytes", errClientPage, xScriptMost))
 	}
 	return string(body), nil
 }
