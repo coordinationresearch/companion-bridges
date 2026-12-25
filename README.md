@@ -1181,12 +1181,6 @@ followers you know this way (Companion's ADR 0713, OS-4).
   day, since the values are that account's, or until X answers a GraphQL
   read 404 or 400. A script that names no ID for the
   operation fails the read (`network_error`), and X's API hears nothing.
-- A lookup that failed on what X answered (no main script, no query ID,
-  another status, a page past its limit) is kept for that account for 30
-  minutes, or until it signs in again. Until then its GraphQL reads that
-  need the lookup print the same `code=` line and send nothing. A broken
-  connection or a refusal is not kept, and neither is an operation no script
-  names when any chunk timed out, broke off or answered 5xx.
 - Nothing goes out without the account's `auth_token` and `ct0`.
 - The connector keeps its live cookies in its own client and saves only
   the ones the account signed in with, so reads start from those and keep
