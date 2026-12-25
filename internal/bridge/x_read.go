@@ -505,6 +505,8 @@ var (
 	// errClientPage is a page or script of X's client that came back as
 	// nothing the lookup reads: another status, or past xScriptMost.
 	errClientPage = errors.New("x client page")
+	// errClientDown is beside errClientPage when the status was a 5xx.
+	errClientDown = errors.New("x client host down")
 )
 
 // xKeeps reports whether a failed lookup is kept: only one that X's own
@@ -512,6 +514,13 @@ var (
 // which has its own code that Companion rests X on, are looked up again.
 func xKeeps(err error) bool {
 	return errors.Is(err, errNoQuery) || errors.Is(err, errClientPage)
+}
+
+// xKeepsChunk is xKeeps for a chunk that didn't load. A 5xx there passes
+// too: the rest of the client loaded, so the chunk is likely back by the
+// next read.
+func xKeepsChunk(err error) bool {
+	return xKeeps(err) && !errors.Is(err, errClientDown)
 }
 
 // keep keeps err as why op has no query. The caller holds mu.
@@ -531,6 +540,11 @@ func (c *xQueryCache) drop(login string) {
 func (c *xQueryCache) get(ctx context.Context, login string, s *xSession, op string) (xQuery, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// The wait for mu can be as long as another read's lookup, and a read
+	// stopped by then is cancelled, whatever is kept.
+	if err := ctx.Err(); err != nil {
+		return xQuery{}, xFailed(xStepHome, xCut(err, "no_answer"), err)
+	}
 	if r, ok := c.byLogin[login]; ok && time.Since(r.read) < xQueryAge {
 		if q, ok := r.ops[op]; ok {
 			return q, nil
@@ -553,7 +567,7 @@ func (c *xQueryCache) get(ctx context.Context, login string, s *xSession, op str
 	}
 	c.byLogin[login] = xQueryRead{ops: ops, read: time.Now()}
 	for name := range xOperations {
-		if _, ok := ops[name]; ok || missed != nil && !xKeeps(missed) {
+		if _, ok := ops[name]; ok || missed != nil && !xKeepsChunk(missed) {
 			delete(c.failed, xQueryKey{login, name})
 		} else {
 			c.keep(login, name, s, xLacks(name, missed))
@@ -582,7 +596,7 @@ var (
 	xMainScript = regexp.MustCompile(`https://abs\.twimg\.com(/responsive-web/client-web/main\.[0-9A-Za-z]+\.js)`)
 	// A main script named anywhere, with what its address starts with, for
 	// xNoScript alone: nothing is ever fetched from it.
-	xAnyMainScript = regexp.MustCompile(`([^\s"'<>()=]*)/responsive-web/client-web/main\.`)
+	xAnyMainScript = regexp.MustCompile(`(?:^|[\s"'<>()=])((?:[^\s"'<>()=]*/)?)responsive-web/client-web/main\.`)
 	// A chunk of the client by name ("bundle.UserFollowers"), as the main
 	// script maps names to IDs and IDs to hashes.
 	xChunkName = regexp.MustCompile(`(\d+):"(bundle\.User[A-Za-z]*)"`)
@@ -601,18 +615,21 @@ const xPageSmall = 20 << 10
 
 // xNoScript is why a signed-in page has no main script xMainScript takes, as
 // a fixed word that holds nothing of the page: the page names one on another
-// host, or by a relative path; else the page is small; else it holds nothing
-// of the client. Bare "no_script" is a page that names the client some other
-// way.
+// host, or by a path relative to the site or the page; else the page is
+// small; else it holds nothing of the client. Bare "no_script" is a page that
+// names the client some other way.
 func xNoScript(page string) string {
 	relative := false
 	for _, m := range xAnyMainScript.FindAllStringSubmatch(page, -1) {
-		_, address, absolute := strings.Cut(m[1], "//")
-		host, _, _ := strings.Cut(address, "/")
-		if absolute && !strings.EqualFold(host, "abs.twimg.com") {
+		scheme, address, slashes := strings.Cut(m[1], "//")
+		if !slashes || scheme != "" && !strings.HasSuffix(scheme, ":") {
+			relative = true
+			continue
+		}
+		// The host alone, without a port.
+		if u, err := url.Parse("//" + address); err != nil || !strings.EqualFold(u.Hostname(), "abs.twimg.com") {
 			return "no_script_other_host"
 		}
-		relative = relative || !absolute
 	}
 	switch {
 	case relative:
@@ -629,7 +646,8 @@ func xNoScript(page string) string {
 // script, and a chunk of it for an operation the main script lacks, for
 // each operation's query ID and features. The page's own feature values
 // give each feature its value, false when the page names none. missed is the
-// first chunk that didn't load, which fails only a read of an operation
+// first chunk that didn't load, or the first whose failure isn't kept
+// (xKeepsChunk) when there is one. It fails only a read of an operation
 // found nowhere else. A stop is err, whatever an earlier chunk missed.
 func readXQueries(ctx context.Context, s *xSession) (ops map[string]xQuery, missed, err error) {
 	page, err := xFetch(ctx, xStepHome, xSite+"/home", s.pageHeaders(), s.cookies)
@@ -667,7 +685,7 @@ func readXQueries(ctx context.Context, s *xSession) (ops map[string]xQuery, miss
 		}
 		if err == nil {
 			find(script)
-		} else if missed == nil {
+		} else if missed == nil || xKeepsChunk(missed) && !xKeepsChunk(err) {
 			missed = err
 		}
 	}
@@ -691,7 +709,11 @@ func xFetch(ctx context.Context, step, target string, h http.Header, keep *xcook
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", xFailed(step, xHTTP(resp.StatusCode), fmt.Errorf("%w: HTTP %d", errClientPage, resp.StatusCode))
+		err := fmt.Errorf("%w: HTTP %d", errClientPage, resp.StatusCode)
+		if resp.StatusCode/100 == 5 {
+			err = fmt.Errorf("%w: %w", errClientDown, err)
+		}
+		return "", xFailed(step, xHTTP(resp.StatusCode), err)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, xScriptMost+1))
 	if err != nil {

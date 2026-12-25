@@ -189,6 +189,14 @@ func TestXReadNamesHowTheMainScriptWentMissing(t *testing.T) {
 		{"a relative path", xPageOf(`<script src="` + script + `"></script>`), "x_home_page_no_script_relative"},
 		{"a relative path, no quotes", xPageOf(`<script src=` + script + `></script>`), "x_home_page_no_script_relative"},
 		{"a relative path, a small page", `<script src=".` + script + `"></script>`, "x_home_page_no_script_relative"},
+		{"a path relative to the page", xPageOf(`<script src="responsive-web/client-web/main.fixture1.js"></script>`), "x_home_page_no_script_relative"},
+		{"a path relative to the page, no quotes", xPageOf(`<script src=responsive-web/client-web/main.fixture1.js></script>`), "x_home_page_no_script_relative"},
+		{"a relative path with an empty segment", xPageOf(`<script src="/fixture/` + script + `"></script>`), "x_home_page_no_script_relative"},
+		{"another folder that ends as the client's does", xPageOf(`<script src="not-responsive-web/client-web/main.fixture1.js"></script>`), "x_home_page_no_script"},
+		{"X's host with its port", xPageOf(`<script src="https://abs.twimg.com:443` + script + `"></script>`), "x_home_page_no_script"},
+		{"X's host with its port, no scheme", xPageOf(`<script src="//abs.twimg.com:443` + script + `"></script>`), "x_home_page_no_script"},
+		{"another host with a port", xPageOf(`<script src="https://cdn.example:443` + script + `"></script>`), "x_home_page_no_script_other_host"},
+		{"another host after X's as a user name", xPageOf(`<script src="https://abs.twimg.com:443@cdn.example` + script + `"></script>`), "x_home_page_no_script_other_host"},
 		{"no client", xPageOf(""), "x_home_page_no_script_no_client"},
 		{"one byte under the small size", strings.Repeat("a", xPageSmall-1), "x_home_page_no_script_small"},
 		{"the small size", strings.Repeat("a", xPageSmall), "x_home_page_no_script_no_client"},
@@ -326,6 +334,103 @@ func TestXReadKeepsOnlyWhatXsClientAnswered(t *testing.T) {
 				t.Errorf("%d page reads, want %d", n, c.pages)
 			}
 		})
+	}
+}
+
+// An operation two chunks failed to name is kept only when neither failure
+// would pass on its own: the one that broke off may be the one that names it.
+func TestXReadLooksAgainAfterAChunkThatBrokeOff(t *testing.T) {
+	const listsPath = "/responsive-web/client-web/bundle.UserLists.def456a.js"
+	status := func(code int) roundTrip {
+		return func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: code, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+		}
+	}
+	fails := func(err error) roundTrip {
+		return func(*http.Request) (*http.Response, error) { return nil, err }
+	}
+	for _, c := range []struct {
+		name          string
+		first, second roundTrip
+		step          string
+		kept          bool
+	}{
+		{"404 then a timeout", status(404), fails(context.DeadlineExceeded), "x_chunk_timeout", false},
+		{"404 then no connection", status(404), fails(errors.New("fixture")), "x_chunk_no_answer", false},
+		{"404 then a 503", status(404), status(503), "x_chunk_http_503", false},
+		{"a timeout then 404", fails(context.DeadlineExceeded), status(404), "x_chunk_timeout", false},
+		{"a 503 then 404", status(503), status(404), "x_chunk_http_503", false},
+		{"404 twice", status(404), status(404), "x_chunk_http_404", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			site := xReadWith(t, answerBody(`{"data":{}}`), map[string]http.HandlerFunc{
+				xMainPath: answerBody(strings.Replace(xMainJS, `52:"bundle.Home"`, `52:"bundle.UserLists"`, 1)),
+				listsPath: answerBody(xFollowingJS),
+			})
+			down := true
+			xTransport = func() http.RoundTripper {
+				return roundTrip(func(r *http.Request) (*http.Response, error) {
+					switch {
+					case down && r.URL.Path == xChunkPath:
+						return c.first(r)
+					case down && r.URL.Path == listsPath:
+						return c.second(r)
+					}
+					return http.DefaultTransport.RoundTrip(r)
+				})
+			}
+			login := xReadLogin(xReadCookies, nil, nil)
+			_, err := (X{}).ReadPage(context.Background(), login, xFollowing)
+			wantStep(t, err, c.step, "")
+			down = false
+			_, err = (X{}).ReadPage(context.Background(), login, xFollowing)
+			if c.kept {
+				wantStep(t, err, c.step, "")
+			} else if err != nil {
+				t.Errorf("the next read failed as %v, want it to look again", err)
+			}
+			if n, want := site.count("/home"), map[bool]int{true: 1, false: 2}[c.kept]; n != want {
+				t.Errorf("%d page reads, want %d", n, want)
+			}
+		})
+	}
+}
+
+// A read stopped before it looks, or while another read's lookup holds the
+// cache, reads as cancelled and not as the failure that is kept.
+func TestXReadStoppedBeforeAKeptFailure(t *testing.T) {
+	site := xReadWith(t, answerStatus(http.StatusOK), map[string]http.HandlerFunc{"/home": answerBody(xPageOf(""))})
+	login := xReadLogin(xReadCookies, nil, nil)
+	_, err := (X{}).ReadPage(context.Background(), login, xFollowing)
+	wantStep(t, err, "x_home_page_no_script_no_client", "")
+
+	t.Run("before", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := (X{}).ReadPage(ctx, login, xFollowing); !errors.Is(err, context.Canceled) {
+			t.Fatalf("failed as %v, want a cancelled read", err)
+		}
+	})
+	t.Run("while it waits", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		failed := make(chan error, 1)
+		xQueries.mu.Lock()
+		go func() {
+			_, err := (X{}).ReadPage(ctx, login, xFollowing)
+			failed <- err
+		}()
+		// Time for the read to reach the lock. A slow start only makes this
+		// the case above.
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		xQueries.mu.Unlock()
+		if err := <-failed; !errors.Is(err, context.Canceled) {
+			t.Fatalf("failed as %v, want a cancelled read", err)
+		}
+	})
+	if n := site.count(""); n != 1 {
+		t.Errorf("%d requests, want the first read's page alone", n)
 	}
 }
 
